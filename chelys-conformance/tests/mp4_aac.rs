@@ -197,27 +197,48 @@ fn ffmpeg_decodes_mp4_files_of_every_channel_configuration() {
     }
 }
 
-/// ffmpeg n9.0.2 seeks in the files to the start of the first frame's
-/// samples at or after the time asked for, and decodes from there exactly
-/// as it decodes the whole file: it decodes the frame before, whose
-/// samples the first overlaps, though it presents none of them.
+/// ffmpeg seeks in the files to the sample asked for, and from the start
+/// of the next frame on, decodes exactly what it decodes of the whole file.
+/// Asked not to decode to the sample exactly (`-noaccurate_seek`), it
+/// starts with the first sample of the frame that holds it, or of the frame
+/// before, which the file's `roll` sample group has a reader decode first,
+/// and decodes the same from the next frame on.
+///
+/// As observed, ffmpeg n9.1 starts its output at the sample asked for, but
+/// from there to the next frame, it differs from the whole file's decode,
+/// by up to 0.47 here; with `-noaccurate_seek`, it starts with the frame
+/// that holds the sample, whose samples all differ: it starts decoding at
+/// that frame, not at the one before. ffmpeg n9.0.2 started its output at
+/// the next frame, and matched the whole file's decode from there.
 #[test]
-fn ffmpeg_seeks_in_mp4_files_to_a_frame_and_decodes_from_it_exactly() {
+fn ffmpeg_seeks_in_mp4_files_and_decodes_exactly_from_the_next_frame() {
     let (sample_rate, channels) = (44_100, 2);
     let len = 3 * sample_rate as usize;
     let pcm = sweeps(sample_rate, channels, len);
     let (file, _) = encode(config(sample_rate, channels, 128_000), &pcm);
     let whole = ffmpeg::decode_mp4(&file).samples;
     for from in [0.5, 1.0, 1.37, 2.9] {
+        let at = (from * f64::from(sample_rate)).round() as usize;
+        // The frame that holds the sample, from the presentation's start,
+        // which is the [`DELAY`]'th of the frames' samples.
+        let frame = (at + DELAY) / 1024 * 1024 - DELAY;
+        let next = frame + 1024;
+        assert!((frame + 1..next).contains(&at), "{from} s");
         let seeked = ffmpeg::decode_mp4_seeking(&file, from);
         assert_eq!(seeked.diagnostics, "", "{from} s");
-        let at = (from * f64::from(sample_rate)).round() as usize;
         let start = len - seeked.samples.len() / channels;
-        assert!((at..at + 1024).contains(&start), "{from} s: from {start}");
+        assert!([at, next].contains(&start), "{from} s: from {start}");
+        let after = &seeked.samples[(next - start) * channels..];
+        assert!(*after == whole[next * channels..], "{from} s");
+        let from_frame = ffmpeg::decode_mp4_from_seek_point(&file, from);
+        assert_eq!(from_frame.diagnostics, "", "{from} s");
+        let start = len - from_frame.samples.len() / channels;
         assert!(
-            seeked.samples == whole[start * channels..],
+            [frame - 1024, frame].contains(&start),
             "{from} s: from {start}"
         );
+        let after = &from_frame.samples[(next - start) * channels..];
+        assert!(*after == whole[next * channels..], "{from} s");
     }
 }
 

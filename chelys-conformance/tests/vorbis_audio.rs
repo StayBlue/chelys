@@ -353,10 +353,12 @@ fn ffmpeg_times_each_packet_from_its_granule_position() {
         .map(|&x| x as f32)
         .collect();
     let (headers, packets) = encode_packets(&pcm, sample_rate, 1);
-    let times = ffmpeg::packet_times_ogg(&ogg::vorbis(&headers, &packets, 1));
+    let stream = ogg::vorbis(&headers, &packets, 1);
+    let times = ffmpeg::packet_times_ogg(&stream);
     assert_eq!(times.len(), packets.len());
+    let last = packets.len() - 1;
     let mut long_before_short = 0;
-    for k in 2..packets.len() {
+    for k in 2..last {
         let (pts, duration) = times[k];
         let start = packets[k - 1].granule_position as i64;
         let end = packets[k].granule_position as i64;
@@ -364,6 +366,24 @@ fn ffmpeg_times_each_packet_from_its_granule_position() {
         long_before_short += usize::from(!is_short(&packets[k - 1]) && is_short(&packets[k]));
     }
     assert!(long_before_short >= 4, "{long_before_short}");
+    // A quarter of each block, short of 256 samples or long of 2048, from
+    // its center, which clause 4.3.8 returns of the packets either side.
+    let quarter = |packet: &AudioPacket| if is_short(packet) { 64 } else { 512 };
+    let (start, end) = (
+        packets[last - 1].granule_position,
+        packets[last].granule_position,
+    );
+    let span = quarter(&packets[last - 1]) + quarter(&packets[last]);
+    assert!(start + span > end);
+    let (pts, duration) = times[last];
+    assert_eq!(pts, start as i64, "the last packet");
+    assert!(
+        [end - start, span].contains(&duration),
+        "the last packet: {duration}"
+    );
+    let decoded = ffmpeg::decode_ogg(&stream);
+    assert_eq!(decoded.diagnostics, "");
+    assert_eq!(decoded.samples.len() as u64, end);
 }
 
 /// ffmpeg decodes a loud onset after digital silence close to the input
