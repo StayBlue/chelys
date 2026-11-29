@@ -362,9 +362,11 @@ pub fn packets(file: &[u8], extension: &str) -> Packets {
 }
 
 /// An Ogg Opus file of `pcm`, interleaved samples of `channels` at 48 kHz,
-/// as ffmpeg's libopus encoder makes it at `kbps`, run as a black box to
-/// make the packets that `chelys-mp4`'s tests write in MP4 files.
-pub fn encode_opus(pcm: &[f32], channels: usize, kbps: u32) -> Vec<u8> {
+/// as ffmpeg's libopus encoder makes it at `kbps`, of packets of
+/// `frame_ms` milliseconds (its `frame_duration` option, 20 by default),
+/// run as a black box to make the packets that `chelys-mp4`'s tests write
+/// in MP4 files and `chelys-ogg`'s in Ogg streams.
+pub fn encode_opus(pcm: &[f32], channels: usize, kbps: u32, frame_ms: f32) -> Vec<u8> {
     let raw: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
     let input = TempFile::new("f32", &raw);
     let output = run(Command::new("ffmpeg")
@@ -376,6 +378,8 @@ pub fn encode_opus(pcm: &[f32], channels: usize, kbps: u32) -> Vec<u8> {
             "libopus",
             "-b:a",
             &format!("{kbps}k"),
+            "-frame_duration",
+            &frame_ms.to_string(),
             "-f",
             "ogg",
             "-",

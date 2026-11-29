@@ -40,7 +40,7 @@ struct Stream {
 impl Stream {
     fn new(channels: usize, len: usize) -> Self {
         let pcm = sweeps(channels, len);
-        let ogg = ffmpeg::encode_opus(&pcm, channels, 64 * channels as u32);
+        let ogg = ffmpeg::encode_opus(&pcm, channels, 64 * channels as u32, 20.0);
         let reference = ffmpeg::decode_file(&ogg, "opus");
         assert_eq!(reference.diagnostics, "");
         assert_eq!(reference.samples.len(), pcm.len());
