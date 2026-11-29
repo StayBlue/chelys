@@ -1,10 +1,10 @@
 // Copyright (c) 2026 StayBlue
 // SPDX-License-Identifier: MIT
 
-use chelys::ogg::internals::{self, Limits};
 use chelys::ogg::vorbis::Encoder;
 use chelys::vorbis::{Config, Rate};
 use chelys_conformance::ffmpeg::{self, StreamInfo};
+use chelys_ogg::internals::{self, Limits};
 
 fn config(sample_rate: u32, channels: usize) -> Config {
     Config::new(sample_rate, channels, Rate::Quality { level: 50 })

@@ -12,5 +12,5 @@ chelys-vorbis.workspace = true
 
 [features]
 # The page writer, for chelys's own conformance tests: see
-# `chelys_ogg::internals`.
+# `chelys_ogg::internals`. Not part of the stable API.
 unstable = []

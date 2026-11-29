@@ -4,20 +4,20 @@
 //! AAC streams whose channels send some of their lines with the pulse
 //! escape (`pulse_data()`), as ffmpeg, and in places FAAD2, decode them.
 
-use chelys::aac::internals::channel::{CodedChannel, CodedGroup, FRAME_LINES};
-use chelys::aac::internals::channel_configuration::ChannelConfiguration;
-use chelys::aac::internals::noiseless::clipping;
-use chelys::aac::internals::noiseless::decoder::{BitReader, element};
-use chelys::aac::internals::noiseless::pulses::Pulses;
-use chelys::aac::internals::noiseless::sections::{self, Sections};
-use chelys::aac::internals::rate::Control;
-use chelys::aac::internals::raw_data_block::{self, element::CodedElement};
-use chelys::aac::internals::sampling_frequency::SamplingFrequency;
-use chelys::aac::internals::scalefactor_bands::GroupBands;
-use chelys::aac::internals::tns::Tns;
-use chelys::aac::internals::window::Windows;
-use chelys::aac::internals::{StreamConfig, StreamEncoder};
 use chelys::aac::{DELAY, Framing};
+use chelys_aac::internals::channel::{CodedChannel, CodedGroup, FRAME_LINES};
+use chelys_aac::internals::channel_configuration::ChannelConfiguration;
+use chelys_aac::internals::noiseless::clipping;
+use chelys_aac::internals::noiseless::decoder::{BitReader, element};
+use chelys_aac::internals::noiseless::pulses::Pulses;
+use chelys_aac::internals::noiseless::sections::{self, Sections};
+use chelys_aac::internals::rate::Control;
+use chelys_aac::internals::raw_data_block::{self, element::CodedElement};
+use chelys_aac::internals::sampling_frequency::SamplingFrequency;
+use chelys_aac::internals::scalefactor_bands::GroupBands;
+use chelys_aac::internals::tns::Tns;
+use chelys_aac::internals::window::Windows;
+use chelys_aac::internals::{StreamConfig, StreamEncoder};
 use chelys_conformance::{Decoded, faad, ffmpeg};
 
 /// A deterministic stream of pseudo-random numbers (xorshift).

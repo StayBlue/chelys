@@ -1,10 +1,10 @@
 // Copyright (c) 2026 StayBlue
 // SPDX-License-Identifier: MIT
 
-use chelys::mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency, Version};
-use chelys::mp3::internals::rate::StreamRate;
-use chelys::mp3::internals::{StreamConfig, encode_silence};
 use chelys_conformance::ffmpeg::{self, StreamInfo};
+use chelys_mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency, Version};
+use chelys_mp3::internals::rate::StreamRate;
+use chelys_mp3::internals::{StreamConfig, encode_silence};
 
 #[test]
 fn ffmpeg_decodes_silence_in_every_configuration() {

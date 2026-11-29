@@ -7,10 +7,10 @@
 use std::f64::consts::TAU;
 use std::ops::Range;
 
-use chelys::mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
-use chelys::mp3::internals::rate::{MeanRate, StreamRate, VariableRate};
-use chelys::mp3::internals::{StreamConfig, encode_pcm};
 use chelys_conformance::{DECODERS, Decoder};
+use chelys_mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
+use chelys_mp3::internals::rate::{MeanRate, StreamRate, VariableRate};
+use chelys_mp3::internals::{StreamConfig, encode_pcm};
 
 /// Loud noise and a quiet tone in turn, each for a fifth of `seconds`,
 /// starting and ending with the noise: at a variable bitrate the tone's

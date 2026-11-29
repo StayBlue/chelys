@@ -7,12 +7,12 @@
 
 use std::f64::consts::TAU;
 
-use chelys::aac::internals::channel_configuration::ChannelConfiguration;
-use chelys::aac::internals::noiseless::decoder::{BitReader, Element, element_of};
-use chelys::aac::internals::rate::Control;
-use chelys::aac::internals::sampling_frequency::SamplingFrequency;
-use chelys::aac::internals::{StreamConfig, StreamEncoder};
 use chelys::aac::{Config, Encoder, Framing, Rate};
+use chelys_aac::internals::channel_configuration::ChannelConfiguration;
+use chelys_aac::internals::noiseless::decoder::{BitReader, Element, element_of};
+use chelys_aac::internals::rate::Control;
+use chelys_aac::internals::sampling_frequency::SamplingFrequency;
+use chelys_aac::internals::{StreamConfig, StreamEncoder};
 use chelys_conformance::{Decoded, faad, ffmpeg};
 
 const SAMPLE_RATE: u32 = 44_100;

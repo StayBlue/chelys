@@ -9,13 +9,13 @@
 //! pair of code words, or a region boundary that disagrees with the decoder
 //! makes one encoding decode differently from the rest.
 
-use chelys::mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
-use chelys::mp3::internals::huffman::{MAX_MAGNITUDE, QuadTable, SpectrumCoding, pair_table};
-use chelys::mp3::internals::rate::StreamRate;
-use chelys::mp3::internals::{
+use chelys_conformance::ffmpeg;
+use chelys_mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
+use chelys_mp3::internals::huffman::{MAX_MAGNITUDE, QuadTable, SpectrumCoding, pair_table};
+use chelys_mp3::internals::rate::StreamRate;
+use chelys_mp3::internals::{
     BlockType, GRANULE_LINES, QuantizedGranule, StreamConfig, encode_granules,
 };
-use chelys_conformance::ffmpeg;
 
 type Spectrum = [i32; GRANULE_LINES];
 

@@ -13,14 +13,14 @@
 //! scalefactor sent with the wrong width, in the wrong band, or with the
 //! wrong multiplier or preemphasis decodes at least a factor of 2^(1/2) off.
 
-use chelys::mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency, Version};
-use chelys::mp3::internals::rate::StreamRate;
-use chelys::mp3::internals::scalefactor_bands::{self, LONG_BANDS};
-use chelys::mp3::internals::scalefactors::{PRETAB, Scalefac, Scalefactors};
-use chelys::mp3::internals::{
+use chelys_conformance::ffmpeg;
+use chelys_mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency, Version};
+use chelys_mp3::internals::rate::StreamRate;
+use chelys_mp3::internals::scalefactor_bands::{self, LONG_BANDS};
+use chelys_mp3::internals::scalefactors::{PRETAB, Scalefac, Scalefactors};
+use chelys_mp3::internals::{
     BlockType, GRANULE_LINES, QuantizedGranule, StreamConfig, encode_granules,
 };
-use chelys_conformance::ffmpeg;
 
 const GLOBAL_GAIN: u8 = 150;
 

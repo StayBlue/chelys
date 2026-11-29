@@ -6,8 +6,8 @@
 //! [`chelys::ogg::vorbis::Encoder`] are laid out as it chooses, and these
 //! as the tests' streams of silence and of broken headers need.
 
-use chelys::ogg::internals::{Limits, MAX_SEGMENTS, NO_PACKET_ENDS, Pager};
 use chelys::vorbis::Headers;
+use chelys_ogg::internals::{Limits, MAX_SEGMENTS, NO_PACKET_ENDS, Pager};
 
 /// The `bitstream_serial_number` of every stream written.
 const SERIAL: u32 = 0x6368_656c;

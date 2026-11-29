@@ -7,11 +7,11 @@
 use std::f64::consts::TAU;
 
 use chelys::mp3::DELAY;
-use chelys::mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
-use chelys::mp3::internals::rate::{MeanRate, StreamRate, VariableRate};
-use chelys::mp3::internals::side_info::SideInfo;
-use chelys::mp3::internals::{StreamConfig, encode_pcm_with_info_tag, info_tag};
 use chelys_conformance::{Decoder, ffmpeg, lame, mpg123};
+use chelys_mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
+use chelys_mp3::internals::rate::{MeanRate, StreamRate, VariableRate};
+use chelys_mp3::internals::side_info::SideInfo;
+use chelys_mp3::internals::{StreamConfig, encode_pcm_with_info_tag, info_tag};
 
 /// A tone that rises in pitch, so that only one lag lines it up.
 fn chirp(fs: SamplingFrequency, len: usize) -> Vec<f64> {

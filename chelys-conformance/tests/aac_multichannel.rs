@@ -7,9 +7,9 @@
 
 use std::f64::consts::TAU;
 
-use chelys::aac::internals::raw_data_block::decoder::{adts_frame, raw_data_block};
-use chelys::aac::internals::sampling_frequency::SamplingFrequency;
 use chelys::aac::{Config, DELAY, Encoder, Rate};
+use chelys_aac::internals::raw_data_block::decoder::{adts_frame, raw_data_block};
+use chelys_aac::internals::sampling_frequency::SamplingFrequency;
 use chelys_conformance::ffmpeg::{self, StreamInfo};
 use chelys_conformance::{Decoded, faad};
 

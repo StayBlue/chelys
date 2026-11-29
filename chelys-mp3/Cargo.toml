@@ -12,5 +12,5 @@ chelys-core.workspace = true
 
 [features]
 # The encoder's building blocks, for chelys's own conformance tests: see
-# `chelys_mp3::internals`.
+# `chelys_mp3::internals`. Not part of the stable API.
 unstable = []

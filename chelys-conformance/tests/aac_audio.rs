@@ -6,9 +6,9 @@
 
 use std::f64::consts::TAU;
 
-use chelys::aac::internals::noiseless::decoder::{BitReader, Element, element};
-use chelys::aac::internals::sampling_frequency::SamplingFrequency;
 use chelys::aac::{Config, ConfigError, DELAY, Encoder, Finished, Rate, SAMPLE_RATES};
+use chelys_aac::internals::noiseless::decoder::{BitReader, Element, element};
+use chelys_aac::internals::sampling_frequency::SamplingFrequency;
 use chelys_conformance::{faad, ffmpeg};
 
 /// A stream in ADTS, with the length of each frame.
@@ -313,9 +313,9 @@ fn snr_rises_with_the_bitrate() {
 /// much more.
 #[test]
 fn temporal_noise_shaping_costs_a_sweep_little() {
-    use chelys::aac::internals::channel_configuration::ChannelConfiguration;
-    use chelys::aac::internals::rate::Control;
-    use chelys::aac::internals::{StreamConfig, StreamEncoder};
+    use chelys_aac::internals::channel_configuration::ChannelConfiguration;
+    use chelys_aac::internals::rate::Control;
+    use chelys_aac::internals::{StreamConfig, StreamEncoder};
 
     let sample_rate = 44_100;
     let len = 3 * sample_rate as usize;
@@ -725,9 +725,9 @@ fn impulses_over_a_quiet_tone_are_coded_with_short_windows() {
 /// alone.
 #[test]
 fn short_windows_hold_back_the_noise_before_an_attack() {
-    use chelys::aac::internals::channel_configuration::ChannelConfiguration;
-    use chelys::aac::internals::rate::Control;
-    use chelys::aac::internals::{StreamConfig, StreamEncoder};
+    use chelys_aac::internals::channel_configuration::ChannelConfiguration;
+    use chelys_aac::internals::rate::Control;
+    use chelys_aac::internals::{StreamConfig, StreamEncoder};
 
     let sample_rate = 44_100;
     let config = StreamConfig {
@@ -1020,8 +1020,8 @@ fn intensity_stereo_keeps_each_tones_panning() {
 /// `ms_mask_present` 2 and no flags; with the frames so rewritten, and
 /// those with bands in intensity stereo.
 fn with_ms_mask_present_2(stream: &[u8], sample_rate: u32) -> (Vec<u8>, usize, usize) {
-    use chelys::aac::internals::noiseless::decoder::ics_info;
-    use chelys::aac::internals::raw_data_block::decoder::{adts_frame, raw_data_block};
+    use chelys_aac::internals::noiseless::decoder::ics_info;
+    use chelys_aac::internals::raw_data_block::decoder::{adts_frame, raw_data_block};
 
     let fs = SamplingFrequency::from_hz(sample_rate).unwrap();
     let (mut rewritten, mut rewritten_frames, mut intensity_frames) = (Vec::new(), 0, 0);
@@ -1341,9 +1341,9 @@ fn shaped_share(elements: &[Element]) -> (f64, f64) {
 /// none of them.
 #[test]
 fn temporal_noise_shaping_decodes_in_place() {
-    use chelys::aac::internals::channel_configuration::ChannelConfiguration;
-    use chelys::aac::internals::rate::Control;
-    use chelys::aac::internals::{StreamConfig, StreamEncoder};
+    use chelys_aac::internals::channel_configuration::ChannelConfiguration;
+    use chelys_aac::internals::rate::Control;
+    use chelys_aac::internals::{StreamConfig, StreamEncoder};
 
     let (mut long_shaped, mut short_shaped, mut cut_short) = (false, false, false);
     for sample_rate in [
@@ -1569,9 +1569,9 @@ fn pre_echo(input: &[f64], output: &[f32], onsets: &[usize], from: usize, to: us
 /// pre-echo of the pulses at 32 kHz by 3.6 dB far and 4.8 dB near.
 #[test]
 fn temporal_noise_shaping_holds_back_the_noise_before_attacks() {
-    use chelys::aac::internals::channel_configuration::ChannelConfiguration;
-    use chelys::aac::internals::rate::Control;
-    use chelys::aac::internals::{StreamConfig, StreamEncoder};
+    use chelys_aac::internals::channel_configuration::ChannelConfiguration;
+    use chelys_aac::internals::rate::Control;
+    use chelys_aac::internals::{StreamConfig, StreamEncoder};
 
     let rates = [
         (44_100, 48_000),

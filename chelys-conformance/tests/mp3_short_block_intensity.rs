@@ -16,14 +16,14 @@
 
 use std::ops::Range;
 
-use chelys::mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency, Version};
-use chelys::mp3::internals::rate::StreamRate;
-use chelys::mp3::internals::scalefactor_bands::{self, SHORT_BANDS, SHORT_WINDOWS};
-use chelys::mp3::internals::scalefactors::ZeroPart;
-use chelys::mp3::internals::{
+use chelys_conformance::{DECODERS, Decoded, Decoder};
+use chelys_mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency, Version};
+use chelys_mp3::internals::rate::StreamRate;
+use chelys_mp3::internals::scalefactor_bands::{self, SHORT_BANDS, SHORT_WINDOWS};
+use chelys_mp3::internals::scalefactors::ZeroPart;
+use chelys_mp3::internals::{
     BlockType, GRANULE_LINES, QuantizedGranule, StreamConfig, encode_granules,
 };
-use chelys_conformance::{DECODERS, Decoded, Decoder};
 
 const FRAMES: usize = 40;
 

@@ -26,13 +26,6 @@ mp4 = ["dep:chelys-mp4"]
 vorbis = ["dep:chelys-vorbis"]
 # Ogg streams of chelys's Vorbis: see chelys-ogg's documentation.
 ogg = ["dep:chelys-ogg", "vorbis"]
-# Each codec's building blocks, for chelys's own conformance tests.
-unstable = [
-    "chelys-aac?/unstable",
-    "chelys-mp3?/unstable",
-    "chelys-ogg?/unstable",
-    "chelys-vorbis?/unstable",
-]
 
 [[example]]
 name = "mp3_tone"

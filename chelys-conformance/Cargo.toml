@@ -8,4 +8,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
-chelys = { workspace = true, features = ["aac", "mp4", "ogg", "unstable", "vorbis"] }
+chelys = { workspace = true, features = ["aac", "mp4", "ogg", "vorbis"] }
+# Each codec's building blocks, through its `internals` module. They are
+# taken from the codec crates rather than from `chelys`, so that the crate
+# users depend on has no feature for them.
+chelys-aac = { workspace = true, features = ["unstable"] }
+chelys-mp3 = { workspace = true, features = ["unstable"] }
+chelys-ogg = { workspace = true, features = ["unstable"] }
+chelys-vorbis = { workspace = true, features = ["unstable"] }

@@ -6,10 +6,10 @@
 
 use std::f64::consts::TAU;
 
-use chelys::vorbis::internals::setup::Setup;
 use chelys::vorbis::{Config, Encoder, Headers, Packet, Rate};
 use chelys_conformance::ffmpeg;
 use chelys_conformance::ogg::{self, AudioPacket};
+use chelys_vorbis::internals::setup::Setup;
 
 /// The rate of every stream: the noise offset 0 dB, the psychoacoustic
 /// model's allowance, raised with the width of each critical band.

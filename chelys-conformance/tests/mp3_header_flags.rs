@@ -4,10 +4,10 @@
 //! The header's `private_bit`, `copyright` and `original/copy`, as mpg123
 //! reads them.
 
-use chelys::mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
-use chelys::mp3::internals::rate::StreamRate;
-use chelys::mp3::internals::{StreamConfig, encode_silence};
 use chelys_conformance::{DECODERS, Decoder, mpg123};
+use chelys_mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
+use chelys_mp3::internals::rate::StreamRate;
+use chelys_mp3::internals::{StreamConfig, encode_silence};
 
 /// In every combination, in one channel and two and in both versions,
 /// mpg123 reads each flag as it was set, and every decoder decodes the

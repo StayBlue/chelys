@@ -32,6 +32,10 @@ name = "chelys-conformance"
 version = "0.0.1"
 dependencies = [
  "chelys",
+ "chelys-aac",
+ "chelys-mp3",
+ "chelys-ogg",
+ "chelys-vorbis",
 ]
 
 [[package]]

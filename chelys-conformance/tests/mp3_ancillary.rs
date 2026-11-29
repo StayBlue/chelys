@@ -6,10 +6,10 @@
 
 use std::f64::consts::TAU;
 
-use chelys::mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
-use chelys::mp3::internals::rate::StreamRate;
-use chelys::mp3::internals::{StreamConfig, StreamEncoder};
 use chelys_conformance::{DECODERS, Decoder};
+use chelys_mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
+use chelys_mp3::internals::rate::StreamRate;
+use chelys_mp3::internals::{StreamConfig, StreamEncoder};
 
 fn tones(fs: f64, seconds: f64) -> Vec<f64> {
     let frequencies = [220.0, 997.0, 3_100.0, 7_000.0];

@@ -6,13 +6,13 @@
 
 use std::f64::consts::TAU;
 
-use chelys::mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
-use chelys::mp3::internals::rate::StreamRate;
-use chelys::mp3::internals::scalefactor_bands;
-use chelys::mp3::internals::{
+use chelys_conformance::{DECODERS, Decoder, ffmpeg};
+use chelys_mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
+use chelys_mp3::internals::rate::StreamRate;
+use chelys_mp3::internals::scalefactor_bands;
+use chelys_mp3::internals::{
     GRANULE_LINES, StreamConfig, StreamEncoder, encode_pcm, encode_silence,
 };
-use chelys_conformance::{DECODERS, Decoder, ffmpeg};
 
 fn config(kbps: u32, sampling_frequency: SamplingFrequency, mode: Mode) -> StreamConfig {
     StreamConfig {
