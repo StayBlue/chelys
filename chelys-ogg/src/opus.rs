@@ -410,6 +410,12 @@ impl Writer {
         // packet ends (clause 6). The pages that the comment header spans
         // before the one it completes on are of -1, unlike the header pages
         // of Vorbis, which Appendix A.2 of its specification gives 0.
+        //
+        // Settled by decoding with ffmpeg (black box): it decodes a stream
+        // whose comment header spans pages of granule position -1, and
+        // whose audio packets continue across pages, to the samples of the
+        // Ogg Opus file of the same packets; the conformance test is
+        // `ffmpeg_decodes_headers_and_packets_continued_across_pages`.
         pager.packet(&comment_header(vendor), 0, &mut header_pages);
         pager.flush(&mut header_pages);
         Self {
