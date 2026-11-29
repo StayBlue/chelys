@@ -61,13 +61,16 @@ other container or file format is out of scope. The command-line tool reads
 raw interleaved 32-bit float PCM, and format conversion is left to other tools.
 Propose any new input path outside the library, and ask before adding it.
 
-The one exception is `chelys-mp4`, which may also accept packets already
-encoded by any encoder, of the codecs whose MP4 mapping it implements: their
-bytes and durations, and the codec's configuration, as the caller gives them.
-It depends on no other encoder, and it neither decodes packets nor reads files
-or containers; it reads a packet's bytes only where its mapping requires. Ask
-before adding a codec to it. Of AAC, it accepts AAC-LC only, as the AAC entry
-limits chelys to. The command-line tool stays PCM-only.
+The exceptions are `chelys-mp4` and `chelys-ogg`. `chelys-mp4` may also accept
+packets already encoded by any encoder, of the codecs whose MP4 mapping it
+implements: their bytes and durations, and the codec's configuration, as the
+caller gives them. Of AAC, it accepts AAC-LC only, as the AAC entry limits
+chelys to. `chelys-ogg` may also accept Opus packets already encoded by any
+encoder, with the stream's identification header, as the caller gives them.
+Neither depends on another encoder for these packets, decodes them, or reads
+files or containers; each reads a packet's bytes only where its mapping
+requires. Ask before adding a codec to either. The command-line tool stays
+PCM-only.
 
 *User, 2026-11-12.*
 *User, 2026-11-23: the exception for `chelys-mp4` added, when FLAC and Opus
@@ -77,6 +80,9 @@ the user.*
 accepts, so that AAC from another encoder can be put in MP4 files without
 re-encoding it; the wording was proposed by the agent and approved by the
 user.*
+*User, 2026-11-29: `chelys-ogg` added to the exception for Opus, so that Opus
+from another encoder can be put in Ogg streams; the wording was proposed by
+the agent and approved by the user.*
 
 ## Documenting gaps and readings of the standard
 
@@ -326,10 +332,11 @@ standards.
 *User, 2026-11-23, when the document was given: the wording was proposed by
 the agent and approved by the user.*
 
-## Encoded packets for `chelys-mp4`'s tests
+## Encoded packets for `chelys-mp4`'s and `chelys-ogg`'s tests
 
-Tests of `chelys-mp4` may take FLAC, Opus, AAC-LC and ALAC packets from
-encoders run as black boxes, as separate programs (for example ffmpeg, its
+Tests of `chelys-mp4` may take FLAC, Opus, AAC-LC and ALAC packets, and tests
+of `chelys-ogg` Opus packets, from encoders run as black boxes, as separate
+programs (for example ffmpeg, its
 native AAC encoder (`-c:a aac`), its ALAC encoder (`-c:a alac`), `flac` and
 `opusenc`),
 and read the packets, their durations and the codec's configuration from
@@ -347,6 +354,8 @@ packets from any encoder; the wording was proposed by the agent and approved by
 the user.*
 *User, 2026-11-23: ALAC added, when `chelys-mp4` was to write ALAC; the
 wording was proposed by the agent and approved by the user.*
+*User, 2026-11-29: `chelys-ogg` added, when it was to write Opus packets from
+any encoder; the wording was proposed by the agent and approved by the user.*
 
 ## Vorbis
 
@@ -382,6 +391,29 @@ was proposed by the agent and approved by the user.*
 *User, 2026-11-26: `chelys-ogg` added, to write chelys's Vorbis in Ogg streams
 as `chelys-mp4` writes its AAC in MP4 files, where the Ogg code had stayed in
 the tests; the wording was proposed by the agent and approved by the user.*
+
+## Opus in Ogg
+
+`chelys-ogg` writes Opus packets from any encoder in Ogg streams from RFC 7845,
+with RFC 6716 for a packet's duration and framing and RFC 3533 and its verified
+errata for the pages, only, under the same clean-room rules as the standards
+named under "Clean room". Of RFC 6716, only the prose is read: its Appendix A,
+the source code of its reference implementation, falls under "Clean room".
+Other Opus encoders, decoders and libraries, for example libopus, opus-tools,
+libopusenc and opusfile, fall under "Clean room" as the codecs named there do,
+as do other Ogg writers and readers, as the Vorbis entry says.
+
+- The comment header gives the vendor string the caller gives, and no
+  comments.
+- A stream starts at granule position 0 and is not multiplexed with other
+  logical streams. Ask before adding a way to crop a stream's start, to repair
+  gaps, or to multiplex streams.
+
+Where these documents leave something open, black-box decoding with ffmpeg may
+settle it, documented as for the standards.
+
+*User, 2026-11-29, when Opus in Ogg for packets from any encoder was proposed:
+the wording was proposed by the agent and approved by the user.*
 
 ## Vorbis encoders as benchmarks
 
