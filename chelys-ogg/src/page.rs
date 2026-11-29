@@ -19,6 +19,20 @@ pub const NO_PACKET_ENDS: u64 = u64::MAX;
 /// `number_page_segments`, is one byte (clause 6).
 pub const MAX_SEGMENTS: usize = 255;
 
+/// The bytes of packets at which a page of audio takes no further packet.
+///
+/// Spec gap: neither RFC 3533 nor the codecs' mappings, Appendix A.2 of the
+/// Vorbis I specification and RFC 7845, say how many packets a page holds;
+/// RFC 3533 says pages are "usually 4-8 kB" (clause 6). chelys's own
+/// choice: a page takes further packets until it holds 4096 bytes, or its
+/// packets span a second of audio, so that a reader that seeks or starts
+/// within the stream finds a page near where it starts. The packet that
+/// reaches either stays on the page, which may so pass 4096 bytes, or a
+/// second, by a packet: at sample rates below 1024 Hz, a short block of
+/// Vorbis alone spans more than a second. A page holds at most 255
+/// segments, and a packet that does not fit continues on the next.
+pub const PAGE_BYTES: usize = 4096;
+
 /// When a page is ended. `bytes` and `span` are thresholds checked as each
 /// packet comes, before it joins the page: the packet that reaches one
 /// stays on the page, which may so pass it by up to a packet.
@@ -98,6 +112,8 @@ impl Pager {
 
     /// Gives pages on which no packet ends the granule position
     /// `no_packet_ends` from the page being filled on.
+    // For Vorbis, and through `internals`.
+    #[cfg_attr(not(any(feature = "vorbis", feature = "unstable")), allow(dead_code))]
     pub fn set_no_packet_ends(&mut self, no_packet_ends: u64) {
         self.no_packet_ends = no_packet_ends;
     }
@@ -146,6 +162,8 @@ impl Pager {
     }
 
     /// Ends the page being filled: the next packet begins a fresh page.
+    // For Vorbis, and through `internals`.
+    #[cfg_attr(not(any(feature = "vorbis", feature = "unstable")), allow(dead_code))]
     pub fn close(&mut self) {
         self.closed = true;
     }

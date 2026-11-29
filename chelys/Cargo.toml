@@ -11,8 +11,8 @@ categories.workspace = true
 keywords = ["audio", "encoder", "mp3", "aac", "vorbis"]
 
 [package.metadata.docs.rs]
-# Every codec and container; `vorbis` comes with `ogg`.
-features = ["aac", "mp3", "mp4", "ogg"]
+# Every codec and container.
+features = ["aac", "mp3", "mp4", "ogg", "vorbis"]
 
 [dependencies]
 chelys-aac = { workspace = true, optional = true }
@@ -29,10 +29,11 @@ mp3 = ["dep:chelys-mp3"]
 # MP4 files of AAC-LC with `aac`, and of FLAC, Opus, AAC-LC and ALAC packets
 # from any encoder: see chelys-mp4's documentation.
 mp4 = ["dep:chelys-mp4"]
-# Vorbis I packets.
-vorbis = ["dep:chelys-vorbis"]
-# Ogg streams of chelys's Vorbis: see chelys-ogg's documentation.
-ogg = ["dep:chelys-ogg", "vorbis"]
+# Vorbis I packets, and in Ogg streams with `ogg`.
+vorbis = ["dep:chelys-vorbis", "chelys-ogg?/vorbis"]
+# Ogg streams of chelys's Vorbis with `vorbis`, and of Opus packets from any
+# encoder: see chelys-ogg's documentation.
+ogg = ["dep:chelys-ogg"]
 
 [[example]]
 name = "mp3_tone"

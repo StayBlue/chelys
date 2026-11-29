@@ -7,20 +7,7 @@
 use chelys_vorbis::{Config, ConfigError, Finished, NonFiniteSample, Packet, PacketSink, Sample};
 
 use crate::PageSink;
-use crate::page::{Limits, MAX_SEGMENTS, NO_PACKET_ENDS, Pager};
-
-/// The bytes of packets at which a page of audio takes no further packet.
-///
-/// Spec gap: neither RFC 3533 nor Appendix A.2 says how many packets a page
-/// holds; RFC 3533 says pages are "usually 4-8 kB" (clause 6). chelys's
-/// own choice: a page takes further packets until it holds 4096 bytes, or
-/// its packets span a second of audio ([`Encoder::new`]), so that a reader
-/// that seeks or starts within the stream finds a page near where it
-/// starts. The packet that reaches either stays on the page, which may so
-/// pass 4096 bytes, or a second, by a packet: at sample rates below 1024
-/// Hz, a short block alone spans more than a second. A page holds at most
-/// 255 segments, and a packet that does not fit continues on the next.
-const PAGE_BYTES: usize = 4096;
+use crate::page::{Limits, MAX_SEGMENTS, NO_PACKET_ENDS, PAGE_BYTES, Pager};
 
 /// Encodes PCM as Vorbis I, as [`chelys_vorbis::Encoder`] does, into an Ogg
 /// stream of one logical stream, written as the packets come: its
@@ -97,7 +84,9 @@ impl<O: PageSink + ?Sized> PacketSink for Pages<'_, O> {
 impl Encoder {
     /// An encoder of the stream `config` asks for, as
     /// [`chelys_vorbis::Encoder::new`], into a logical stream of serial
-    /// number `serial_number`.
+    /// number `serial_number`. A page of audio takes further packets until
+    /// it holds 4096 bytes, or its packets span a second, of the sample
+    /// rate's samples.
     ///
     /// Spec reading: RFC 3533 says a logical stream's serial number "is
     /// created randomly" (clause 4), and requires only that each logical

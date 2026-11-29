@@ -14,5 +14,5 @@ chelys = { workspace = true, features = ["aac", "mp4", "ogg", "vorbis"] }
 # users depend on has no feature for them.
 chelys-aac = { workspace = true, features = ["unstable"] }
 chelys-mp3 = { workspace = true, features = ["unstable"] }
-chelys-ogg = { workspace = true, features = ["unstable"] }
+chelys-ogg = { workspace = true, features = ["unstable", "vorbis"] }
 chelys-vorbis = { workspace = true, features = ["unstable"] }

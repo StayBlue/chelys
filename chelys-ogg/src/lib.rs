@@ -2,19 +2,24 @@
 // SPDX-License-Identifier: MIT
 
 //! Ogg streams (RFC 3533, with its verified errata) of chelys's Vorbis I
-//! ([`vorbis`]), laid out as Appendix A.2 of the Vorbis I specification
-//! asks. The `chelys` crate offers it as `chelys::ogg`.
+//! (`vorbis`, with the feature `vorbis`), laid out as Appendix A.2 of the
+//! Vorbis I specification asks, and of Opus packets that any encoder made
+//! ([`opus`]), laid out as RFC 7845 asks. The `chelys` crate offers it as
+//! `chelys::ogg`.
 //!
 //! Clause references refer to RFC 3533, or where they name it, to the
-//! Vorbis I specification of the Xiph.Org Foundation, dated July 4, 2020.
+//! Vorbis I specification of the Xiph.Org Foundation, dated July 4, 2020,
+//! or to RFC 7845, Ogg Opus.
 //!
-//! A stream is one logical stream of Vorbis, unmultiplexed, as Appendix
-//! A.1.1 asks of an Ogg Vorbis stream. It is written as the packets come,
-//! from its start to its end, so that it can be written where nothing can
-//! be sought, as a pipe, and played as it is written. Streams of different
-//! serial numbers can be chained, one written after another (clause 4).
+//! A stream is one logical stream, unmultiplexed: of Vorbis, as Appendix
+//! A.1.1 asks of an Ogg Vorbis stream, or of Opus. It is written as the
+//! packets come, from its start to its end, so that it can be written where
+//! nothing can be sought, as a pipe, and played as it is written. Streams
+//! of different serial numbers can be chained, one written after another
+//! (clause 4).
 //!
 //! ```
+//! # #[cfg(feature = "vorbis")] {
 //! use chelys_ogg::vorbis::Encoder;
 //! use chelys_vorbis::{Config, Rate};
 //!
@@ -29,14 +34,17 @@
 //! encoder.encode_interleaved(&[0.0f32; 48_000], &mut out)?;
 //! encoder.finish(&mut out);
 //! assert!(pages > 0);
+//! # }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod opus;
 mod page;
+#[cfg(feature = "vorbis")]
 pub mod vorbis;
 
-/// Where an encoder gives the pages it writes, one call each, in their
-/// order, after its header pages.
+/// Where an encoder or a writer gives the pages it writes, one call each,
+/// in their order, after its header pages.
 pub trait PageSink {
     /// Takes a page: its header and its segments.
     fn page(&mut self, page: &[u8]);
@@ -62,12 +70,29 @@ impl<F: FnMut(&[u8])> PageSink for F {
 pub mod internals {
     pub use crate::page::{Limits, MAX_SEGMENTS, NO_PACKET_ENDS, Pager, crc};
 
+    /// An [`opus::Writer`](crate::opus::Writer) whose pages are ended at
+    /// `limits`, those of its headers too.
+    ///
+    /// # Panics
+    ///
+    /// As [`opus::Writer::new`](crate::opus::Writer::new), and if the
+    /// identification header does not fit on one page of `limits`.
+    pub fn opus_writer(
+        config: crate::opus::Config,
+        vendor: &str,
+        serial_number: u32,
+        limits: Limits,
+    ) -> crate::opus::Writer {
+        crate::opus::Writer::with_limits(config, vendor, serial_number, limits)
+    }
+
     /// A [`vorbis::Encoder`](crate::vorbis::Encoder) whose pages of audio
     /// are ended at `limits`.
     ///
     /// # Errors
     ///
     /// As [`vorbis::Encoder::new`](crate::vorbis::Encoder::new).
+    #[cfg(feature = "vorbis")]
     pub fn vorbis_encoder(
         config: chelys_vorbis::Config,
         serial_number: u32,

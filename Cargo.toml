@@ -36,7 +36,9 @@ chelys-mp3 = { path = "chelys-mp3", version = "0.0.1" }
 # Without chelys's AAC encoder, for MP4 files of packets from any encoder;
 # `chelys`'s `aac` feature turns it on.
 chelys-mp4 = { path = "chelys-mp4", version = "0.0.1", default-features = false }
-chelys-ogg = { path = "chelys-ogg", version = "0.0.1" }
+# Without chelys's Vorbis encoder, for Ogg streams of Opus packets from any
+# encoder; `chelys`'s `vorbis` feature turns it on.
+chelys-ogg = { path = "chelys-ogg", version = "0.0.1", default-features = false }
 chelys-vorbis = { path = "chelys-vorbis", version = "0.0.1" }
 # Not published.
 chelys-conformance = { path = "chelys-conformance" }

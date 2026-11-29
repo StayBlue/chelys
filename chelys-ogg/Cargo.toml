@@ -1,6 +1,6 @@
 [package]
 name = "chelys-ogg"
-description = "Writes chelys's Vorbis streams in Ogg, from RFC 3533 and the Vorbis I specification."
+description = "Writes Ogg streams of chelys's Vorbis, and of Opus packets from any encoder, from RFC 3533, the Vorbis I specification and RFC 7845."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,12 +8,16 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 categories.workspace = true
-keywords = ["audio", "ogg", "vorbis", "muxer"]
+keywords = ["audio", "ogg", "vorbis", "opus", "muxer"]
 
 [dependencies]
-chelys-vorbis.workspace = true
+chelys-vorbis = { workspace = true, optional = true }
 
 [features]
+default = ["vorbis"]
+# Vorbis I from chelys-vorbis's encoder. Opus packets from any encoder need
+# no feature.
+vorbis = ["dep:chelys-vorbis"]
 # The page writer, for chelys's own conformance tests: see
 # `chelys_ogg::internals`. Not part of the stable API.
 unstable = []
