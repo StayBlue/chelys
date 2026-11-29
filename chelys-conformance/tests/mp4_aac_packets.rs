@@ -106,7 +106,7 @@ fn decoded_ok(decoded: Decoded, context: &str) -> Vec<f32> {
     decoded.samples
 }
 
-/// ffmpeg n9.0.2 reads the files as AAC LC of the input's rate and
+/// ffmpeg n9.1 reads the files as AAC LC of the input's rate and
 /// channels, and decodes them to exactly what it decodes from its own MP4
 /// files: the input's length, from the end of the encoder's delay, which
 /// the edit list leaves out, to the input's end, where the edit ends.

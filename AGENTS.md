@@ -97,7 +97,7 @@ starting with one of these markers so that a search finds them all:
 Where decoding with ffmpeg as a black box settled such a gap, add
 "Settled by decoding with ffmpeg (black box)" and name the test that provides
 the evidence. Record the ffmpeg version that evidence was recorded with in the
-`chelys-conformance` crate's documentation (currently n9.0.2), and update it
+`chelys-conformance` crate's documentation (currently n9.1), and update it
 when the evidence is recorded again with another version.
 
 *User, 2026-11-12: document where ffmpeg filled gaps left by the standard. The

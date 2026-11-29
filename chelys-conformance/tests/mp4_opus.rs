@@ -133,7 +133,7 @@ fn gstreamer_decodes_opus_in_mp4_files_as_the_ogg_opus_files() {
     }
 }
 
-/// ffmpeg n9.0.2 reads the files as Opus at 48 kHz of the input's
+/// ffmpeg n9.1 reads the files as Opus at 48 kHz of the input's
 /// channels, and decodes them to exactly what it decodes from the Ogg Opus
 /// files, but for an input no longer than the
 /// pre-skip, of which it presents nothing.

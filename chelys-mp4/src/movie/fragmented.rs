@@ -217,7 +217,7 @@ impl Fragmenter {
     /// file written whole of the same input, the padding left out, its
     /// `qtdemux` ending the last segment it marks at the input's end, where
     /// the padding is none, a frame's less one, and in between; and ffprobe
-    /// n9.0.2 gives the stream the media's duration, the delay and the
+    /// n9.1 gives the stream the media's duration, the delay and the
     /// input, though ffmpeg presents the padding all the same (see
     /// [`init_segment`]). The conformance tests are
     /// `gstreamer_decodes_fragmented_files_of_a_declared_length_as_the_files_written_whole`
@@ -384,7 +384,7 @@ const SAMPLE_FLAGS: u32 = (2 << 26) | (2 << 24) | (2 << 20);
 /// decoding shows what a reader presents past the media's end, where the
 /// last frame decodes to the padding.
 ///
-/// Settled by decoding with ffmpeg (black box): ffmpeg n9.0.2 presents
+/// Settled by decoding with ffmpeg (black box): ffmpeg n9.1 presents
 /// every sample of the frames from the edit's `media_time` on, the padding
 /// included, and nothing past them. It presents the same where the length
 /// is known, the padding that the edit then leaves out included; and

@@ -58,7 +58,7 @@ impl std::error::Error for EncodeError {}
 /// presentation ends, so that a player may present the
 /// [`Finished::padding`] that the last frame decodes to.
 ///
-/// ffmpeg n9.0.2 (black box) presents the padding of a fragmented file
+/// ffmpeg n9.1 (black box) presents the padding of a fragmented file
 /// whether its length is declared or not: see the conformance test
 /// `ffmpeg_decodes_fragmented_files_to_the_frames_of_the_file_written_whole`.
 /// GStreamer 1.28.9 (`qtdemux`, `avdec_aac`, `audiosegmentclip`; black

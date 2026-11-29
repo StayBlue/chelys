@@ -508,8 +508,10 @@ impl Encoder {
     /// samples returned by clause 4.3.8, as the appendix's first sentence
     /// reads, not as the samples finished. Settled by decoding with ffmpeg
     /// (black box): with each packet on a page of its own, ffprobe times
-    /// each packet after the first two from the granule position of the
-    /// one before it to its own, long blocks before short ones too; the
+    /// each packet after the first two but the last from the granule
+    /// position of the one before it to its own, long blocks before short
+    /// ones too, and the last from the granule position before it, and
+    /// ffmpeg decodes the stream to the last page's granule position; the
     /// conformance test is
     /// `ffmpeg_times_each_packet_from_its_granule_position`.
     fn code<O: PacketSink + ?Sized>(&mut self, end: Option<u64>, out: &mut O) -> bool {

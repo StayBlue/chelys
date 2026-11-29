@@ -34,7 +34,7 @@ MPEG-2.5 Layer III at 8, 11.025 and 12 kHz (experimental).
   --free-format      code every frame at --bitrate in free format, which
                      need not be in the list: 13 to 319, or 9 to 159 at
                      24 kHz and below; for links of a fixed capacity.
-                     mpg123 and LAME decode it; ffmpeg (n9.0.2) does not
+                     mpg123 and LAME decode it; ffmpeg (n9.1) does not
                      (default: off)
   --vbr              give each frame the lowest bitrate at which the noise
                      of every band stays within what the psychoacoustic

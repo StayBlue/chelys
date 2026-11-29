@@ -219,7 +219,7 @@ impl Writer {
             // `opusdec`, `audiosegmentclip`; black box): both present
             // the files of the example's form from the pre-skip to the
             // input's end, to the sample, as ffmpeg presents the Ogg Opus
-            // files the packets came in, though ffmpeg n9.0.2 presents
+            // files the packets came in, though ffmpeg n9.1 presents
             // nothing of an input no longer than the pre-skip; ffmpeg
             // decodes them to exactly the samples of the Ogg Opus files,
             // and GStreamer, whose libopus decodes otherwise, to within

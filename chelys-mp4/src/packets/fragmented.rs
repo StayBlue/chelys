@@ -27,7 +27,7 @@ use crate::movie::fragmented::{FragmentSink, Fragmenter, init_segment};
 /// an AAC stream whose delay is not given, and needs no length to end where
 /// it does.
 ///
-/// ffmpeg n9.0.2 (black box) presents the padding of a fragmented Opus file
+/// ffmpeg n9.1 (black box) presents the padding of a fragmented Opus file
 /// whether its length is declared or not, as it does of AAC's. GStreamer
 /// 1.28.9 (`qtdemux`, `opusdec`, `audiosegmentclip`; black box)
 /// presents the input alone where the length is declared, and the padding

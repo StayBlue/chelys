@@ -343,8 +343,12 @@ fn ffmpeg_trims_a_stream_that_ends_among_short_blocks() {
 /// span of samples that clause 4.3.8 returns for it, from the center of the
 /// block before to the center of its own, a long block before a short one
 /// too: with each packet on a page of its own, ffprobe gives each packet
-/// after the first two the span from the granule position of the one
-/// before it to its own.
+/// after the first two but the last the span from the granule position of
+/// the one before it to its own. The last, which ends within its span, it
+/// times from the granule position before it either to the stream's end,
+/// the last page's granule position, as ffprobe n9.0.2 did, or for the
+/// whole span, to the center of its block, past the end, as ffprobe n9.1
+/// does; and ffmpeg decodes the stream to its end.
 #[test]
 fn ffmpeg_times_each_packet_from_its_granule_position() {
     let sample_rate = 44_100;

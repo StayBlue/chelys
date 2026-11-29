@@ -147,7 +147,7 @@ fn mpg123_and_lame_decode_free_format() {
     });
 }
 
-/// ffmpeg n9.0.2 decodes none of a stream in free format, though it decodes
+/// ffmpeg n9.1 decodes none of a stream in free format, though it decodes
 /// the same stream at a bitrate of the table: its demuxer does not find
 /// the frames, and given them in a WAV file of MPEG Layer III, its decoder
 /// reports each frame's header missing.

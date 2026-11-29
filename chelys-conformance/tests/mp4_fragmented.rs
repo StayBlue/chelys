@@ -77,7 +77,7 @@ fn file(init: &[u8], fragments: &[(Vec<u8>, FragmentInfo)]) -> Vec<u8> {
 /// written whole of the same input, sample for sample, at the rates of
 /// every kind and in mono and stereo, whether the length was declared or
 /// not; but where the file written whole ends with the input, ffmpeg
-/// n9.0.2 decodes the fragmented file on to the end of its last frame:
+/// n9.1 decodes the fragmented file on to the end of its last frame:
 /// it starts at the edit's `media_time`, after the [`DELAY`] samples, and
 /// goes on past a declared length as where there is none. With its edit
 /// list ignored, it decodes every sample of every frame, as of the file
@@ -127,7 +127,7 @@ fn ffmpeg_decodes_fragmented_files_to_the_frames_of_the_file_written_whole() {
     }
 }
 
-/// ffprobe n9.0.2 gives the stream of a fragmented file the duration of
+/// ffprobe n9.1 gives the stream of a fragmented file the duration of
 /// its media, which ends with the input, as its last frame lasts only to
 /// the end of the input: the [`DELAY`] and the input, whether its length
 /// was declared or not, though ffmpeg decodes it on to the end of its last
@@ -190,10 +190,12 @@ fn ffmpeg_decodes_the_first_fragments_alone_to_the_start_of_the_file() {
     }
 }
 
-/// ffmpeg n9.0.2 seeks in fragmented files to the sample asked for, in
+/// ffmpeg n9.1 seeks in fragmented files to the sample asked for, in
 /// any fragment, and decodes from there exactly as it decodes the whole
 /// file, the frame before decoded first where it is in the fragment
-/// before.
+/// before, as it is not of the files written whole (see
+/// `ffmpeg_seeks_in_mp4_files_and_decodes_exactly_from_the_next_frame` in
+/// the `mp4_aac` test).
 #[test]
 fn ffmpeg_seeks_in_fragmented_files_and_decodes_from_there_exactly() {
     let (sample_rate, channels) = (44_100, 2);

@@ -98,7 +98,7 @@ pub fn decode_mp3_seeking(stream: &[u8], from: f64, seconds: f64) -> Decoded {
 }
 
 /// Decodes an AAC stream in ADTS, with CRC checking enabled, as MP3 is
-/// decoded; though ffmpeg n9.0.2 does not check the `crc_check` of ADTS
+/// decoded; though ffmpeg n9.1 does not check the `crc_check` of ADTS
 /// (see `ffmpeg_skips_the_crc_unchecked` in the `aac_adts` test).
 pub fn decode_aac(stream: &[u8]) -> Decoded {
     let file = TempFile::new("aac", stream);
@@ -456,11 +456,11 @@ pub fn decode_file(file: &[u8], extension: &str) -> Decoded {
 }
 
 /// Decodes the first audio stream of an Ogg stream, read as Ogg. ffmpeg
-/// n9.0.2 checks the CRC of each page whatever its `err_detect` option (see
-/// `ffmpeg_reports_a_page_whose_crc_is_wrong` in the `vorbis_silence`
-/// test). Where ffmpeg fails, as on a stream it cannot open, its diagnostics
-/// end with its exit status, rather than the call panicking, so that tests
-/// can show what it refuses.
+/// n9.1 checks the CRC of each page at its default `err_detect` option,
+/// which this call keeps (see `ffmpeg_reports_a_page_whose_crc_is_wrong`
+/// in the `vorbis_silence` test). Where ffmpeg fails, as on a stream it
+/// cannot open, its diagnostics end with its exit status, rather than the
+/// call panicking, so that tests can show what it refuses.
 pub fn decode_ogg(stream: &[u8]) -> Decoded {
     let file = TempFile::new("ogg", stream);
     let output = Command::new("ffmpeg")
