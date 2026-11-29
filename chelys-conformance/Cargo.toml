@@ -8,4 +8,4 @@ license.workspace = true
 publish = false
 
 [dependencies]
-chelys = { path = "../chelys", features = ["aac", "mp4", "ogg", "unstable", "vorbis"] }
+chelys = { workspace = true, features = ["aac", "mp4", "ogg", "unstable", "vorbis"] }

@@ -8,5 +8,5 @@ license.workspace = true
 publish = false
 
 [dependencies]
-chelys = { path = "../chelys" }
-chelys-conformance = { path = "../chelys-conformance" }
+chelys.workspace = true
+chelys-conformance.workspace = true

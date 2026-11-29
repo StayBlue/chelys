@@ -8,11 +8,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
-chelys-aac = { path = "../chelys-aac", optional = true }
-chelys-mp3 = { path = "../chelys-mp3", optional = true }
-chelys-mp4 = { path = "../chelys-mp4", optional = true, default-features = false }
-chelys-ogg = { path = "../chelys-ogg", optional = true }
-chelys-vorbis = { path = "../chelys-vorbis", optional = true }
+chelys-aac = { workspace = true, optional = true }
+chelys-mp3 = { workspace = true, optional = true }
+chelys-mp4 = { workspace = true, optional = true }
+chelys-ogg = { workspace = true, optional = true }
+chelys-vorbis = { workspace = true, optional = true }
 
 [features]
 default = ["aac", "mp3", "mp4"]

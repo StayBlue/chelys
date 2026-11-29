@@ -14,4 +14,4 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-chelys = { path = "../chelys", features = ["ogg"] }
+chelys = { workspace = true, features = ["ogg"] }

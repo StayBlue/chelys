@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-chelys-vorbis = { path = "../chelys-vorbis" }
+chelys-vorbis.workspace = true
 
 [features]
 # The page writer, for chelys's own conformance tests: see

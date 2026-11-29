@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-chelys-aac = { path = "../chelys-aac", optional = true }
+chelys-aac = { workspace = true, optional = true }
 
 [features]
 default = ["aac"]
