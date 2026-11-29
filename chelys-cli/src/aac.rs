@@ -343,9 +343,9 @@ fn encode_mp4(options: &Options) -> Result<(), String> {
         Ok(encoder.encode_interleaved(samples)?)
     })?;
     let mut stdout = std::io::stdout().lock();
-    let error = |e: std::io::Error| format!("writing stdout: {e}");
-    encoder.finish(&mut stdout).map_err(error)?;
-    stdout.flush().map_err(error)
+    let error = |e: &dyn std::fmt::Display| format!("writing stdout: {e}");
+    encoder.finish(&mut stdout).map_err(|e| error(&e))?;
+    stdout.flush().map_err(|e| error(&e))
 }
 
 /// Encodes stdin into a fragmented MP4 file, written to stdout as it is

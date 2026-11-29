@@ -11,6 +11,7 @@ use crate::fragments::{FragmentOptions, LengthError};
 use chelys_aac::{Config, ConfigError, Finished, FrameSink, NonFiniteSample, Rate, Sample};
 
 use super::raw_encoder;
+use crate::Unfinished;
 use crate::aac::Stream;
 use crate::bitrate::window_frames;
 use crate::movie::fragmented::{FragmentSink, Fragmenter, init_segment};
@@ -262,20 +263,24 @@ impl FragmentedEncoder {
     ///
     /// # Errors
     ///
-    /// [`LengthError`] if the input is shorter than the length declared,
-    /// which the init segment already gives: the file would not present
-    /// what it says, and is to be discarded. `out` is then given nothing.
-    pub fn finish<O: FragmentSink + ?Sized>(self, out: &mut O) -> Result<Finished, LengthError> {
+    /// [`Unfinished`], which gives the encoder back as it was, if the input
+    /// is shorter than the length declared, which the init segment already
+    /// gives ([`LengthError`]): the file would not present what it says.
+    /// `out` is given nothing, and the encoder can be given the input that
+    /// is missing and finish again.
+    pub fn finish<O: FragmentSink + ?Sized>(
+        self,
+        out: &mut O,
+    ) -> Result<Finished, Unfinished<Self, LengthError>> {
+        if let Some(length) = self.length.filter(|&length| length != self.samples) {
+            let samples = self.samples;
+            return Err(Unfinished::new(self, LengthError { length, samples }));
+        }
         let Self {
             encoder,
             mut fragmenter,
-            length,
-            samples,
             ..
         } = self;
-        if let Some(length) = length.filter(|&length| length != samples) {
-            return Err(LengthError { length, samples });
-        }
         let frame_samples = encoder.samples_per_frame() as u32;
         let mut ending = Ending {
             fragments: Fragments {
@@ -558,12 +563,44 @@ mod tests {
         assert_eq!((file == before, encoder.samples()), (true, 2000));
         let mut short = FragmentedEncoder::new(config, options).unwrap();
         short.encode_interleaved(&tone(2999, 0), &mut file).unwrap();
-        let error = short.finish(&mut file).unwrap_err();
+        let refused = short.finish(&mut file).unwrap_err();
+        let error = *refused.error();
         assert_eq!((error.length, error.samples), (3000, 2999));
         encoder
             .encode_interleaved(&tone(1000, 2000), &mut file)
             .unwrap();
         assert_eq!(encoder.finish(&mut file).unwrap().samples, 3000);
+    }
+
+    /// An encoder refused for an input short of the length declared, given
+    /// back and the input missing, writes the file of an encoder given the
+    /// whole input first, byte for byte; the call refused gives `out`
+    /// nothing.
+    #[test]
+    fn a_refused_end_gives_the_encoder_back_to_take_the_input_missing() {
+        let pcm = tone(60_000, 0);
+        let options = FragmentOptions::default().length(60_000);
+        let (expected, _) = fragmented(config(48_000, 2), options, &pcm, 60_000);
+        let mut encoder = FragmentedEncoder::new(config(48_000, 2), options).unwrap();
+        let mut file = encoder.init_segment().to_vec();
+        encoder
+            .encode_interleaved(&pcm[..2 * 50_000], &mut file)
+            .unwrap();
+        let written = file.len();
+        let refused = encoder.finish(&mut file).unwrap_err();
+        let expected_error = LengthError {
+            length: 60_000,
+            samples: 50_000,
+        };
+        assert_eq!(*refused.error(), expected_error);
+        assert_eq!(refused.to_string(), expected_error.to_string());
+        assert_eq!(file.len(), written);
+        let mut encoder = refused.into_writer();
+        encoder
+            .encode_interleaved(&pcm[2 * 50_000..], &mut file)
+            .unwrap();
+        assert_eq!(encoder.finish(&mut file).unwrap().samples, 60_000);
+        assert!(file == expected);
     }
 
     /// A call refused, for a sample that is not finite or for the input's

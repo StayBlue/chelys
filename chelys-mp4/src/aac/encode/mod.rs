@@ -11,7 +11,7 @@ mod fragmented;
 mod progressive;
 
 pub use fragmented::{EncodeError, FragmentedEncoder};
-pub use progressive::Encoder;
+pub use progressive::{Encoded, Encoder};
 
 use super::Stream;
 

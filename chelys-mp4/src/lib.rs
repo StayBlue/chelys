@@ -111,7 +111,9 @@ mod fragments;
 mod movie;
 pub mod opus;
 mod packets;
+mod unfinished;
 
 pub use fragments::{FragmentOptions, LengthError};
 pub use movie::fragmented::{FragmentInfo, FragmentSink};
 pub use packets::{EndError, FinishError, FragmentedWriter, PacketError, PushError, Track, Writer};
+pub use unfinished::Unfinished;

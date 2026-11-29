@@ -8,8 +8,10 @@ use std::io::{self, Write};
 use chelys_aac::{Config, ConfigError, Finished, FrameSink, NonFiniteSample, Sample};
 
 use super::raw_encoder;
+use crate::Unfinished;
 use crate::aac::Stream;
 use crate::bitrate::{avg_bitrate, max_bitrate};
+use crate::movie::AudioTrack;
 use crate::movie::progressive::write_file;
 
 /// Encodes PCM as AAC-LC, as [`chelys_aac::Encoder`] does, into an MP4
@@ -119,10 +121,20 @@ impl Encoder {
     ///
     /// # Errors
     ///
-    /// If `out` fails. The frames are then lost with the encoder, and `out`
-    /// may already hold the start of the file, which is not a file that
-    /// plays: it is to be discarded.
-    pub fn finish<W: Write + ?Sized>(self, out: &mut W) -> io::Result<Finished> {
+    /// [`Unfinished`], which gives back the stream coded ([`Encoded`]), if
+    /// `out` fails: `out` may then hold the start of the file, which is not
+    /// a file that plays and is to be discarded, and the stream can be
+    /// written again, as to another output, without coding it again.
+    pub fn finish<W: Write + ?Sized>(
+        self,
+        out: &mut W,
+    ) -> Result<Finished, Unfinished<Encoded, io::Error>> {
+        self.end().finish(out)
+    }
+
+    /// Ends the stream, as [`chelys_aac::Encoder::finish`], and describes
+    /// its track.
+    fn end(self) -> Encoded {
         let Self {
             encoder,
             constant_rate,
@@ -144,15 +156,53 @@ impl Encoder {
             Some(chelys_aac::DELAY as u32),
         );
         let durations = vec![frame_samples; frames.sizes.len()];
-        write_file(
-            &track,
-            &frames.sizes,
-            &durations,
-            finished.samples,
-            &frames.data,
+        Encoded {
+            track,
+            frames,
+            durations,
+            finished,
+        }
+    }
+}
+
+/// A stream that an [`Encoder`] has ended, whose file its output failed to
+/// take: its frames, kept to write the file again, as
+/// [`Encoder::finish`] gives it back in an [`Unfinished`].
+pub struct Encoded {
+    track: AudioTrack,
+    frames: Frames,
+    durations: Vec<u32>,
+    finished: Finished,
+}
+
+impl Encoded {
+    /// What [`chelys_aac::Encoder::finish`] gave as the stream ended.
+    pub fn finished(&self) -> &Finished {
+        &self.finished
+    }
+
+    /// Writes the file to `out`, as [`Encoder::finish`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Encoder::finish`]: [`Unfinished`], which gives the stream back,
+    /// if `out` fails.
+    pub fn finish<W: Write + ?Sized>(
+        self,
+        out: &mut W,
+    ) -> Result<Finished, Unfinished<Self, io::Error>> {
+        let written = write_file(
+            &self.track,
+            &self.frames.sizes,
+            &self.durations,
+            self.finished.samples,
+            &self.frames.data,
             out,
-        )?;
-        Ok(finished)
+        );
+        match written {
+            Ok(()) => Ok(self.finished),
+            Err(error) => Err(Unfinished::new(self, error)),
+        }
     }
 }
 
@@ -201,6 +251,48 @@ mod tests {
             &file[elst + 12..elst + 20],
             [&5000u32.to_be_bytes()[..], &1024u32.to_be_bytes()].concat()
         );
+    }
+
+    /// An output that fails gives the stream back, which writes the file
+    /// again, byte for byte, to another, with what the stream's end gave.
+    #[test]
+    fn a_failed_output_gives_the_stream_back_to_write_again() {
+        struct Failing(usize);
+        impl Write for Failing {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::other("full"));
+                }
+                let n = bytes.len().min(self.0);
+                self.0 -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let pcm: Vec<f32> = (0..2 * 5000)
+            .map(|i| ((i as f32) * 0.01).sin() * 0.3)
+            .collect();
+        let file = |out: &mut dyn Write| {
+            let mut encoder = Encoder::new(config(48_000, 2)).unwrap();
+            encoder.encode_interleaved(&pcm).unwrap();
+            encoder.finish(out)
+        };
+        let mut expected = Vec::new();
+        let finished = file(&mut expected).unwrap();
+        for at in [0, 100, expected.len() - 1] {
+            let refused = file(&mut Failing(at)).unwrap_err();
+            assert_eq!(refused.error().to_string(), "full");
+            assert_eq!(refused.to_string(), "full");
+            let encoded = refused.into_writer();
+            assert_eq!(*encoded.finished(), finished);
+            // And once more, failing again.
+            let encoded = encoded.finish(&mut Failing(at)).unwrap_err().into_writer();
+            let mut again = Vec::new();
+            assert_eq!(encoded.finish(&mut again).unwrap(), finished);
+            assert!(again == expected, "{at}");
+        }
     }
 
     #[test]

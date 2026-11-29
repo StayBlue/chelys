@@ -7,6 +7,7 @@ use std::fmt;
 use std::io::{self, Write};
 
 use super::{EndError, PacketError, Track};
+use crate::Unfinished;
 use crate::movie::progressive::write_file;
 
 /// Writes packets of FLAC, Opus, AAC-LC or ALAC, which any encoder made, as
@@ -168,28 +169,36 @@ impl Writer {
     ///
     /// # Errors
     ///
-    /// [`FinishError::End`] if the packets end before their delay, or
-    /// `length` is given and is more than the
-    /// packets present, or would end the presentation before the last
-    /// packet, or without an edit list before the last packet's end;
-    /// nothing is written.
-    /// [`FinishError::Io`] if `out` fails; `out` may then hold the start of
-    /// the file, which is to be discarded.
+    /// [`Unfinished`], which gives the writer back as it was, if
+    /// [`FinishError::End`]: the packets end before their delay, or
+    /// `length` is given and is more than the packets present, or would end
+    /// the presentation before the last packet, or without an edit list
+    /// before the last packet's end; nothing is then written. Or if
+    /// [`FinishError::Io`]: `out` failed, and may hold the start of the
+    /// file, which is to be discarded; the writer can write the file again,
+    /// as to another output.
     pub fn finish<W: Write + ?Sized>(
         self,
         length: Option<u64>,
         out: &mut W,
+    ) -> Result<(), Unfinished<Self, FinishError>> {
+        match self.write(length, out) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(Unfinished::new(self, error)),
+        }
+    }
+
+    /// Writes the file, as [`finish`](Self::finish) does, its checks before
+    /// any byte.
+    fn write<W: Write + ?Sized>(
+        &self,
+        length: Option<u64>,
+        out: &mut W,
     ) -> Result<(), FinishError> {
-        let Self {
-            track,
-            data,
-            sizes,
-            durations,
-            samples,
-        } = self;
-        let last = durations.last().copied();
-        let end = track.end(length, samples, last).map_err(FinishError::End)?;
-        let mut audio = track.audio_track(Some(&sizes));
+        let track = &self.track;
+        let last = self.durations.last().copied();
+        let end = (track.end(length, self.samples, last)).map_err(FinishError::End)?;
+        let mut audio = track.audio_track(Some(&self.sizes));
         let presented = match last {
             // Spec reading: the Opus mapping has the last sample last only
             // to the input's end, "the duration of the last Opus sample of an
@@ -228,7 +237,14 @@ impl Writer {
                 0
             }
         };
-        write_file(&audio, &sizes, &durations, presented, &data, out)?;
+        write_file(
+            &audio,
+            &self.sizes,
+            &self.durations,
+            presented,
+            &self.data,
+            out,
+        )?;
         Ok(())
     }
 }
@@ -359,25 +375,120 @@ pub(crate) mod tests {
         let mut writer = Writer::new(config);
         writer.push(&flac_frame(1000, 40)).unwrap();
         let mut file = Vec::new();
-        let error = writer.finish(Some(999), &mut file).unwrap_err();
+        let refused = writer.finish(Some(999), &mut file).unwrap_err();
         assert!(
             matches!(
-                error,
+                refused.error(),
                 FinishError::End(EndError::Length(LengthError {
                     length: 999,
                     samples: 1000
                 }))
             ),
-            "{error}"
+            "{refused}"
         );
         assert!(file.is_empty());
         let mut writer = Writer::new(opus::Config::new(1, 312).unwrap());
         writer.push(&opus_packet(10)).unwrap();
         writer.push(&opus_packet(10)).unwrap();
         // Within the first packet, so that the second is past the end.
-        let error = writer.finish(Some(600), &mut file).unwrap_err();
-        assert!(matches!(error, FinishError::End(_)), "{error}");
+        let refused = writer.finish(Some(600), &mut file).unwrap_err();
+        assert!(matches!(refused.error(), FinishError::End(_)), "{refused}");
         assert!(file.is_empty());
+    }
+
+    /// A writer refused a length, given back, writes the file of the
+    /// length it is then given, byte for byte the file of a writer given
+    /// that length first; and given further packets, the file of them all.
+    #[test]
+    fn a_refused_length_gives_the_writer_back_to_finish_as_asked() {
+        let packets: Vec<Vec<u8>> = (0..60).map(|i| opus_packet(10 + i % 13)).collect();
+        let file = |packets: &[Vec<u8>], length| {
+            let mut writer = Writer::new(opus::Config::new(2, 312).unwrap());
+            for packet in packets {
+                writer.push(packet).unwrap();
+            }
+            let mut file = Vec::new();
+            writer.finish(Some(length), &mut file).unwrap();
+            file
+        };
+        let length = 60 * 960 - 312 - 500;
+        let expected = file(&packets, length);
+        let mut writer = Writer::new(opus::Config::new(2, 312).unwrap());
+        for packet in &packets[..40] {
+            writer.push(packet).unwrap();
+        }
+        let mut mp4 = Vec::new();
+        // Past the packets, then before the last: refused, writing nothing.
+        for wrong in [length, 20 * 960] {
+            let refused = writer.finish(Some(wrong), &mut mp4).unwrap_err();
+            let FinishError::End(EndError::Length(error)) = refused.error() else {
+                panic!("{refused:?}");
+            };
+            assert_eq!((error.length, error.samples), (wrong, 40 * 960 - 312));
+            assert_eq!(refused.to_string(), refused.error().to_string());
+            assert!(mp4.is_empty());
+            writer = refused.into_writer();
+        }
+        assert_eq!(writer.samples(), 40 * 960);
+        for packet in &packets[40..] {
+            writer.push(packet).unwrap();
+        }
+        writer.finish(Some(length), &mut mp4).unwrap();
+        assert!(mp4 == expected);
+        // Of FLAC, whose length is to be every sample.
+        let config = flac::Config::from_streaminfo(&streaminfo(1000, 1000, 44_100, 2, 16)).unwrap();
+        let frames = [flac_frame(1000, 40), flac_frame(1000, 40), flac_frame(7, 9)];
+        let mut writer = Writer::new(config.clone());
+        for frame in &frames {
+            writer.push(frame).unwrap();
+        }
+        let mut expected = Vec::new();
+        let writer = (writer.finish(Some(2006), &mut expected).unwrap_err()).into_writer();
+        writer.finish(Some(2007), &mut expected).unwrap();
+        let mut writer = Writer::new(config);
+        for frame in &frames {
+            writer.push(frame).unwrap();
+        }
+        let mut file = Vec::new();
+        writer.finish(None, &mut file).unwrap();
+        assert!(file == expected);
+    }
+
+    /// An output that fails gives the writer back, which can write the
+    /// file again, whole, to another.
+    #[test]
+    fn a_failed_output_gives_the_writer_back_to_write_again() {
+        struct Failing(usize);
+        impl Write for Failing {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::other("full"));
+                }
+                let n = bytes.len().min(self.0);
+                self.0 -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = Writer::new(opus::Config::new(1, 312).unwrap());
+        for size in [10, 20, 30] {
+            writer.push(&opus_packet(size)).unwrap();
+        }
+        let refused = writer.finish(Some(2000), &mut Failing(100)).unwrap_err();
+        assert!(matches!(refused.error(), FinishError::Io(_)), "{refused}");
+        let source = std::error::Error::source(&refused).unwrap();
+        assert_eq!(source.to_string(), "full");
+        let mut file = Vec::new();
+        refused.into_writer().finish(Some(2000), &mut file).unwrap();
+        let mut writer = Writer::new(opus::Config::new(1, 312).unwrap());
+        for size in [10, 20, 30] {
+            writer.push(&opus_packet(size)).unwrap();
+        }
+        let mut expected = Vec::new();
+        writer.finish(Some(2000), &mut expected).unwrap();
+        assert!(file == expected);
     }
 
     #[test]
@@ -475,8 +586,8 @@ pub(crate) mod tests {
         let config = aac::Config::from_audio_specific_config(&[0x11, 0x90], None).unwrap();
         let mut writer = Writer::new(config);
         writer.push(&packets[0]).unwrap();
-        let error = writer.finish(Some(1000), &mut file).unwrap_err();
-        assert!(matches!(error, FinishError::End(_)), "{error}");
+        let refused = writer.finish(Some(1000), &mut file).unwrap_err();
+        assert!(matches!(refused.error(), FinishError::End(_)), "{refused}");
     }
 
     #[test]

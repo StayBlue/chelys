@@ -7,6 +7,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 
 use super::{EndError, PacketError, Track};
+use crate::Unfinished;
 use crate::fragments::{FragmentOptions, LengthError};
 use crate::movie::fragmented::{FragmentSink, Fragmenter, init_segment};
 
@@ -230,23 +231,22 @@ impl FragmentedWriter {
     ///
     /// # Errors
     ///
-    /// [`EndError::Length`] if the length declared, which the init segment
-    /// already gives, is not the one the packets present, and
-    /// [`EndError::ShorterThanDelay`] if the packets end before the delay
-    /// that the init segment's edit leaves out: the file would not present
-    /// what it says, and is to be discarded. `out` is then given nothing.
-    pub fn finish<O: FragmentSink + ?Sized>(self, out: &mut O) -> Result<(), EndError> {
-        let Self {
-            track,
-            mut fragmenter,
-            length,
-            held,
-            last,
-            samples,
-            ..
-        } = self;
-        let end = track.end(length, samples, last)?;
-        if let Some((packet, duration)) = held {
+    /// [`Unfinished`], which gives the writer back as it was, if
+    /// [`EndError::Length`]: the packets fall short of the length declared,
+    /// which the init segment already gives; or
+    /// [`EndError::ShorterThanDelay`]: the packets end before the delay that
+    /// the init segment's edit leaves out. The file would not present what
+    /// it says: `out` is given nothing, and the writer can be given the
+    /// packets that are missing and finish again.
+    pub fn finish<O: FragmentSink + ?Sized>(
+        mut self,
+        out: &mut O,
+    ) -> Result<(), Unfinished<Self, EndError>> {
+        let end = match self.track.end(self.length, self.samples, self.last) {
+            Ok(end) => end,
+            Err(error) => return Err(Unfinished::new(self, error)),
+        };
+        if let Some((packet, duration)) = self.held.take() {
             // The last packet lasts to the input's end, as the Opus mapping
             // has it (clause 4.3.4), and offers "in the case producing movie
             // fragments on the fly", where the edit list cannot give the end
@@ -254,11 +254,11 @@ impl FragmentedWriter {
             // packet lasts as long as the last frame of chelys's own
             // fragmented AAC files. Without a length, the end is that of the
             // last packet, and its duration is its own.
-            let trimmed = end - (samples - u64::from(duration));
+            let trimmed = end - (self.samples - u64::from(duration));
             let trimmed = u32::try_from(trimmed).expect("within the last packet");
-            let fragment = fragmenter.finish(&packet, trimmed);
+            let fragment = self.fragmenter.finish(&packet, trimmed);
             out.fragment(&fragment.bytes, fragment.info);
-        } else if let Some(fragment) = fragmenter.flush() {
+        } else if let Some(fragment) = self.fragmenter.flush() {
             out.fragment(&fragment.bytes, fragment.info);
         }
         Ok(())
@@ -379,7 +379,7 @@ mod tests {
             }))
         );
         assert_eq!(
-            writer.finish(&mut file),
+            writer.finish(&mut file).map_err(|e| *e.error()),
             Err(EndError::Length(LengthError {
                 length: 1500,
                 samples: 1000
@@ -396,6 +396,51 @@ mod tests {
         ));
         assert_eq!(writer.samples(), 1920);
         assert!(writer.finish(&mut file).is_ok());
+    }
+
+    /// A writer refused for packets short of the length declared, or of
+    /// the pre-skip, given back and given the packets missing, writes the
+    /// file of a writer given every packet first, byte for byte; the call
+    /// refused gives `out` nothing.
+    #[test]
+    fn a_refused_end_gives_the_writer_back_to_take_the_packets_missing() {
+        // A pre-skip longer than two packets of 20 ms.
+        let config = opus::Config::new(2, 2000).unwrap();
+        let packets: Vec<Vec<u8>> = (0..120).map(|i| opus_packet(10 + i % 7)).collect();
+        let cases = [(Some(120 * 960 - 2000 - 500), 70), (None, 2)];
+        for (length, given) in cases {
+            let mut options = FragmentOptions::default();
+            if let Some(length) = length {
+                options = options.length(length);
+            }
+            let expected = write(FragmentedWriter::new(config.clone(), options), &packets);
+            let mut writer = FragmentedWriter::new(config.clone(), options);
+            let mut file = writer.init_segment().to_vec();
+            for packet in &packets[..given] {
+                writer.push(packet, &mut file).unwrap();
+            }
+            let written = file.len();
+            let refused = writer.finish(&mut file).unwrap_err();
+            let error = match length {
+                Some(length) => EndError::Length(LengthError {
+                    length,
+                    samples: given as u64 * 960 - 2000,
+                }),
+                None => EndError::ShorterThanDelay {
+                    samples: given as u64 * 960,
+                    delay: 2000,
+                },
+            };
+            assert_eq!(*refused.error(), error);
+            assert_eq!(refused.to_string(), error.to_string());
+            assert_eq!(file.len(), written);
+            let mut writer = refused.into_writer();
+            for packet in &packets[given..] {
+                writer.push(packet, &mut file).unwrap();
+            }
+            writer.finish(&mut file).unwrap();
+            assert!(file == expected.0, "{length:?}");
+        }
     }
 
     /// chelys's own frames, given as packets with their delay, make the
