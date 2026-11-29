@@ -22,11 +22,13 @@ encoders or decoders:
   kept within a buffer, as packets with their granule positions or in Ogg
   streams; from the Xiph.Org Foundation's "Vorbis I specification", and
   RFC 3533 for Ogg.
-- MP4 from other encoders: the library also writes FLAC, Opus, AAC-LC and
-  ALAC packets that any encoder made in MP4 files, whole or fragmented for
+- MP4 and Ogg from other encoders: the library also writes FLAC, Opus, AAC-LC
+  and ALAC packets that any encoder made in MP4 files, whole or fragmented for
   streaming: FLAC and Opus from Xiph's mappings of each to the ISO base media
   file format, RFC 9639, and RFC 7845 and RFC 6716, AAC-LC as chelys's own,
-  and ALAC from Apple's description of its magic cookie.
+  and ALAC from Apple's description of its magic cookie. It also writes Opus
+  packets that any encoder made in Ogg streams, from RFC 7845 and RFC 6716,
+  and RFC 3533 for Ogg.
 
 ## Usage
 
