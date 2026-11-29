@@ -5,7 +5,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
+keywords = ["audio", "encoder", "mp3", "aac", "vorbis"]
+
+[package.metadata.docs.rs]
+# Every codec and container; `vorbis` comes with `ogg`.
+features = ["aac", "mp3", "mp4", "ogg"]
 
 [dependencies]
 chelys-aac = { workspace = true, optional = true }

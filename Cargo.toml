@@ -24,6 +24,9 @@ edition = "2024"
 # The rustc of Debian stable, which is also the first with edition 2024.
 rust-version = "1.85"
 license = "MIT"
+repository = "https://github.com/StayBlue/chelys"
+readme = "README.md"
+categories = ["multimedia::audio", "multimedia::encoding"]
 
 [workspace.dependencies]
 chelys = { path = "chelys", version = "0.0.1" }
