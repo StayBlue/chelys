@@ -195,6 +195,13 @@ impl BlockSwitching {
         }
     }
 
+    /// The block switching, for a channel that perceptual noise
+    /// substitution does not code (see [`Model::without_noise_measures`]).
+    pub fn without_noise_measures(mut self) -> Self {
+        self.model = self.model.without_noise_measures();
+        self
+    }
+
     /// Analyzes the next block of the channel, at full scale 1.0, and gives
     /// whether the frame before it, whose windows are to be chosen next,
     /// and this one have attacks; or `None` for the first block, before

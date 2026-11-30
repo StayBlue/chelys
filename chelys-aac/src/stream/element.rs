@@ -381,7 +381,13 @@ impl ElementEncoder {
             kind,
             input_end: None,
             channels: (0..channels)
-                .map(|_| ChannelEncoder::new(sampling_frequency, kind, quiet))
+                .map(|_| {
+                    let mut channel = ChannelEncoder::new(sampling_frequency, kind, quiet);
+                    if noise_border.is_none() {
+                        channel.switching = channel.switching.without_noise_measures();
+                    }
+                    channel
+                })
                 .collect(),
             prepared: (0..channels).map(|_| PreparedChannel::new()).collect(),
             common_window: false,

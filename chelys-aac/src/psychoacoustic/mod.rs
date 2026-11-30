@@ -507,6 +507,17 @@ impl Tables {
                 .map(|b| nb[b] / self.partitions[b].lines().len() as f64)
                 .fold(f64::INFINITY, f64::min);
             out.npart[band] = thr * lines.len() as f64;
+        }
+    }
+
+    /// The tonality and spectral flatness of each band of one block, from
+    /// its FFT's energy `r(w)^2` of each line and its partitions' `cb(b)`
+    /// in `block`, into `out`, which perceptual noise substitution alone
+    /// takes (see [`noise_like`](crate::noise_substitution::noise_like)).
+    fn noise_measures(&self, energy: &[f64], block: &BlockThreshold, out: &mut Threshold) {
+        let bands = self.bands;
+        for (band, range) in self.band_partitions.iter().enumerate() {
+            let lines = bands.offset(band)..bands.offset(band + 1);
             out.tonality[band] = (range.clone())
                 .map(|b| tonality(block.cb[b]))
                 .fold(0.0, f64::max);
@@ -914,6 +925,9 @@ pub struct Model {
     /// Whether the thresholds of the short blocks are computed (see
     /// [`Model::long_only`]).
     short_thresholds: bool,
+    /// Whether the tonality and flatness of each band are computed (see
+    /// [`Model::without_noise_measures`]).
+    noise_measures: bool,
     /// The threshold in quiet of each partition of the long and the short
     /// FFT, as the model reads it.
     long_quiet: Vec<f64>,
@@ -950,6 +964,7 @@ impl Model {
             short_c_min: vec![0.0; SHORT_IBLEN + 1],
             last_short_entropies: None,
             short_thresholds: true,
+            noise_measures: true,
             long_quiet: quiet_energies(sampling_frequency, Transform::Long, quiet),
             short_quiet: quiet_energies(sampling_frequency, Transform::Short, quiet),
         }
@@ -962,6 +977,14 @@ impl Model {
     /// entropy at minus infinity, so that no attack is found.
     pub fn long_only(mut self) -> Self {
         self.short_thresholds = false;
+        self
+    }
+
+    /// The model, for a channel that perceptual noise substitution does
+    /// not code: it leaves the tonality and flatness of each band, which
+    /// only that takes, as they are.
+    pub fn without_noise_measures(mut self) -> Self {
+        self.noise_measures = false;
         self
     }
 
@@ -1081,6 +1104,9 @@ impl Model {
             &self.long_quiet,
             &mut out.long,
         );
+        if self.noise_measures {
+            (self.long).noise_measures(&long.energy, &long.threshold, &mut out.long);
+        }
         if !self.short_thresholds {
             out.entropy_rise = f64::NEG_INFINITY;
             out.entropy_step = f64::NEG_INFINITY;
@@ -1095,6 +1121,9 @@ impl Model {
                 &self.short_quiet,
                 threshold,
             );
+            if self.noise_measures {
+                (self.short).noise_measures(&short.energy, &short.threshold, threshold);
+            }
         }
         // Each short block rises from the most of the eight before it and
         // from the one before it, the first of the stream from itself.
