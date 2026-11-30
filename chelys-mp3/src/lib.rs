@@ -99,10 +99,10 @@ pub mod internals {
 /// [`Finished::samples`] long after this many samples, and after the
 /// samples of the tag's frame if the stream has one. The tag itself gives
 /// a decoder the delay less what the decoder adds.
-///
-/// Spec gap: the standard does not give the delay. Settled by decoding
-/// with mpg123 and LAME (black box): given an encoder delay of this less
-/// their own (see `info_tag`), both give the input sample for sample; the
-/// conformance test is `decoders_read_the_tag_at_every_sampling_frequency`.
-/// ffmpeg's output, untrimmed, lags the input by as much.
+//
+// Spec gap: the standard does not give the delay. Settled by decoding
+// with mpg123 and LAME (black box): given an encoder delay of this less
+// their own (see `info_tag`), both give the input sample for sample; the
+// conformance test is `decoders_read_the_tag_at_every_sampling_frequency`.
+// ffmpeg's output, untrimmed, lags the input by as much.
 pub const DELAY: usize = 1057;

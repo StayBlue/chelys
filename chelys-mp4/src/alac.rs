@@ -13,15 +13,19 @@
 //! a packet's duration is the cookie's frame length unless the caller gives
 //! another (see [`Writer::push_with_duration`](crate::Writer::push_with_duration)).
 //!
-//! Spec gap: the cookie document says nothing of a delay before the input,
-//! of padding after it, or of whether a packet decodes without those before
-//! it. An ALAC stream is taken to have neither delay nor padding, and every
-//! packet to be a sync sample: the track has no edit list and no pre-roll,
-//! and presents every sample its packets decode to. Settled by decoding
-//! with ffmpeg (black box): it decodes the files to the input exactly, from
-//! their start and from where it seeks to. The conformance tests are
-//! `ffmpeg_decodes_alac_in_mp4_files_to_the_input_exactly` and
-//! `ffmpeg_decodes_alac_in_mp4_files_from_where_it_seeks`.
+//! A stream is written with neither delay nor padding, and each packet as
+//! a sync sample, which decodes without the packets before it: the track
+//! has no edit list and no pre-roll, and presents every sample its packets
+//! decode to.
+
+// Spec gap: the cookie document says nothing of a delay before the input,
+// of padding after it, or of whether a packet decodes without those before
+// it. An ALAC stream is taken to have neither delay nor padding, and every
+// packet to be a sync sample. Settled by decoding with ffmpeg (black box):
+// it decodes the files to the input exactly, from their start and from
+// where it seeks to. The conformance tests are
+// `ffmpeg_decodes_alac_in_mp4_files_to_the_input_exactly` and
+// `ffmpeg_decodes_alac_in_mp4_files_from_where_it_seeks`.
 
 use std::fmt;
 

@@ -17,40 +17,50 @@ pub const MAX_CHANNELS: usize = 8;
 #[non_exhaustive]
 pub enum Rate {
     /// A variable rate: each line of a block is allowed the noise that the
-    /// psychoacoustic model allows it, raised with the width of its
-    /// critical band, and in long blocks from 11 kHz by up to twice that,
-    /// rising to it at 13 kHz, in stereo the less the higher the offset,
-    /// scaled by `10^(noise_offset_db / 10)`, and each packet is as long as
-    /// that takes. Above 0 it allows more noise and gives shorter packets,
-    /// below 0 less. No line is allowed less noise than the rounding of
-    /// 16-bit PCM makes, whatever the offset. In stereo, where the two
-    /// channels are alike, the floor of one may be lowered so that the two
-    /// differ as the channels' levels do; and the two channels' lines may
-    /// be made alike, which then cost fewer bits coupled, where that leaves
-    /// each channel no more noise than it is allowed, or above 1.5 kHz 1 to
-    /// 3 times it, the more the higher the offset, and while no band's
-    /// energy of their difference falls against that of their sum by more
-    /// than 6 dB at -9 dB and below, or by more as the offset rises. Lines
-    /// that lie near halfway between two values may then be rounded to the
-    /// other, so that each band decodes with about its energy, which may
-    /// add noise to what a band is allowed, below 1.5 kHz too. Where most
-    /// of a band's lines would be coded as 0, some are coded as 1 so that
-    /// it keeps part of its energy, which above 1.5 kHz adds noise to what
-    /// it is allowed. Either may take a band's difference against its sum
-    /// below that bound, in about one band in seventy. At 44.1 kHz in stereo, music takes about 67 kbit/s
-    /// at 0 dB and 137 at -7.5.
+    /// psychoacoustic model allows it, scaled by
+    /// `10^(noise_offset_db / 10)`, and each packet is as long as that
+    /// takes. Above 0 it allows more noise and gives shorter packets, below
+    /// 0 less. No line is allowed less noise than the rounding of 16-bit PCM
+    /// makes, whatever the offset. At 44.1 kHz in stereo, music takes about
+    /// 67 kbit/s at 0 dB and 137 at -7.5.
+    //
+    // In full: each line of a block is allowed the noise that the
+    // psychoacoustic model allows it, raised with the width of its
+    // critical band, and in long blocks from 11 kHz by up to twice that,
+    // rising to it at 13 kHz, in stereo the less the higher the offset,
+    // scaled by `10^(noise_offset_db / 10)`. No line is allowed less noise
+    // than the rounding of 16-bit PCM makes, whatever the offset. In
+    // stereo, where the two channels are alike, the floor of one may be
+    // lowered so that the two differ as the channels' levels do; and the
+    // two channels' lines may be made alike, which then cost fewer bits
+    // coupled, where that leaves each channel no more noise than it is
+    // allowed, or above 1.5 kHz 1 to 3 times it, the more the higher the
+    // offset, and while no band's energy of their difference falls against
+    // that of their sum by more than 6 dB at -9 dB and below, or by more as
+    // the offset rises. Lines that lie near halfway between two values may
+    // then be rounded to the other, so that each band decodes with about
+    // its energy, which may add noise to what a band is allowed, below
+    // 1.5 kHz too. Where most of a band's lines would be coded as 0, some
+    // are coded as 1 so that it keeps part of its energy, which above
+    // 1.5 kHz adds noise to what it is allowed. Either may take a band's
+    // difference against its sum below that bound, in about one band in
+    // seventy.
     Variable { noise_offset_db: f64 },
     /// A variable rate at `level`: a level of the [`quality`](crate::quality)
     /// scale that chelys's encoders share, from 0 to
     /// [`MAX_LEVEL`](crate::quality::MAX_LEVEL), higher for better quality.
     ///
     /// It is [`Rate::Variable`] with the noise offset the level maps to,
-    /// calibrated to the scale's grades at 44.1 kHz in two channels: music
-    /// in stereo averages about 102 kbit/s at level 50, 166 at 80 and 189
-    /// at 100. Every other configuration takes the offsets of stereo at
-    /// 44.1 kHz, as calibrated with its channels coded each on its own
-    /// where they are coded so, so that there a level gives the scale's
-    /// grades only roughly.
+    /// chosen so that at 44.1 kHz in two channels a level gives about the
+    /// quality the scale says. Music in stereo averages about 102 kbit/s at
+    /// level 50, 166 at 80 and 189 at 100. Every other configuration takes
+    /// the offsets set at 44.1 kHz in two channels, those for channels
+    /// coded each on its own where its channels are coded so, so that there
+    /// a level gives the scale's quality only roughly.
+    //
+    // The offsets are calibrated with PEAQ at 44.1 kHz in two channels
+    // (see `calibration`); other configurations take them as calibrated
+    // with the channels coded each on its own where they are coded so.
     Quality { level: u8 },
     /// A mean rate: a variable rate whose noise offset is steered, from
     /// one long block, or the short blocks that take its place, to the
@@ -70,23 +80,26 @@ pub enum Rate {
     /// any mean, the offset held at the lowest the steering keeps, while
     /// the identification header still gives the mean as nominal: 30 s of
     /// a sine at 440 Hz in stereo took about 31 kbit/s at means of 128 and
-    /// 529 kbit/s alike. Each block is coded as at the variable rate of its
-    /// offset, the trades of noise for bits that the offset tapers
-    /// included.
-    ///
-    /// On the tuning set of 51 tracks at 44.1 kHz, at means of 96, 128 and
-    /// 160 kbit/s, the tracks' audio packets were 0.6% short on average in
-    /// stereo and 0.8% to 0.9% in mono, 4.5% at most, and none more than
-    /// 0.12% over. Graded with PEAQ (GstPEAQ 0.6.1, black box) in stereo,
-    /// they graded as [`Rate::Variable`] at the offset that matches their
-    /// total size: -0.845, -0.398 and -0.141, against -0.843, -0.406 and
-    /// -0.148; in mono at 64, 96 and 128 kbit/s, -0.511, -0.010 and 0.114,
-    /// against -0.501, -0.009 and 0.123.
+    /// 529 kbit/s alike. On music at 44.1 kHz, the audio packets fell short
+    /// of the mean by under 1% on average, 4.5% at most, and none ran more
+    /// than 0.12% over.
     ///
     /// The rate is from [`MIN_BITS_PER_SAMPLE`] to [`MAX_BITS_PER_SAMPLE`]
     /// bits for each sample of each channel: at 44.1 kHz, from 6 to 264
     /// kbit/s in mono and from 12 to 529 in stereo. The identification
     /// header gives it as the stream's nominal bitrate.
+    //
+    // Each block is coded as at the variable rate of its offset, the trades
+    // of noise for bits that the offset tapers included.
+    //
+    // On the tuning set of 51 tracks at 44.1 kHz, at means of 96, 128 and
+    // 160 kbit/s, the tracks' audio packets were 0.6% short on average in
+    // stereo and 0.8% to 0.9% in mono, 4.5% at most, and none more than
+    // 0.12% over. Graded with PEAQ (GstPEAQ 0.6.1, black box) in stereo,
+    // they graded as `Rate::Variable` at the offset that matches their
+    // total size: -0.845, -0.398 and -0.141, against -0.843, -0.406 and
+    // -0.148; in mono at 64, 96 and 128 kbit/s, -0.511, -0.010 and 0.114,
+    // against -0.501, -0.009 and 0.123.
     Mean { bits_per_second: u32 },
     /// A constant rate: the audio packets kept within a buffer of a second
     /// of `bits_per_second`, a variable rate whose noise offset is steered
@@ -115,22 +128,24 @@ pub enum Rate {
     /// that fit, and failing that the block is coded as silence: content
     /// that takes more bits than the rate at any offset, such as loud noise
     /// near the lowest rates, is then cut to fit. No packet is truncated.
-    ///
-    /// On the tuning set of 51 tracks at 44.1 kHz, at 96, 128 and 160
-    /// kbit/s in stereo and 64, 96 and 128 in mono, the tracks' audio
-    /// packets were 0.15% to 0.18% short of the rate on average, where at
-    /// a mean rate they were 0.6% to 0.9% short and ran up to 2.4 s of the
-    /// rate past where the buffer would have been empty; the buffer came
-    /// within 0.03% of empty, and filled, on some tracks at each rate.
-    /// Graded with PEAQ (GstPEAQ 0.6.1, black box) in stereo, they graded
-    /// -0.848, -0.401 and -0.144, against -0.845, -0.398 and -0.141 at a
-    /// mean rate; in mono, -0.512, -0.010 and 0.120, against -0.511, -0.010
-    /// and 0.114.
+    /// On music at 44.1 kHz, the audio packets fell short of the rate by
+    /// under 0.2% on average.
     ///
     /// The rate is from [`MIN_BITS_PER_SAMPLE`] to [`MAX_BITS_PER_SAMPLE`]
     /// bits for each sample of each channel, as at a mean rate. The
     /// identification header gives it as the stream's maximum, nominal and
     /// minimum bitrates.
+    //
+    // On the tuning set of 51 tracks at 44.1 kHz, at 96, 128 and 160
+    // kbit/s in stereo and 64, 96 and 128 in mono, the tracks' audio
+    // packets were 0.15% to 0.18% short of the rate on average, where at
+    // a mean rate they were 0.6% to 0.9% short and ran up to 2.4 s of the
+    // rate past where the buffer would have been empty; the buffer came
+    // within 0.03% of empty, and filled, on some tracks at each rate.
+    // Graded with PEAQ (GstPEAQ 0.6.1, black box) in stereo, they graded
+    // -0.848, -0.401 and -0.144, against -0.845, -0.398 and -0.141 at a
+    // mean rate; in mono, -0.512, -0.010 and 0.120, against -0.511, -0.010
+    // and 0.114.
     Constant { bits_per_second: u32 },
 }
 
@@ -172,10 +187,13 @@ impl Config {
     /// | 7 | front left, center, front right, side left, side right, rear center, LFE |
     /// | 8 | front left, center, front right, side left, side right, rear left, rear right, LFE |
     ///
-    /// Spec reading: above eight channels "channel use and order is defined
-    /// by the application"; chelys defines none, and refuses them.
+    /// More than eight channels, whose use and order the specification
+    /// leaves to the application, are refused.
     ///
     /// [`Encoder::new`]: super::Encoder::new
+    //
+    // Spec reading: above eight channels "channel use and order is defined
+    // by the application"; chelys defines none, and refuses them.
     pub fn new(sample_rate: u32, channels: usize, rate: Rate) -> Self {
         Self {
             sample_rate,

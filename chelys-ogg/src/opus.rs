@@ -85,22 +85,10 @@ impl Config {
     /// The configuration of a stream whose identification header, the
     /// "OpusHead" packet of an Ogg Opus stream (clause 5.1), is `header`.
     ///
-    /// Spec reading: the header is written as it is given, once checked,
-    /// rather than written anew from its fields, so that the stream holds
-    /// the header its encoder made. Its version "MUST always be '1'", but
-    /// a reader "SHOULD accept any stream with a version number of '15' or
-    /// less", and "MUST NOT treat it as invalid for containing additional
-    /// data" after the fields where the version is later: a header of a
-    /// version up to 15 is taken, with any bytes after the channel mapping,
-    /// which are kept, as they may be fields of a later minor version.
-    ///
-    /// Spec reading: the families 2 to 254 are reserved (clause 5.1.1.4),
-    /// and are refused, though "A demuxer implementation encountering a
-    /// reserved 'channel mapping family' value SHOULD act as though the
-    /// value is 255". A writer that read such a header's table as family
-    /// 255's could misread a family defined since, whose table differs, and
-    /// so the number of streams that the packets' sizes are bounded by (see
-    /// [`Writer::push`]).
+    /// The header is written as it is given, once checked. A header of any
+    /// version up to 15 is taken, as clause 5.1 asks of a reader, and any
+    /// bytes after its channel mapping are kept. The reserved channel
+    /// mapping families 2 to 254 (clause 5.1.1.4) are refused.
     ///
     /// # Errors
     ///
@@ -108,6 +96,23 @@ impl Config {
     /// version this one is compatible with, or gives channels or a mapping
     /// that RFC 7845 does not allow, or is longer than a page can hold
     /// whole, 65,024 bytes.
+    //
+    // Spec reading: the header is written as it is given, once checked,
+    // rather than written anew from its fields, so that the stream holds
+    // the header its encoder made. Its version "MUST always be '1'", but
+    // a reader "SHOULD accept any stream with a version number of '15' or
+    // less", and "MUST NOT treat it as invalid for containing additional
+    // data" after the fields where the version is later: a header of a
+    // version up to 15 is taken, with any bytes after the channel mapping,
+    // which are kept, as they may be fields of a later minor version.
+    //
+    // Spec reading: the families 2 to 254 are reserved (clause 5.1.1.4),
+    // and are refused, though "A demuxer implementation encountering a
+    // reserved 'channel mapping family' value SHOULD act as though the
+    // value is 255". A writer that read such a header's table as family
+    // 255's could misread a family defined since, whose table differs, and
+    // so the number of streams that the packets' sizes are bounded by (see
+    // `Writer::push`).
     pub fn from_id_header(header: &[u8]) -> Result<Self, ConfigError> {
         let fixed = header.get(..19).ok_or(ConfigError::Header)?;
         // "It is placed alone (without any other packet data) on the first
@@ -358,18 +363,23 @@ impl Writer {
     /// its packets span a second, 48,000 granule positions, which count
     /// samples at 48 kHz whatever the input's sample rate (clause 4).
     ///
-    /// Spec reading: RFC 3533 says a logical stream's serial number "is
-    /// created randomly" (clause 4), and requires only that each logical
-    /// stream of a physical stream has its own. It is taken from the
-    /// caller, who knows what else the physical stream holds, such as
-    /// streams chained before or after this one, so that the same packets
-    /// give the same stream; a caller that does not know may draw it at
-    /// random.
+    /// Each logical stream of a physical stream is to have a serial number
+    /// of its own (RFC 3533, clause 4): give one that no other stream of the
+    /// same physical stream has, or, without knowing theirs, draw it at
+    /// random. The same packets and serial number give the same stream.
     ///
     /// # Panics
     ///
     /// If `vendor` reaches 4 GiB, which its length, of 32 bits, cannot
     /// give.
+    //
+    // Spec reading: RFC 3533 says a logical stream's serial number "is
+    // created randomly" (clause 4), and requires only that each logical
+    // stream of a physical stream has its own. It is taken from the
+    // caller, who knows what else the physical stream holds, such as
+    // streams chained before or after this one, so that the same packets
+    // give the same stream; a caller that does not know may draw it at
+    // random.
     pub fn new(config: Config, vendor: &str, serial_number: u32) -> Self {
         let limits = Limits {
             bytes: PAGE_BYTES,
@@ -456,24 +466,8 @@ impl Writer {
     /// caller is to give such packets only, as an encoder makes them. The
     /// writer does not check it.
     ///
-    /// Spec reading: clause 3 also says that "An implementation of this
-    /// specification SHOULD treat any Opus packet whose duration is
-    /// different from that of the first Opus packet in an Ogg packet as if
-    /// it were a malformed Opus packet". The writer departs from it: it
-    /// reads the duration of the first Opus packet alone, and does not walk
-    /// the others, in the self-delimiting framing of RFC 6716's Appendix B
-    /// but the last, to compare theirs. It does not decode, and reads of a
-    /// packet only what the mapping requires, its granule positions; a
-    /// packet whose streams differ is written as it is given.
-    ///
-    /// Spec reading: packets of more than 61,440 bytes per Opus stream are
-    /// refused, the bound past which clause 6 has a demuxer "SHOULD treat
-    /// audio data packets as invalid ... unless they have a specific reason
-    /// for allowing extra padding". Clause 6 also lets a demuxer treat as
-    /// invalid any packet of more than 61,440 bytes in a stream of channel
-    /// mapping family 0 or 1, but only as it "MAY": a packet of several
-    /// streams may be larger, which a demuxer should take, and which the
-    /// writer takes.
+    /// Packets of more than 61,440 bytes per Opus stream, which clause 6
+    /// says a demuxer "SHOULD" treat as invalid, are refused.
     ///
     /// # Errors
     ///
@@ -482,6 +476,25 @@ impl Writer {
     /// 6716 allows. The rest of the packet is not checked against the other
     /// requirements of RFC 6716, clause 3.4. The packet is not taken, and
     /// `out` is given nothing.
+    //
+    // Spec reading: clause 3 also says that "An implementation of this
+    // specification SHOULD treat any Opus packet whose duration is
+    // different from that of the first Opus packet in an Ogg packet as if
+    // it were a malformed Opus packet". The writer departs from it: it
+    // reads the duration of the first Opus packet alone, and does not walk
+    // the others, in the self-delimiting framing of RFC 6716's Appendix B
+    // but the last, to compare theirs. It does not decode, and reads of a
+    // packet only what the mapping requires, its granule positions; a
+    // packet whose streams differ is written as it is given.
+    //
+    // Spec reading: packets of more than 61,440 bytes per Opus stream are
+    // refused, the bound past which clause 6 has a demuxer "SHOULD treat
+    // audio data packets as invalid ... unless they have a specific reason
+    // for allowing extra padding". Clause 6 also lets a demuxer treat as
+    // invalid any packet of more than 61,440 bytes in a stream of channel
+    // mapping family 0 or 1, but only as it "MAY": a packet of several
+    // streams may be larger, which a demuxer should take, and which the
+    // writer takes.
     pub fn push<O: PageSink + ?Sized>(
         &mut self,
         packet: &[u8],

@@ -39,11 +39,8 @@
 //!   `AudioSpecificConfig()` of ISO/IEC 14496-3 that describes the stream;
 //! - bytes of data beside the audio, in data stream elements (clause 8.6).
 //!
-//! Spectrum clipping (clause C.8.2), which sends part of up to four lines
-//! of a long window as pulse data, is implemented but not applied: Annex
-//! C says it "may be applied", and on music it saved about a tenth of a
-//! bit for each long window, changed grades of PEAQ by 0.001 at most, and
-//! made the encoder 47% slower.
+//! Spectrum clipping (clause C.8.2), which Annex C says "may be applied",
+//! is not applied.
 //!
 //! ```
 //! use chelys_aac::{Config, Encoder, Rate};
@@ -143,23 +140,28 @@ pub mod internals {
 /// arrived, from which the frame's windows are chosen; that delays the
 /// frames it gives, not where the input lands in the decoded output.
 ///
-/// Spec gap: the standard does not say what comes before the first block
-/// of input. It is taken as silence, so that the first frame decodes that
-/// silence and the input follows it whole. These samples are to be
-/// discarded: they decode to near silence only, as the quantization of
-/// the input spreads into them. Settled by decoding with ffmpeg and FAAD2
-/// (black box): the input lands exactly this many samples into their
-/// output, in mono and stereo, in ffmpeg's at every sampling frequency and
-/// in FAAD2's above 24 kHz; the conformance tests are
-/// `ffmpeg_decodes_the_input_a_frame_late_at_every_sample_rate` and
-/// `faad_decodes_the_input_a_frame_late_at_every_sample_rate`. At 24 kHz
-/// and below, FAAD2 differs: it gives twice the samples, at twice the
-/// sampling frequency, every other one of which gives the input 481
-/// samples later still.
-///
-/// Decoding with ffmpeg, and with FAAD2 above 24 kHz (black box), gives
-/// each frame's 1024 samples, from the first frame on, and trims none:
-/// this many samples, the input, then [`Finished::padding`]; the
-/// conformance tests are `ffmpeg_decodes_silence_at_every_sample_rate` and
-/// `faad_decodes_silence_at_every_sample_rate`.
+/// The first frame codes the silence before the input: the decoded output
+/// is this many samples, of near silence only and to be discarded, then the
+/// input, then [`Finished::padding`]. Nothing in a stream in ADTS or of raw
+/// frames tells a decoder to trim any of them.
+//
+// Spec gap: the standard does not say what comes before the first block
+// of input. It is taken as silence, so that the first frame decodes that
+// silence and the input follows it whole. The samples decode to near
+// silence only, as the quantization of the input spreads into them.
+// Settled by decoding with ffmpeg and FAAD2 (black box): the input lands
+// exactly this many samples into their output, in mono and stereo, in
+// ffmpeg's at every sampling frequency and in FAAD2's above 24 kHz; the
+// conformance tests are
+// `ffmpeg_decodes_the_input_a_frame_late_at_every_sample_rate` and
+// `faad_decodes_the_input_a_frame_late_at_every_sample_rate`. At 24 kHz
+// and below, FAAD2 differs: it gives twice the samples, at twice the
+// sampling frequency, every other one of which gives the input 481
+// samples later still.
+//
+// Decoding with ffmpeg, and with FAAD2 above 24 kHz (black box), gives
+// each frame's 1024 samples, from the first frame on, and trims none:
+// this many samples, the input, then `Finished::padding`; the conformance
+// tests are `ffmpeg_decodes_silence_at_every_sample_rate` and
+// `faad_decodes_silence_at_every_sample_rate`.
 pub const DELAY: usize = 1024;

@@ -136,15 +136,20 @@ impl Config {
     /// configuration is read, where present, to refuse a tool signalled
     /// there.
     ///
-    /// Spec gap: SBR may also be signalled implicitly, by its data in the
-    /// packets alone (ISO/IEC 14496-3, clause 1.6.5), which a configuration
-    /// cannot show: such a stream is taken as the AAC LC that it is to an
-    /// AAC-LC decoder, at the sample rate of its configuration.
+    /// A stream that signals SBR implicitly, by its data in the packets
+    /// alone (ISO/IEC 14496-3, clause 1.6.5), which a configuration cannot
+    /// show, is written as the AAC LC that it is to an AAC-LC decoder, at
+    /// the sample rate of its configuration.
     ///
     /// # Errors
     ///
     /// [`ConfigError`] if it is not a valid configuration of AAC LC alone,
     /// or is longer than an `ES_Descriptor` can hold, 256 MiB.
+    //
+    // Spec gap: SBR may also be signalled implicitly, by its data in the
+    // packets alone (ISO/IEC 14496-3, clause 1.6.5), which a configuration
+    // cannot show: such a stream is taken as the AAC LC that it is to an
+    // AAC-LC decoder, at the sample rate of its configuration.
     pub fn from_audio_specific_config(
         audio_specific_config: &[u8],
         delay: Option<u32>,

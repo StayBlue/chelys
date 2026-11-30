@@ -136,17 +136,20 @@ impl Config {
     /// The configuration of a stream whose channels `mapping` gives, of
     /// family 1 or 255, as [`new`](Self::new) otherwise.
     ///
-    /// Spec reading: the families 2 to 254 are reserved (RFC 7845, clause
-    /// 5.1.1.4), and are refused, though "A demuxer implementation
-    /// encountering a reserved 'channel mapping family' value SHOULD act as
-    /// though the value is 255". A writer that read such a header's table
-    /// as family 255's could misread a family defined since, whose table
-    /// differs, and the `OpusSpecificBox` would not carry it as its
-    /// `ChannelMappingTable` is defined (the Opus mapping, clause 4.3.2).
+    /// The reserved families 2 to 254 (RFC 7845, clause 5.1.1.4) are
+    /// refused.
     ///
     /// # Errors
     ///
     /// [`ConfigError`] if the mapping is not one RFC 7845 allows.
+    //
+    // Spec reading: the families 2 to 254 are reserved (RFC 7845, clause
+    // 5.1.1.4), and are refused, though "A demuxer implementation
+    // encountering a reserved 'channel mapping family' value SHOULD act as
+    // though the value is 255". A writer that read such a header's table
+    // as family 255's could misread a family defined since, whose table
+    // differs, and the `OpusSpecificBox` would not carry it as its
+    // `ChannelMappingTable` is defined (the Opus mapping, clause 4.3.2).
     pub fn with_channel_mapping(
         pre_skip: u16,
         mapping: ChannelMapping,

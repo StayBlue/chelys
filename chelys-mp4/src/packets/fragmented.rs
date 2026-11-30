@@ -27,12 +27,9 @@ use crate::movie::fragmented::{FragmentSink, Fragmenter, init_segment};
 /// an AAC stream whose delay is not given, and needs no length to end where
 /// it does.
 ///
-/// ffmpeg n9.1 (black box) presents the padding of a fragmented Opus file
-/// whether its length is declared or not, as it does of AAC's. GStreamer
-/// 1.28.9 (`qtdemux`, `opusdec`, `audiosegmentclip`; black box)
-/// presents the input alone where the length is declared, and the padding
-/// too where it is not. See the conformance test
-/// `fragmented_opus_in_mp4_files_decode_as_the_files_written_whole`.
+/// A player may present the padding even where the length is declared;
+/// others present the input alone there, and the padding only where it is
+/// not.
 ///
 /// Of a stream that ends with padding, Opus, or AAC whose delay is given,
 /// the latest packet is held until the next comes, or the stream ends, so
@@ -57,6 +54,13 @@ use crate::movie::fragmented::{FragmentSink, Fragmenter, init_segment};
 /// writer.finish(&mut mp4)?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+//
+// ffmpeg n9.1 (black box) presents the padding of a fragmented Opus file
+// whether its length is declared or not, as it does of AAC's. GStreamer
+// 1.28.9 (`qtdemux`, `opusdec`, `audiosegmentclip`; black box)
+// presents the input alone where the length is declared, and the padding
+// too where it is not. See the conformance test
+// `fragmented_opus_in_mp4_files_decode_as_the_files_written_whole`.
 pub struct FragmentedWriter {
     track: Track,
     fragmenter: Fragmenter,

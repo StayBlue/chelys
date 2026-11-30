@@ -88,17 +88,22 @@ impl Encoder {
     /// it holds 4096 bytes, or its packets span a second, of the sample
     /// rate's samples.
     ///
-    /// Spec reading: RFC 3533 says a logical stream's serial number "is
-    /// created randomly" (clause 4), and requires only that each logical
-    /// stream of a physical stream has its own. It is taken from the
-    /// caller, who knows what else the physical stream holds, such as
-    /// streams chained before or after this one, so that the same input
-    /// gives the same stream; a caller that does not know may draw it at
-    /// random.
+    /// Each logical stream of a physical stream is to have a serial number
+    /// of its own (RFC 3533, clause 4): give one that no other stream of the
+    /// same physical stream has, or, without knowing theirs, draw it at
+    /// random. The same input and serial number give the same stream.
     ///
     /// # Errors
     ///
     /// As [`chelys_vorbis::Encoder::new`].
+    //
+    // Spec reading: RFC 3533 says a logical stream's serial number "is
+    // created randomly" (clause 4), and requires only that each logical
+    // stream of a physical stream has its own. It is taken from the
+    // caller, who knows what else the physical stream holds, such as
+    // streams chained before or after this one, so that the same input
+    // gives the same stream; a caller that does not know may draw it at
+    // random.
     pub fn new(config: Config, serial_number: u32) -> Result<Self, ConfigError> {
         let limits = Limits {
             bytes: PAGE_BYTES,

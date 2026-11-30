@@ -81,14 +81,19 @@ pub enum Rate {
     /// [`MAX_LEVEL`](crate::quality::MAX_LEVEL), higher for better quality.
     ///
     /// It is [`Rate::Variable`] with the noise offset the level maps to,
-    /// calibrated to the scale's grades at 44.1 kHz in one channel and in
-    /// two: music in stereo averages about 135 kbit/s at level 50, 188 at
-    /// 80 and 226 at 100. Configurations of more channels take the offsets
-    /// of two, and every other sampling frequency those of 44.1 kHz. At 32
-    /// and 48 kHz the grades are expected to be near the scale's, but have
-    /// not been measured. At the lower sampling frequencies PEAQ grades
-    /// every stream far lower, but there too a higher level allows less
-    /// noise.
+    /// chosen so that at 44.1 kHz, in one channel and in two, a level gives
+    /// about the quality the scale says. Music in stereo averages about 135
+    /// kbit/s at level 50, 188 at 80 and 226 at 100. Configurations of more
+    /// channels take the offsets of two, and every other sampling frequency
+    /// those of 44.1 kHz, so that there a level gives the scale's quality
+    /// only roughly: expected to be near it at 32 and 48 kHz, though not
+    /// measured there, and far below it at the lower sampling frequencies,
+    /// where a higher level still allows less noise.
+    //
+    // The offsets are calibrated with PEAQ at 44.1 kHz in one channel and
+    // in two (see `calibration`). At 32 and 48 kHz the grades are expected
+    // to be near the scale's, but have not been measured. At the lower
+    // sampling frequencies PEAQ grades every stream far lower.
     Quality { level: u8 },
 }
 
@@ -167,39 +172,39 @@ impl Config {
     /// them the "left, right front speakers" and the "rear center
     /// speakers".
     ///
-    /// Spec reading: Table 42 lists each configuration's elements "in order
-    /// received", and the speakers each maps to, those of a
-    /// `channel_pair_element()` as "left, right": its first channel is the
-    /// left, as clause 1.6.3.5 of ISO/IEC 14496-3 says outright ("the first
-    /// channel element that occurs within the channel pair maps to the next
-    /// speaker listed"). Settled by decoding with ffmpeg (black box): it
-    /// gives each input channel whole in one of its output channels, at its
-    /// level and sign, in the layout it names, its channels in its order:
-    ///
-    /// | `channels` | ffmpeg's layout | Its channels, from the input's |
-    /// |---|---|---|
-    /// | 3 | 3.0 | FL left, FR right, FC center |
-    /// | 4 | 4.0 | FL left, FR right, FC center, BC rear surround |
-    /// | 5 | 5.0 | FL left, FR right, FC center, BL left surround, BR right surround |
-    /// | 6 | 5.1 | FL left, FR right, FC center, LFE, BL left surround, BR right surround |
-    /// | 8 | 7.1 | FL left center, FR right center, FC center, LFE, BL left surround, BR right surround, SL left, SR right |
-    ///
-    /// ffmpeg names configuration 7 otherwise than both standards: as its
-    /// "7.1", whose front left and right, FL and FR, carry the first pair,
-    /// the left and right center front speakers of Table 42, and whose side
-    /// left and right, SL and SR, the second, its outside front speakers.
-    /// The conformance test is
-    /// `ffmpeg_maps_each_channel_of_configurations_3_to_7`.
-    ///
-    /// FAAD2 (black box) also gives each input channel whole in one of its
-    /// output channels, at its level and sign, but names none of them in
-    /// its raw output, so it does not settle which channel of a pair is the
-    /// left: it gives those of 5.1 in ffmpeg's order, and those of the other
-    /// configurations in the order the stream sends them, the input's; the
-    /// conformance test is
-    /// `faad_maps_each_channel_of_configurations_3_to_7`.
-    ///
     /// [`Encoder::new`]: super::Encoder::new
+    //
+    // Spec reading: Table 42 lists each configuration's elements "in order
+    // received", and the speakers each maps to, those of a
+    // `channel_pair_element()` as "left, right": its first channel is the
+    // left, as clause 1.6.3.5 of ISO/IEC 14496-3 says outright ("the first
+    // channel element that occurs within the channel pair maps to the next
+    // speaker listed"). Settled by decoding with ffmpeg (black box): it
+    // gives each input channel whole in one of its output channels, at its
+    // level and sign, in the layout it names, its channels in its order:
+    //
+    // | `channels` | ffmpeg's layout | Its channels, from the input's |
+    // |---|---|---|
+    // | 3 | 3.0 | FL left, FR right, FC center |
+    // | 4 | 4.0 | FL left, FR right, FC center, BC rear surround |
+    // | 5 | 5.0 | FL left, FR right, FC center, BL left surround, BR right surround |
+    // | 6 | 5.1 | FL left, FR right, FC center, LFE, BL left surround, BR right surround |
+    // | 8 | 7.1 | FL left center, FR right center, FC center, LFE, BL left surround, BR right surround, SL left, SR right |
+    //
+    // ffmpeg names configuration 7 otherwise than both standards: as its
+    // "7.1", whose front left and right, FL and FR, carry the first pair,
+    // the left and right center front speakers of Table 42, and whose side
+    // left and right, SL and SR, the second, its outside front speakers.
+    // The conformance test is
+    // `ffmpeg_maps_each_channel_of_configurations_3_to_7`.
+    //
+    // FAAD2 (black box) also gives each input channel whole in one of its
+    // output channels, at its level and sign, but names none of them in
+    // its raw output, so it does not settle which channel of a pair is the
+    // left: it gives those of 5.1 in ffmpeg's order, and those of the other
+    // configurations in the order the stream sends them, the input's; the
+    // conformance test is
+    // `faad_maps_each_channel_of_configurations_3_to_7`.
     pub fn new(sample_rate: u32, channels: usize, rate: Rate) -> Self {
         Self {
             sample_rate,
@@ -405,8 +410,11 @@ pub enum ConfigError {
     /// above those of the decoder's input buffer, 6144 a channel, the
     /// low frequency enhancement channel not counted (clauses 8.2.3.1 and
     /// 8.2.3.3), or in ADTS those of a frame of 4608 bytes where they are
-    /// fewer, as in 7.1, the longest frame FAAD2 decodes; less a byte for
-    /// the bit reservoir.
+    /// fewer, as in 7.1; less a byte for the bit reservoir.
+    //
+    // 4608 bytes is the longest ADTS frame FAAD2 decodes: see the
+    // `Spec reading:` at `reservoir::MAX_ADTS_FRAME_LEN`, and its
+    // conformance test `faad_decodes_no_frame_longer_than_4608_bytes`.
     UnsupportedBitrate {
         bits_per_second: u32,
         min: u32,
