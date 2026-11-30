@@ -1104,11 +1104,13 @@ fn estimated_gain(counting: &Counting) -> u8 {
 
 /// `log2(x)` for positive normal `x`, within 0.09: the bits of `x` taken as
 /// a fixed-point number, where the exponent gives the integer part and the
-/// mantissa `m` the fraction, approximating `log2(1 + m)` with `m`.
+/// mantissa `m` the fraction, approximating `log2(1 + m)` with `m`. The
+/// bits of a positive `x` are below 2^63, and are converted as a signed
+/// integer, which the processor converts in one instruction.
 fn approximate_log2(x: f64) -> f64 {
     const MANTISSA_BITS: u32 = 52;
     const EXPONENT_BIAS: f64 = 1023.0;
-    x.to_bits() as f64 / (1u64 << MANTISSA_BITS) as f64 - EXPONENT_BIAS
+    x.to_bits() as i64 as f64 / (1u64 << MANTISSA_BITS) as f64 - EXPONENT_BIAS
 }
 
 #[cfg(test)]
