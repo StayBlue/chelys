@@ -284,14 +284,19 @@ fn coarsest_step(scaled: &[f64], lines: &[f64], weights: &[f64], allowed: f64) -
         if truncate((largest * scale + MAGIC_NUMBER).min(BEYOND_MAGNITUDE)) == 0 {
             return false;
         }
+        // The sum of errors, none of them negative, only grows: once past
+        // `allowed`, it stays past it.
         let mut distortion = 0.0;
         for ((&scaled, &x), &weight) in scaled.iter().zip(lines).zip(weights) {
             let magnitude = truncate((scaled * scale + MAGIC_NUMBER).min(BEYOND_MAGNITUDE));
             let requantized = powers[(magnitude as u32).min(MAX_MAGNITUDE) as usize];
             let error = x.abs() - requantized * gain;
             distortion += error * error * weight;
+            if distortion > allowed {
+                return false;
+            }
         }
-        distortion <= allowed
+        true
     };
     let start = (16.0 / 3.0 * (largest / MAX_QUANT).log2()).ceil() + f64::from(SF_OFFSET);
     let start = start.clamp(0.0, 255.0) as u8;
