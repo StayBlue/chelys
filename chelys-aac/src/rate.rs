@@ -65,7 +65,8 @@ pub const BLENDED_QUIET_DB: std::ops::RangeInclusive<f64> = 3.1..=9.1;
 pub const INTENSITY_DB: std::ops::RangeInclusive<f64> = 3.8..=7.0;
 
 /// How far, in dB, the threshold in quiet is lowered at a variable or mean
-/// rate, at noise offsets up to the start of [`LOWERED_QUIET_DB`] (see
+/// rate, at noise offsets up to the start of [`LOWERED_QUIET_DB`], and at a
+/// constant rate where the model reads it as noise has it (see
 /// [`StreamConfig::quiet_lowered_db`]).
 ///
 /// [`StreamConfig::quiet_lowered_db`]: crate::stream::StreamConfig::quiet_lowered_db

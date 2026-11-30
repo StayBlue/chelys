@@ -27,6 +27,14 @@ use crate::tns::analysis::{Shaping, target_bands};
 use crate::tns::{NoiseGains, Tns};
 use crate::window::{SHORT_WINDOWS, WindowSequence, Windows};
 
+/// The least share of a pair's bits, beyond those of its channels without
+/// lines, that each of its channels coded with lines is given where they
+/// share them by need (see [`ElementEncoder::code_element`]).
+const LEAST_SHARE: f64 = 0.125;
+
+/// [`LEAST_SHARE`] in frames of eight short windows.
+const LEAST_SHORT_SHARE: f64 = 0.4;
+
 /// One channel of the element: its samples not yet coded, and what codes
 /// them.
 #[derive(Debug)]
@@ -274,6 +282,16 @@ pub struct ElementEncoder {
     /// Whether the bits the loops leave are spent, as at a variable or mean
     /// rate (see [`ChannelCoding::spend_all`]).
     spend_all: bool,
+    /// Whether a pair's channels share its bits by what their lines take
+    /// within their allowance, rather than equally (see
+    /// [`code_element`](Self::code_element)).
+    shares_by_need: bool,
+    /// The bits the bands of the first window group of the frame prepared
+    /// take within their allowance, as [`middle_side::choose`] estimated
+    /// them, left, right, middle and side, where it did, and its lines are
+    /// still those it estimated them of (see
+    /// [`bits_within_allowance`](Self::bits_within_allowance)).
+    band_bits: [Option<[u32; 4]>; MAX_BANDS],
     /// The factor by which each allowed distortion is raised, that of a
     /// variable or mean rate's noise offset; 1 at a constant rate.
     noise_factor: f64,
@@ -383,6 +401,8 @@ impl ElementEncoder {
             quiet: quiet.reading,
             within_allowance,
             spend_all: within_allowance,
+            shares_by_need: false,
+            band_bits: [None; MAX_BANDS],
             noise_factor: 1.0,
             tns: true,
             tns_around_attacks: false,
@@ -439,6 +459,14 @@ impl ElementEncoder {
     /// on.
     pub fn set_noise_factor(&mut self, factor: f64) {
         self.noise_factor = factor;
+    }
+
+    /// Has a pair's channels share its bits by what their lines take within
+    /// their allowance, as where it is its frame's only element at a
+    /// constant rate (see
+    /// [`code_element`](Self::code_element)).
+    pub fn share_by_need(&mut self) {
+        self.shares_by_need = true;
     }
 
     /// Has the channels of the frames quantized from now on quantized
@@ -921,6 +949,7 @@ impl ElementEncoder {
     /// middle and side, with the bands of noise that its right channel
     /// takes from the left in intensity stereo.
     fn joint(&mut self) {
+        self.band_bits = [None; MAX_BANDS];
         self.ms = MsMask::NONE;
         self.intensity = Intensity::NONE;
         if self.common_window {
@@ -1104,6 +1133,7 @@ impl ElementEncoder {
             ],
             &self.intensity,
             &left.noise,
+            &mut self.band_bits,
         );
         let mut lines_mid_side = 0;
         for band in stereo::bands(windows, fs, self.ms, &self.intensity, &left.noise) {
@@ -1320,6 +1350,7 @@ impl ElementEncoder {
                 }
             }
         }
+        self.band_bits = [None; MAX_BANDS];
         let prepared = &mut self.prepared[c];
         let unshaped = &*prepared.unshaped;
         noise_substitution::measure(windows, fs, &mut prepared.noise, unshaped);
@@ -1354,14 +1385,89 @@ impl ElementEncoder {
     /// Spec gap: Annex C does not say how the bits of a frame are shared
     /// between its channels, whose loops each fit one channel's lines to the
     /// bits they are given (clause C.7.1). A silent channel is given what it
-    /// costs, the bits of a channel without lines, and the others equal
-    /// shares of the rest, so that a channel codes alike whichever of a
-    /// pair it is. Shares in proportion to each channel's `bit_allocation`
-    /// were tried, and starved channels: the allocation is 0 in most frames
-    /// of music, where the perceptual entropy is negative (see
+    /// costs, the bits of a channel without lines. At a constant rate, a
+    /// pair that is its frame's only element, as in stereo, shares the rest
+    /// by need: each channel is given its bits without lines, and of the
+    /// rest a share in proportion to what its lines take within their
+    /// allowance, but no less than [`LEAST_SHARE`] of it, or in frames of
+    /// eight short windows [`LEAST_SHORT_SHARE`] (see
+    /// [`shares_by_need`](Self::shares_by_need)). Otherwise the channels
+    /// coded with lines are given equal shares of the rest. Either way, a
+    /// channel codes alike whichever of a pair it is. Shares in proportion
+    /// to each channel's `bit_allocation` were tried, and starved channels:
+    /// the allocation is 0 in most frames of music, where the perceptual
+    /// entropy is negative (see
     /// [`Analysis::bit_allocation`](crate::psychoacoustic::Analysis::bit_allocation)),
     /// and a channel whose allocation was 0 beside one whose was not was
     /// left the bits of a channel without lines.
+    ///
+    /// Equal shares spent bits on the channel that needs fewer, most often
+    /// the side channel of a pair coded as middle and side, as each
+    /// channel's loops take the finest step that fits whatever its bands
+    /// need. Graded with PEAQ (GstPEAQ 0.6.1, black box), on the tuning set
+    /// of 51 tracks of 9 kinds of music at 44.1 kHz in stereo, with the
+    /// threshold in quiet unlowered (see
+    /// [`StreamConfig::quiet_lowered_db`](crate::stream::StreamConfig::quiet_lowered_db)),
+    /// shares by need without a least share gave means of -3.169, -0.897
+    /// and -0.200 at 64, 128 and 192 kbit/s, against -3.356, -1.072 and
+    /// -0.211 with equal shares, better on 41, 49 and 35 of the tracks;
+    /// hip-hop, the nearest to mono, gained the most, 0.35 at 128 kbit/s.
+    /// At 128 kbit/s, shares in proportion to the need to the power 0.7 or
+    /// 1.5 gave -0.900 and -0.934; halfway between need and equal shares,
+    /// -0.928; and shares by the one offset to every `xmin` at which the
+    /// two channels' bits within their allowance sum to the pair's, -0.890,
+    /// in 30% more time.
+    ///
+    /// Without a least share, a channel whose lines all lie within their
+    /// allowance was given only its bits without lines, and sent none, as
+    /// where the rule of `find_silence` is applied to every channel within
+    /// its allowance: pink noise panned 8 dB to the left and fading out by
+    /// 80 dB (as in the conformance test `a_panned_fade_keeps_its_image`)
+    /// lost its side channel at 128 and 192 kbit/s, its two channels falling
+    /// to one level. With a least share of an eighth, at 128 kbit/s, each
+    /// channel decoded within 0.8 dB of its level and their difference
+    /// within 1.0 dB of the input's, against 0.5 and 0.5 dB with equal
+    /// shares, and the mean grade of the tuning set, with the threshold in
+    /// quiet lowered, was -0.773 against -0.774 without; with a quarter,
+    /// within 0.6 and 0.7 dB, and -0.781.
+    ///
+    /// In frames of eight short windows, coded for an attack, shares by need
+    /// starved the side channel of a pair coded as middle and side, which
+    /// tells apart the attacks of its two channels: within its allowance
+    /// it needed a fourteenth of what the middle did, and was given the
+    /// least share. One-sample impulses over a quiet tone, one in each
+    /// channel of a pair at 96 kHz and 96 kbit/s, 517 samples apart (the
+    /// conformance test
+    /// `impulses_over_a_quiet_tone_are_coded_with_short_windows`), came back
+    /// at 0.167 to 0.355 of their 0.3, against 0.225 to 0.353 with equal
+    /// shares, their error within 256 samples of them 2.4 dB louder on
+    /// average, and up to 8.8 dB at one; in pairs at 8 to 64 kHz it was
+    /// 0.2 to 10 dB quieter on average. So such frames share by need within
+    /// [`LEAST_SHORT_SHARE`] and its complement: the impulses came back at
+    /// 0.189 to 0.355, their error 0.6 dB louder at 96 kHz than with equal
+    /// shares, and up to 4.7 dB at one, and 0.4 to 2.2 dB quieter at 8 to
+    /// 64 kHz. Equal shares in such frames left the last frame of a sweep
+    /// that ends abruptly, coded with short windows, with 70% more error:
+    /// the sweep of `snr_rises_with_the_bitrate` decoded at 46.1 dB at 96
+    /// kbit/s, against 49.2 dB, and the sweep of
+    /// `temporal_noise_shaping_costs_a_sweep_little` 1.2 dB worse shaped
+    /// than unshaped; with shares of 0.25 to 0.4, alike, their impulses at
+    /// 0.189. On the tuning set, equal shares in such frames lowered the
+    /// mean grades by 0.009, 0.005 and 0.001 at 64, 128 and 192 kbit/s.
+    ///
+    /// In configurations of more than one element, which share the frame's
+    /// bits by their channels (see `StreamEncoder::quantize`), shares by
+    /// need left an element without lines: in 4 channels at 48 kHz and 11
+    /// kbit/s, the front pair spent the bits its side channel did not need,
+    /// which the center channel, whose share was too small for any line,
+    /// had been quantized again with, and the center sent no lines in most
+    /// frames (the test `an_element_left_without_lines_takes_the_bits_left`);
+    /// with the elements sharing the frame's bits by need too, it sent none
+    /// in 10 of 137. At a variable or mean rate, where the channels take
+    /// what their noise within its allowance takes, shares by need graded
+    /// alike, -0.117 against -0.117 at level 80 of the quality scale and
+    /// -1.020 against -1.020 at a mean of 128 kbit/s, and frames fitted to
+    /// their least bits lost the panned fade's side channel as above.
     ///
     /// Each channel is quantized in its share and the bits that those
     /// quantized before it left: a channel's loops take the finest step
@@ -1413,6 +1519,9 @@ impl ElementEncoder {
             } else {
                 share
             };
+        }
+        if self.shares_by_need && self.coded_channels() == 2 {
+            budgets = self.shares_by_need(budgets);
         }
         let order = self.order();
         let in_intensity = self.in_intensity();
@@ -1546,6 +1655,69 @@ impl ElementEncoder {
             }
             _ => unreachable!("an element of one channel or two"),
         }
+    }
+
+    /// The bits of a pair whose channels are both coded with lines,
+    /// `budgets` in all, shared between them: each is given the bits of
+    /// its channel without lines, and of the rest a share in proportion to
+    /// the bits its lines take within their allowance (see
+    /// [`bits_within_allowance`](Self::bits_within_allowance)), within
+    /// [`LEAST_SHARE`] and its complement, or in frames of eight short
+    /// windows [`LEAST_SHORT_SHARE`] and its complement; `budgets` as they
+    /// are where neither channel's lines take any.
+    fn shares_by_need(&self, budgets: [u32; 2]) -> [u32; 2] {
+        let lineless = self.lineless.channels_with_tns;
+        let total = budgets[0] + budgets[1];
+        let rest = total.saturating_sub(lineless[0] + lineless[1]);
+        let needs = [0, 1].map(|c| f64::from(self.bits_within_allowance(c)));
+        let sum = needs[0] + needs[1];
+        if sum == 0.0 {
+            return budgets;
+        }
+        let long =
+            (self.prepared.iter()).all(|c| c.windows.sequence.transform() == Transform::Long);
+        let least = if long { LEAST_SHARE } else { LEAST_SHORT_SHARE };
+        let share = (needs[0] / sum).clamp(least, 1.0 - least);
+        let first = (lineless[0] + (f64::from(rest) * share) as u32).min(total);
+        [first, total - first]
+    }
+
+    /// The bits that the lines of channel `c` of the frame prepared take
+    /// with each scalefactor band at the coarsest step within its allowed
+    /// distortion `xmin`, its bands of noise left out: those of each
+    /// band's lines in its best codebook alone, as the choice of M/S
+    /// stereo estimates them (see [`band_bits`](loops::inner::band_bits)),
+    /// and taken from its estimates where it made them.
+    fn bits_within_allowance(&self, c: usize) -> u32 {
+        let prepared = &self.prepared[c];
+        let fs = self.sampling_frequency;
+        let mut scratch = loops::inner::BandScratch::default();
+        let bands = stereo::bands(
+            prepared.windows,
+            fs,
+            self.ms,
+            &self.intensity,
+            &prepared.noise,
+        );
+        bands
+            .filter(|band| band.coding != BandCoding::Noise)
+            .map(|band| {
+                let estimated = (band.group == 0)
+                    .then(|| self.band_bits[band.sfb])
+                    .flatten();
+                if let Some(bits) = estimated {
+                    let mid_side = band.coding == BandCoding::MidSide;
+                    return bits[2 * usize::from(mid_side) + c];
+                }
+                let range = band.lines;
+                loops::inner::band_bits(
+                    &prepared.spectrum[range.clone()],
+                    &prepared.weights[range],
+                    prepared.xmin[band.group][band.sfb],
+                    &mut scratch,
+                )
+            })
+            .sum()
     }
 
     /// The order in which [`code_element`](Self::code_element) quantizes the
@@ -1901,6 +2073,81 @@ mod tests {
                 0.25 * ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5)
             })
             .collect()
+    }
+
+    /// A pair at 44.1 kHz of `left` and `right`, its fifth frame prepared,
+    /// in long windows.
+    fn prepared_pair(left: &[f64], right: &[f64]) -> ElementEncoder {
+        let fs = SamplingFrequency::Hz44100;
+        let mut encoder = ElementEncoder::new(
+            fs,
+            ElementKind::Pair,
+            None,
+            None,
+            QuietThreshold::Noise,
+            false,
+        );
+        encoder.push(&[left, right]);
+        encoder.prime();
+        for frame in 0..5 {
+            let start = frame * FRAME_SAMPLES;
+            encoder.look_ahead(start + FRAME_SAMPLES, false);
+            encoder.prepare(start, true);
+        }
+        encoder
+    }
+
+    /// A pair whose channels need unlike bits within their allowance shares
+    /// its bits by need, the one that needs far fewer given its least share
+    /// of those beyond its channels without lines, and a pair of like
+    /// channels about equal shares; either way the pair's bits are kept,
+    /// however its budgets were split.
+    #[test]
+    fn a_pair_shares_its_bits_by_need_within_the_least_share() {
+        let len = 7 * FRAME_SAMPLES;
+        let loud = noise(len, 31);
+        let quiet: Vec<f64> = noise(len, 32).iter().map(|x| 0.003 * x).collect();
+        let alike = noise(len, 33);
+        for (right, unlike) in [(&quiet, true), (&alike, false)] {
+            let encoder = prepared_pair(&loud, right);
+            assert_eq!(encoder.coded_channels(), 2);
+            let needs = [0, 1].map(|c| encoder.bits_within_allowance(c));
+            let lineless = encoder.lineless.channels_with_tns;
+            for budgets in [[1500, 1500], [400, 2600]] {
+                let total = budgets[0] + budgets[1];
+                let rest = f64::from(total - lineless[0] - lineless[1]);
+                let shares = encoder.shares_by_need(budgets);
+                assert_eq!(shares[0] + shares[1], total, "{needs:?}");
+                let second = f64::from(shares[1] - lineless[1]) / rest;
+                if unlike {
+                    // Its need alone would give it under an eighth.
+                    let by_need = f64::from(needs[1]) / f64::from(needs[0] + needs[1]);
+                    assert!(by_need < 0.1, "{needs:?}");
+                    assert!((second - 0.125).abs() < 1e-3, "{needs:?}: {second}");
+                } else {
+                    assert!((second - 0.5).abs() < 0.1, "{needs:?}: {second}");
+                }
+            }
+        }
+    }
+
+    /// A pair whose lines all lie within their allowance, though not zero,
+    /// keeps its budgets as they are.
+    #[test]
+    fn a_pair_whose_lines_need_no_bits_keeps_its_budgets() {
+        let len = 7 * FRAME_SAMPLES;
+        let [left, right] = [41, 42].map(|seed| {
+            noise(len, seed)
+                .iter()
+                .map(|x| 1e-6 * x)
+                .collect::<Vec<_>>()
+        });
+        let encoder = prepared_pair(&left, &right);
+        assert_eq!(encoder.coded_channels(), 2);
+        assert_eq!([0, 1].map(|c| encoder.bits_within_allowance(c)), [0, 0]);
+        for budgets in [[1500, 1500], [400, 2600]] {
+            assert_eq!(encoder.shares_by_need(budgets), budgets);
+        }
     }
 
     /// Pairs of channels alike and unlike, silent and not, with attacks in

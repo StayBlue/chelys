@@ -130,9 +130,14 @@ fn ffmpeg_and_faad_decode_variable_and_mean_rates() {
 
 /// Pink noise panned to the left, 8 dB louder there than in the right
 /// channel, fading out over 4 s by 80 dB, from -20 dB below full scale in
-/// the left channel, is coded to -100 dB at variable and mean rates, as
-/// ffmpeg decodes it: in each window of 0.1 s, at 0 dB, each channel
-/// within 1.5 dB of its level and the left channel louder than the right
+/// the left channel, is coded to -100 dB at constant, variable and mean
+/// rates, as ffmpeg decodes it: at 128 and 192 kbit/s, in each window of
+/// 0.1 s, each channel within 1.5 dB of its level and the left channel
+/// louder than the right by 8 dB within 2 dB, where a pair's channels share
+/// its bits by need (they decoded within 0.8 and 1.0 dB at 128 kbit/s, and
+/// 0.5 and 0.7 dB at 192; given no least share, the side channel fell
+/// silent and the two channels to one level, 8 dB off); at a noise offset
+/// of 0 dB, each channel within 1.5 dB of its level and the left channel louder than the right
 /// by 8 dB within 2 dB, and alike at 4 dB, where the threshold in quiet is
 /// lowered by 6.7 dB and read between its two readings (before the bits
 /// the loops leave were spent, its worst windows were 1.7 and 2.1 dB off,
@@ -186,6 +191,20 @@ fn a_panned_fade_keeps_its_image() {
         10.0 * (power + 1e-30).log10()
     };
     for (rate, level_db, image_db) in [
+        (
+            Rate::Constant {
+                bits_per_second: 128_000,
+            },
+            1.5,
+            2.0,
+        ),
+        (
+            Rate::Constant {
+                bits_per_second: 192_000,
+            },
+            1.5,
+            2.0,
+        ),
         (
             Rate::Variable {
                 noise_offset_db: 0.0,

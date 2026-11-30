@@ -369,8 +369,10 @@ impl StreamConfig {
     /// Those grades were taken with the partition below the cap of `bval(b)`
     /// as wide as the distance to the capped value above it, and before a
     /// silent channel left with lines by bands coded as middle and side was
-    /// coded silent (see `ElementEncoder::find_silence`). As coded now, the
-    /// means are -3.357, -1.074 and -0.213 at 64, 128 and 192 kbit/s. At
+    /// coded silent (see `ElementEncoder::find_silence`). So coded, before
+    /// a pair's channels shared their bits by need and the threshold in
+    /// quiet was lowered at constant rates (see [`Self::quiet_lowered_db`]),
+    /// the means were -3.357, -1.074 and -0.213 at 64, 128 and 192 kbit/s. At
     /// 128 kbit/s, every kind of music gained, analog recordings the most,
     /// 0.187, and their worst track rose from -2.472 to -1.681. At 96 and
     /// 80 kbit/s, the means are -2.332 and -3.071, against -2.500 and
@@ -444,13 +446,17 @@ impl StreamConfig {
     /// variable or mean rate, by [`rate::QUIET_LOWERING_DB`] where the noise
     /// offset, or at a mean rate the offset of its nominal rate, is at the
     /// lower end of [`rate::LOWERED_QUIET_DB`] or below, by none at its upper
-    /// end or above, and in dB evenly between; at a constant rate, by none.
+    /// end or above, and in dB evenly between; at a constant rate, by
+    /// [`rate::QUIET_LOWERING_DB`] where the model reads the threshold as
+    /// noise has it (see [`Self::quiet_threshold`]), and by none where it
+    /// reads it as printed.
     ///
-    /// Spec gap: Annex C puts the threshold in quiet at a level relative to
-    /// an LSB of 16-bit PCM (step 11), and does not say at what level the
-    /// signal is played. At a constant rate, the bits the rate brings code
-    /// what lies below it where the music leaves them spare; at a variable
-    /// rate, a frame takes only the bits its allowance needs, and a quiet or
+    /// Spec reading: this deliberately departs from step 11, which puts the
+    /// threshold in quiet at a level relative to an LSB of 16-bit PCM, the
+    /// level of a sine of +-1/2 LSB, whatever level the signal is played at,
+    /// which Annex C does not say. Lowered, the threshold is that of the
+    /// signal played as much louder. At a variable rate, a
+    /// frame takes only the bits its allowance needs, and a quiet or
     /// sparse passage, whose bands the threshold in quiet governs, takes
     /// few. PEAQ (GstPEAQ 0.6.1, black box), which takes full scale to be
     /// played at 92 dB, louder than the threshold assumes, heard what those
@@ -492,6 +498,37 @@ impl StreamConfig {
     /// bandwidth, as without the threshold there (see
     /// [`Self::quiet_threshold`]).
     ///
+    /// At a constant rate, the bits the rate brings were spent alike on
+    /// what the loops left above the threshold, and where they fell short
+    /// of the allowance, PEAQ heard it too. Lowered by 20 dB, with a pair's
+    /// channels sharing their bits by need, before they were given a least
+    /// share (see `ElementEncoder::code_element`), the tuning set graded
+    /// -0.774 at 128 kbit/s and -0.120 at 192, against -0.897 and -0.200
+    /// unlowered, better on 50 tracks of the 51 at each. At 128 kbit/s,
+    /// three quarters of the gain lay in PEAQ's noise-to-mask ratio, and
+    /// less than a tenth in its bandwidth of the coding, which rose by 0.17
+    /// kHz; the frames PEAQ found distorted fell from 24% to 10%. Lowered
+    /// by 30 dB, the means were
+    /// -0.766 and -0.109, and by 40 dB at 128 kbit/s -0.765. At 64 kbit/s,
+    /// where the threshold is read as printed, lowered by 20 dB the mean
+    /// was -3.152 against -3.169, and by 30 dB -3.166; and at the lowest
+    /// rates the lowering took bits from what the threshold left audible:
+    /// a tone of 1 kHz beside silence at 6.5 kbit/s decoded at an SNR of
+    /// 5.4 dB, against more than 10 dB unlowered (the conformance test
+    /// `a_tone_beside_silence_decodes_alike_in_either_channel`). Where the
+    /// signal is far above the threshold, the lowering has the loops code
+    /// what lies far below it, at its cost: steady tones and sweeps decoded
+    /// at an SNR up to 7 dB lower (the conformance test
+    /// `snr_rises_with_the_bitrate`).
+    ///
+    /// In mono, on the tuning set mixed down to the mean of its channels,
+    /// lowered by 20 dB the means at 64 and 128 kbit/s were -1.251 and
+    /// 0.065, against -1.327 and 0.034 unlowered, better on 48 and 47 of
+    /// the 51 tracks. Configurations of more than two channels, which PEAQ
+    /// does not grade, are lowered alike, as at a variable rate: each
+    /// channel's model reads its own threshold, and the level the stream is
+    /// played at is the same for all of them.
+    ///
     /// The lowering falls with the offset, so that the allowance of a band
     /// that the threshold in quiet governs rises with the offset, by 4.3 dB
     /// for each dB over [`rate::LOWERED_QUIET_DB`], and a stream's length
@@ -499,8 +536,11 @@ impl StreamConfig {
     /// is quiet, the test `the_length_falls_with_the_offset_without_a_break`
     /// sweeps quiet noise in steps of 0.1 dB.
     pub fn quiet_lowered_db(&self) -> f64 {
-        self.variable_offset_db()
-            .map_or(0.0, rate::quiet_lowered_db)
+        match self.variable_offset_db() {
+            Some(noise_offset_db) => rate::quiet_lowered_db(noise_offset_db),
+            None if self.quiet_threshold() == QuietThreshold::Noise => rate::QUIET_LOWERING_DB,
+            None => 0.0,
+        }
     }
 
     /// The bits for each sample of each channel of the NCC.
@@ -561,7 +601,7 @@ impl StreamEncoder {
     fn with_quiet(config: StreamConfig, quiet: Quiet) -> Self {
         let rate = FrameRate::new(&config)
             .unwrap_or_else(|| panic!("a stream that cannot be written: {config:?}"));
-        let elements = (config.channel_configuration.elements().iter())
+        let mut elements: Vec<ElementEncoder> = (config.channel_configuration.elements().iter())
             .map(|&kind| {
                 ElementEncoder::new(
                     config.sampling_frequency,
@@ -573,6 +613,9 @@ impl StreamEncoder {
                 )
             })
             .collect();
+        if let ([element], false) = (&mut elements[..], config.control.is_variable()) {
+            element.share_by_need();
+        }
         Self {
             config,
             rate,
@@ -833,7 +876,8 @@ impl StreamEncoder {
     /// it can be coded in (see [`ElementEncoder::least_bits`]), and the
     /// bits beyond them are shared by the elements in proportion to the
     /// channels each codes with lines, so that each channel has about an
-    /// equal share, as within an element. The elements are quantized one
+    /// equal share, as within a pair of a frame of more than one element
+    /// (see `ElementEncoder::code_element`). The elements are quantized one
     /// after another, each in its share of the bits the elements before it
     /// left, so that what one leaves goes to those quantized after it: a
     /// low frequency enhancement channel first, which sends a few lines
@@ -1278,14 +1322,14 @@ mod tests {
         let reservoir = config.reservoir().unwrap();
         // Noise falling with frequency, whose perceptual entropy asks for no
         // bits beyond the mean, and which takes all it is given, but for
-        // what the loops leave: quiet enough, at some -46 dB below full
-        // scale, that the threshold in quiet, taken as noise has it, keeps
-        // its perceptual entropy low.
+        // what the loops leave: quiet enough, at some -66 dB below full
+        // scale, that the threshold in quiet, taken as noise has it and
+        // lowered as at a constant rate, keeps its perceptual entropy low.
         let red = |seed| {
             let mut y = 0.0;
             (noise(301 * FRAME_SAMPLES, seed).into_iter())
                 .map(|x| {
-                    y = 0.99 * y + 0.01 * x;
+                    y = 0.99 * y + 0.001 * x;
                     y
                 })
                 .collect::<Vec<f64>>()
@@ -2045,7 +2089,12 @@ mod tests {
         assert_eq!(lowered(0.0), rate::QUIET_LOWERING_DB);
         assert!((lowered(3.0) - rate::QUIET_LOWERING_DB / 2.0).abs() < 1e-9);
         assert_eq!(lowered(6.0), 0.0);
-        assert_eq!(config(Framing::Adts, 128_000).quiet_lowered_db(), 0.0);
+        let constant = config(Framing::Adts, 128_000);
+        assert_eq!(constant.quiet_lowered_db(), rate::QUIET_LOWERING_DB);
+        // Read as printed, at a constant rate the threshold is not lowered.
+        let printed = config(Framing::Adts, 64_000);
+        assert_eq!(printed.quiet_threshold(), QuietThreshold::Printed);
+        assert_eq!(printed.quiet_lowered_db(), 0.0);
         for (offset, few) in [(-3.0, false), (12.0, true)] {
             let config = StreamConfig {
                 noise_substitution: true,
@@ -2178,7 +2227,7 @@ mod tests {
     /// At a variable rate at a low offset, noise some 60 dB below full
     /// scale, whose bands the threshold in quiet governs, is coded with the
     /// threshold lowered, in frames more than twice as long as without (2177
-    /// bytes against 780); at a constant rate nothing is lowered.
+    /// bytes against 780); at a constant rate it is lowered too.
     #[test]
     fn quiet_noise_is_coded_further_where_the_threshold_is_lowered() {
         let len = 6 * FRAME_SAMPLES;
@@ -2208,7 +2257,10 @@ mod tests {
             unlowered.len()
         );
         let constant = config(Framing::Adts, 128_000);
-        assert_eq!(bytes(constant, true), bytes(constant, false));
+        assert_eq!(constant.quiet_lowered_db(), rate::QUIET_LOWERING_DB);
+        let (lowered, unlowered) = (bytes(constant, true), bytes(constant, false));
+        assert_eq!(frames_of(constant, &[&left, &right]).concat(), lowered);
+        assert_ne!(lowered, unlowered);
     }
 
     /// At a mean rate, a second of loud noise, which takes far more than

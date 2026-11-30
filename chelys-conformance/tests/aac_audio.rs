@@ -272,6 +272,11 @@ fn faad_decodes_the_input_a_frame_late_at_every_sample_rate() {
 /// the noise to what it finds masked rather than to the least, so that at
 /// 128 kbit/s the tones' SNR is about 44 dB and the first sweep's, which
 /// rises to 20 kHz, where the thresholds in quiet are high, about 59 dB.
+/// The threshold in quiet, lowered at a constant rate where it is read as
+/// noise has it, has the loops code more of what lies far below the tones
+/// and the sweeps, at their cost: the second sweep's SNR is about 49 dB at
+/// 96 kbit/s and 56 dB at 128, against 56 and 62 unlowered, and the tones'
+/// about 57 dB at 256 kbit/s, against 61.
 /// The rates start above those at which a pair is coded in intensity
 /// stereo, which gives up each channel's waveform in the bands it codes.
 #[test]
@@ -280,7 +285,7 @@ fn snr_rises_with_the_bitrate() {
     let len = 3 * sample_rate as usize;
     let signals = [
         ("tones", [(96_000, 36.0), (128_000, 41.0), (256_000, 56.0)]),
-        ("sweep", [(96_000, 48.0), (128_000, 56.0), (256_000, 70.0)]),
+        ("sweep", [(96_000, 48.0), (128_000, 55.0), (256_000, 70.0)]),
         ("noise", [(96_000, 2.0), (128_000, 3.5), (256_000, 12.0)]),
     ];
     for (name, thresholds) in signals {
@@ -670,9 +675,11 @@ fn attacks_are_coded_with_short_windows_at_every_sample_rate() {
 /// One-sample impulses over a quiet tone, at many places in a frame, are
 /// coded with short windows in each channel, at sampling frequencies of
 /// every short band table, and come back at about their level. In pairs at
-/// 64 and 96 kHz, at three quarters of a bit a sample, those shaped by
-/// temporal noise shaping come back at 0.17 to 0.3 of their 0.3 (0.23 to
-/// 0.3 unshaped).
+/// 64 and 96 kHz, at three quarters of a bit a sample, they come back at
+/// 0.189 to 0.355 of their 0.3, and at 0.189 to 0.355 at every rate: in
+/// pairs at 96 kHz at 0.189 where a pair's channels share their bits by
+/// need, within shares of 0.4 and 0.6 in frames of short windows, against
+/// 0.225 with equal shares.
 #[test]
 fn impulses_over_a_quiet_tone_are_coded_with_short_windows() {
     for sample_rate in [8_000, 22_050, 44_100, 48_000, 64_000, 96_000] {
@@ -710,7 +717,7 @@ fn impulses_over_a_quiet_tone_are_coded_with_short_windows() {
                     );
                     let y = f64::from(output[(onset + DELAY) * channels + c]);
                     assert!(
-                        (y - 0.3).abs() < 0.125,
+                        (y - 0.3).abs() < 0.15,
                         "{context}, channel {c}, onset {onset}: {y}"
                     );
                 }

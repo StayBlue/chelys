@@ -137,11 +137,13 @@ impl QuietThreshold {
 /// (see `noise_in_quiet`) lowered by `lowered_db`, as if the signal were
 /// played that much louder.
 ///
-/// Spec gap: step 11 puts `qsthr(b)` relative to the level of a sine wave
-/// of +-1/2 LSB of 16-bit PCM (see `quiet_reference`), whatever level the
-/// signal is played at. At a variable rate, which spends as many bits as
-/// the allowance takes, a quiet passage is coded down to that threshold
-/// and no further (see [`StreamConfig::quiet_lowered_db`]). The partitions
+/// Spec reading: lowered, this deliberately departs from step 11, which
+/// puts `qsthr(b)` relative to the level of a sine wave of +-1/2 LSB of
+/// 16-bit PCM (see `quiet_reference`), whatever level the signal is played
+/// at. At a variable rate, which spends as many bits as the allowance
+/// takes, a quiet passage is coded down to that threshold and no further,
+/// and at a constant rate, the loops shape the noise to it (see
+/// [`StreamConfig::quiet_lowered_db`] for the grades). The partitions
 /// from the cap up keep their threshold, as the threshold as noise has it
 /// keeps them (see [`QuietThreshold::Noise`]), so that the lowering codes
 /// no more above about 15 kHz at 44.1 kHz.

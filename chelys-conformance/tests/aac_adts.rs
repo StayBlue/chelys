@@ -254,10 +254,17 @@ fn ignores_data_stream_elements(decode: fn(&[u8]) -> Decoded) {
                 });
             10.0 * (signal / noise).log10()
         };
+        // The data takes bits from the audio, which is coded otherwise, and
+        // still well. Its SNR need not fall with them: with more bits, the
+        // loops code the tones' leakage that the threshold in quiet, lowered
+        // at a constant rate, leaves above it, which the SNR of the tones does
+        // not count; in mono at 48 kHz, the tones decoded at 46.6 dB with the
+        // data and 46.3 dB without.
         let (with, without) = (snr(&zeros.samples), snr(&plain.samples));
         assert!(
-            with > 20.0 && with < without,
+            with > 20.0 && without > 20.0,
             "{context}: {with:.1} dB with the data, {without:.1} dB without"
         );
+        assert_ne!(zeros.samples, plain.samples, "{context}");
     }
 }
