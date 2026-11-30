@@ -82,8 +82,8 @@ pub enum Rate {
     ///
     /// It is [`Rate::Variable`] with the noise offset the level maps to,
     /// calibrated to the scale's grades at 44.1 kHz in one channel and in
-    /// two: music in stereo averages about 138 kbit/s at level 50, 190 at
-    /// 80 and 229 at 100. Configurations of more channels take the offsets
+    /// two: music in stereo averages about 135 kbit/s at level 50, 188 at
+    /// 80 and 226 at 100. Configurations of more channels take the offsets
     /// of two, and every other sampling frequency those of 44.1 kHz. At 32
     /// and 48 kHz the grades are expected to be near the scale's, but have
     /// not been measured. At the lower sampling frequencies PEAQ grades

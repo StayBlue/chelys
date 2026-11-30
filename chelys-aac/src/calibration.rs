@@ -9,34 +9,38 @@
 //! PEAQ (GstPEAQ 0.6.1, black box) as [`quality`] defines the scale: those
 //! of [`CALIBRATION_LEVELS`] are the offsets whose mean grade over its 51
 //! tracks of nine kinds of music meets each level's target, interpolated
-//! between offsets of -15 to 12 dB swept in steps of 1.5 to 3 dB, and
-//! rounded to 0.1 dB.
+//! between offsets of -9 to 12 dB swept in steps of 1.5 to 3 dB, and
+//! rounded to 0.1 dB. They were calibrated again once the outer loop
+//! stopped where its excess no longer fell (see
+//! [`STALLED_ITERATIONS`](crate::loops::outer::STALLED_ITERATIONS)), which
+//! raised the grades at each offset: before, the levels were 0.2 to 0.4 dB
+//! lower in stereo, and 0.3 to 0.6 dB in one channel.
 
 use chelys_core::quality::{self, CALIBRATION_LEVELS};
 
 /// Offsets in dB, for each of [`CALIBRATION_LEVELS`].
 type Offsets = [f64; CALIBRATION_LEVELS.len()];
 
-/// Two channels, calibrated at 44.1 kHz: from 65 kbit/s on average at
-/// level 0 to 138 at 50, 190 at 80 and 229 at 100, where the mean grades
-/// were -0.743, -0.117 and 0.003.
+/// Two channels, calibrated at 44.1 kHz: from 63 kbit/s on average at
+/// level 0 to 135 at 50, 188 at 80 and 226 at 100, where the mean grades
+/// were -3.014, -0.734, -0.118 and 0.002.
 ///
-/// Swept, the mean grade was 0.061 at -15 dB, 0.047 at -12, 0.016 at -9,
-/// -0.012 at -7.5, -0.056 at -6, -0.124 at -4.5, -0.230 at -3, -0.399 at
-/// -1.5, -0.647 at 0, -1.056 at 1.5, -1.597 at 3, -2.168 at 4.5, -2.778 at
-/// 6, -3.068 at 7.5, -3.250 at 9 and -3.546 at 12.
-const STEREO: Offsets = [7.1, 5.1, 3.8, 2.6, 1.6, 0.4, -1.0, -2.6, -4.6, -6.9, -8.2];
+/// Swept, the mean grade was 0.020 at -9 dB, -0.007 at -7.5, -0.047 at -6,
+/// -0.108 at -4.5, -0.203 at -3, -0.351 at -1.5, -0.573 at 0, -0.961 at
+/// 1.5, -1.491 at 3, -2.073 at 4.5, -2.718 at 6, -3.031 at 7.5, -3.227 at 9
+/// and -3.522 at 12.
+const STEREO: Offsets = [7.4, 5.3, 4.1, 2.9, 1.8, 0.7, -0.6, -2.3, -4.3, -6.6, -7.9];
 
 /// One channel, calibrated at 44.1 kHz on the tracks mixed down to the
-/// mean of their channels: from 41 kbit/s on average at level 0 to 80 at
-/// 50, 106 at 80 and 123 at 100, where the mean grades were -0.736,
-/// -0.111 and 0.000.
+/// mean of their channels: from 39 kbit/s on average at level 0 to 77 at
+/// 50, 103 at 80 and 121 at 100, where the mean grades were -3.006,
+/// -0.736, -0.119 and 0.002.
 ///
-/// Swept, the mean grade was 0.069 at -15 dB, 0.059 at -12, 0.034 at -9,
-/// 0.011 at -7.5, -0.025 at -6, -0.081 at -4.5, -0.171 at -3, -0.319 at
-/// -1.5, -0.558 at 0, -0.976 at 1.5, -1.554 at 3, -2.125 at 4.5, -2.765 at
-/// 6, -3.043 at 7.5, -3.209 at 9 and -3.492 at 12.
-const MONO: Offsets = [7.3, 5.2, 4.0, 2.8, 1.8, 0.7, -0.5, -2.0, -3.9, -5.9, -7.0];
+/// Swept, the mean grade was 0.037 at -9 dB, 0.017 at -7.5, -0.015 at -6,
+/// -0.062 at -4.5, -0.137 at -3, -0.255 at -1.5, -0.450 at 0, -0.824 at
+/// 1.5, -1.378 at 3, -1.960 at 4.5, -2.655 at 6, -2.973 at 7.5, -3.165 at 9
+/// and -3.451 at 12.
+const MONO: Offsets = [7.7, 5.5, 4.4, 3.2, 2.2, 1.2, 0.1, -1.4, -3.3, -5.5, -6.7];
 
 /// The noise offset, in dB, of `level` (see
 /// [`Rate::Variable`](crate::Rate::Variable)) in `channels` channels: one
