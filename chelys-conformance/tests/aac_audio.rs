@@ -1541,45 +1541,157 @@ fn pre_echo(input: &[f64], output: &[f32], onsets: &[usize], from: usize, to: us
         .flat_map(|&onset| onset - from..onset - to)
         .map(|t| (f64::from(output[t + DELAY]) - input[t]).powi(2))
         .sum();
+    pre_echo_level(input, onsets, error, from - to)
+}
+
+/// The pre-echo of `output` as [`pre_echo`] gives it, of its error below
+/// `top` Hz alone, at `sample_rate`: the error filtered by a low-pass
+/// filter of 511 taps, a sinc in a Blackman window, whose cutoff lies three
+/// of its bins, `3 / 511` of `sample_rate`, below `top`, so that the error
+/// at `top` and above is held back by about 74 dB. The filter reaches 255
+/// samples on each side, so that `to` is to be at least 256.
+fn pre_echo_below(
+    input: &[f64],
+    output: &[f32],
+    onsets: &[usize],
+    (from, to): (usize, usize),
+    top: f64,
+    sample_rate: f64,
+) -> f64 {
+    const TAPS: usize = 511;
+    assert!(to > TAPS / 2, "the filter reaches past the attack");
+    let cutoff = (top - 3.0 * sample_rate / TAPS as f64) / sample_rate;
+    let taps: Vec<f64> = (0..TAPS)
+        .map(|m| {
+            let k = m as f64 - (TAPS / 2) as f64;
+            let sinc = if k == 0.0 {
+                2.0 * cutoff
+            } else {
+                (TAU * cutoff * k).sin() / (std::f64::consts::PI * k)
+            };
+            let x = TAU * m as f64 / (TAPS - 1) as f64;
+            sinc * (0.42 - 0.5 * x.cos() + 0.08 * (2.0 * x).cos())
+        })
+        .collect();
+    let error: f64 = (onsets.iter())
+        .flat_map(|&onset| onset - from..onset - to)
+        .map(|t| {
+            let filtered: f64 = (taps.iter().enumerate())
+                .map(|(j, &tap)| {
+                    let t = t + j - TAPS / 2;
+                    tap * (f64::from(output[t + DELAY]) - input[t])
+                })
+                .sum();
+            filtered * filtered
+        })
+        .sum();
+    pre_echo_level(input, onsets, error, from - to)
+}
+
+/// The power of `error`, summed over `span` samples before each of
+/// `onsets`, against that of the first 256 samples of each attack of
+/// `input`, in dB.
+fn pre_echo_level(input: &[f64], onsets: &[usize], error: f64, span: usize) -> f64 {
     let attack: f64 = (onsets.iter())
         .flat_map(|&onset| onset..onset + 256)
         .map(|t| input[t].powi(2))
         .sum();
-    10.0 * (error / attack * 256.0 / (from - to) as f64).log10()
+    10.0 * (error / attack * 256.0 / span as f64).log10()
 }
 
 /// Temporal noise shaping holds back the noise of quantization before the
 /// attacks of transients after silence, where all that the decoder gives
-/// is that noise, and adds none before them: the pre-echo "far" from the
-/// attack, from 1024 to 128 samples before it, and "near" it, over the
-/// 256 before it, against the attack's power (see [`pre_echo`]), at 44.1
-/// kHz and 48 and 96 kbit/s, 32 kHz and 48 kbit/s, and 48 kHz and 128
-/// kbit/s, in mono, decoded with ffmpeg and FAAD2 alike.
+/// is that noise, and adds none before them: the pre-echo (see
+/// [`pre_echo`]) at 44.1 kHz and 48 and 96 kbit/s, 32 kHz and 48 kbit/s,
+/// and 48 kHz and 128 kbit/s, in mono, decoded with ffmpeg and FAAD2
+/// alike.
 ///
 /// Coded with long windows alone, temporal noise shaping is all that holds
-/// the noise back, a long window spreading it over 2048 samples: it lowers
-/// the far pre-echo of each signal at every rate, by 0.8 to 12.5 dB, 6.0,
-/// 4.0 and 4.6 dB on average over the rates for the clicks, pulses and
-/// bars, and the pre-echo over all 1024 samples before the attacks by 3.7,
-/// 2.4 and 2.7 dB. The near pre-echo, within the half of a window that
-/// holds the attack, it lowers by -0.9 to 4.2 dB: the MDCT folds each half
-/// of a window onto itself, so that its filter cannot tell the samples
-/// before the attack from those after it. Each signal is to gain 2 dB far
-/// and 1 dB over all on average, and none to lose far at any rate.
+/// the noise back, a long window spreading it over 2048 samples. Its gain
+/// is measured where its filters can act: on the error below the top of
+/// their range, `TNS_MAX_BANDS` (15.8 kHz at 44.1 kHz, 16 kHz at 32 kHz,
+/// 15.75 kHz at 48 kHz), from 1024 to 512 samples before each attack (see
+/// [`pre_echo_below`]). It lowers that pre-echo of each signal at every
+/// rate, by 2.6 to 22.3 dB, 17.8, 5.5 and 6.7 dB on average over the rates
+/// for the clicks, pulses and bars; each signal is to gain 2 dB on average,
+/// and none to lose at any rate.
+///
+/// - Above the top, no filter shapes the noise. There the noise allowed in
+///   each band is the threshold in quiet, above the clicks' energy, and the
+///   outer loop coarsens those bands as it finds them within it, by more or
+///   less with the filter's noise below them than without: at 44.1 kHz and
+///   96 kbit/s, the pre-echo before the clicks' attack at sample 59573
+///   rose by 3.4 to 3.7 dB with the filter, all of it from 15.8 to 22 kHz,
+///   while below 15.5 kHz it fell by 25.6 dB.
+/// - Within 512 samples of the attack, the MDCT folds each half of a window
+///   onto itself, and the filter, which shapes the noise to the envelope of
+///   the folded half, shapes some of it into the attack's mirror image
+///   there: at 44.1 kHz and 96 kbit/s, before the two clicks just past the
+///   centre of a window's half, it raised the pre-echo below 15.5 kHz from
+///   512 to 128 samples before them by 1.0 and 2.3 dB, while lowering it
+///   from 1024 to 512 by 7.8 and 8.4 dB.
+///
+/// Where the frames that hold an attack are given as many bits as those
+/// about them, the noise without the filter is high enough for these to
+/// count for little; but the rate control gives them nearly three times
+/// as many, down to an empty reservoir, and coded so, the pre-echo
+/// of the clicks at 44.1 kHz and 96 kbit/s without the filter falls to
+/// where the two weigh as much as the filter's gain: from 1024 to 128
+/// samples before the attacks, over all frequencies, the filter then raised
+/// the pre-echo by 1.3 dB.
+///
+/// What the two leave out, the noise of the shaped coding itself guards:
+/// its pre-echo over all frequencies, from 1024 to 128 samples before the
+/// attacks ("far"), over the 256 before them ("near"), and over all 1024,
+/// is to stay within 0.5 dB, a margin for the decoders and the arithmetic
+/// of other machines, of what it was before the rate control gave the
+/// frames of attacks more bits than the others, as `SHAPED_BEFORE` gives
+/// it. It now lies 0.8 to 10.4 dB below.
 ///
 /// With block switching, as the encoder codes, short windows hold back the
 /// noise of the attacks, and the frames of short windows and the start and
 /// stop windows around them are not shaped (see the encoder's temporal
-/// noise shaping): no pre-echo, far or near, is to be more than 1 dB above
-/// that without temporal noise shaping. Shaped as clause C.5 shapes each
-/// window, the near pre-echo of the clicks rose by 1.4 to 4.3 dB, and the
-/// pre-echo of the pulses at 32 kHz by 3.6 dB far and 4.8 dB near.
+/// noise shaping): no pre-echo, far or near, over all frequencies, is to be
+/// more than 1 dB above that without temporal noise shaping. Shaped as
+/// clause C.5 shapes each window, the near pre-echo of the clicks rose by
+/// 1.4 to 4.3 dB, and the pre-echo of the pulses at 32 kHz by 3.6 dB far
+/// and 4.8 dB near.
 #[test]
 fn temporal_noise_shaping_holds_back_the_noise_before_attacks() {
     use chelys_aac::internals::channel_configuration::ChannelConfiguration;
     use chelys_aac::internals::rate::Control;
+    use chelys_aac::internals::scalefactor_bands::{Transform, swb_offsets};
+    use chelys_aac::internals::tns::max_bands;
     use chelys_aac::internals::{StreamConfig, StreamEncoder};
 
+    // The pre-echo of the shaped coding with long windows alone, far, near
+    // and over all 1024 samples, before the rate control gave the frames
+    // of attacks more bits than the others, in dB to 0.1, for the clicks,
+    // pulses and bars at each rate; ffmpeg and FAAD2 gave the same to 0.01
+    // dB.
+    const SHAPED_BEFORE: [[[f64; 3]; 3]; 4] = [
+        [
+            [-22.2, -13.5, -18.4],
+            [-38.3, -32.1, -36.3],
+            [-44.1, -35.6, -40.5],
+        ],
+        [
+            [-25.0, -17.8, -22.7],
+            [-44.3, -37.7, -42.2],
+            [-52.2, -43.0, -48.1],
+        ],
+        [
+            [-29.5, -18.2, -23.3],
+            [-41.8, -34.5, -39.2],
+            [-47.0, -38.0, -43.0],
+        ],
+        [
+            [-20.1, -13.7, -18.1],
+            [-51.3, -44.8, -49.2],
+            [-54.6, -46.4, -51.3],
+        ],
+    ];
+    const MARGIN: f64 = 0.5;
     let rates = [
         (44_100, 48_000),
         (44_100, 96_000),
@@ -1587,11 +1699,13 @@ fn temporal_noise_shaping_holds_back_the_noise_before_attacks() {
         (48_000, 128_000),
     ];
     // For each signal, the gains of temporal noise shaping with long windows
-    // alone, far and over all 1024 samples, at each rate and decoder.
-    let mut gains: [Vec<(f64, f64)>; 3] = Default::default();
-    for (sample_rate, bits_per_second) in rates {
+    // alone, below the top of the filters' range and from 1024 to 512
+    // samples before the attacks, at each rate and decoder.
+    let mut gains: [Vec<f64>; 3] = Default::default();
+    for ((sample_rate, bits_per_second), shaped_before) in rates.into_iter().zip(SHAPED_BEFORE) {
+        let sampling_frequency = SamplingFrequency::from_hz(sample_rate).unwrap();
         let config = StreamConfig {
-            sampling_frequency: SamplingFrequency::from_hz(sample_rate).unwrap(),
+            sampling_frequency,
             channel_configuration: ChannelConfiguration::Mono,
             bits_per_second,
             control: Control::Constant,
@@ -1600,6 +1714,9 @@ fn temporal_noise_shaping_holds_back_the_noise_before_attacks() {
             crc_protected: false,
             noise_substitution: false,
         };
+        let top_line = swb_offsets(sampling_frequency, Transform::Long)
+            [max_bands(sampling_frequency, Transform::Long)];
+        let top = f64::from(top_line) * f64::from(sample_rate) / 2048.0;
         let len = 3 * sample_rate as usize;
         for (s, (name, input, onsets)) in transients_after_silence(sample_rate, len)
             .into_iter()
@@ -1635,9 +1752,10 @@ fn temporal_noise_shaping_holds_back_the_noise_before_attacks() {
                     let context = format!("{context}, {decoder}");
                     let measure =
                         |output: &[f32], from, to| pre_echo(&input, output, &onsets, from, to);
-                    let gain = |from, to| measure(unshaped, from, to) - measure(shaped, from, to);
-                    let (far, near, all) = (gain(1024, 128), gain(256, 0), gain(1024, 0));
                     if switching {
+                        let gain =
+                            |from, to| measure(unshaped, from, to) - measure(shaped, from, to);
+                        let (far, near) = (gain(1024, 128), gain(256, 0));
                         assert!(
                             far > -1.0,
                             "{context}: shaping lowers the far pre-echo by {far:.1} dB"
@@ -1647,27 +1765,36 @@ fn temporal_noise_shaping_holds_back_the_noise_before_attacks() {
                             "{context}: shaping lowers the near pre-echo by {near:.1} dB"
                         );
                     } else {
+                        let below = |output: &[f32]| {
+                            let fs = f64::from(sample_rate);
+                            pre_echo_below(&input, output, &onsets, (1024, 512), top, fs)
+                        };
+                        let gain = below(unshaped) - below(shaped);
                         assert!(
-                            far >= 0.0,
-                            "{context}: shaping lowers the far pre-echo by {far:.1} dB"
+                            gain >= 0.0,
+                            "{context}: shaping lowers the pre-echo below {top:.0} Hz by \
+                             {gain:.1} dB"
                         );
-                        gains[s].push((far, all));
+                        gains[s].push(gain);
+                        let spans = [("far", 1024, 128), ("near", 256, 0), ("all", 1024, 0)];
+                        for ((span, from, to), before) in spans.into_iter().zip(shaped_before[s]) {
+                            let level = measure(shaped, from, to);
+                            assert!(
+                                level <= before + MARGIN,
+                                "{context}: the {span} pre-echo is {level:.1} dB, \
+                                 {before:.1} dB before"
+                            );
+                        }
                     }
                 }
             }
         }
     }
     for (name, gains) in ["clicks", "pulses", "bars"].iter().zip(&gains) {
-        let mean =
-            |f: fn(&(f64, f64)) -> f64| gains.iter().map(f).sum::<f64>() / gains.len() as f64;
-        let (far, all) = (mean(|g| g.0), mean(|g| g.1));
+        let gain = gains.iter().sum::<f64>() / gains.len() as f64;
         assert!(
-            far > 2.0,
-            "{name}: shaping lowers the far pre-echo by {far:.1} dB on average"
-        );
-        assert!(
-            all > 1.0,
-            "{name}: shaping lowers the pre-echo by {all:.1} dB on average"
+            gain > 2.0,
+            "{name}: shaping lowers the pre-echo by {gain:.1} dB on average"
         );
     }
 }

@@ -574,6 +574,8 @@ pub struct StreamEncoder {
     /// The samples each channel was given.
     samples: u64,
     frames: u64,
+    /// The running mean of the frames' needs, at a constant rate.
+    mean_need: frame::MeanNeed,
 }
 
 /// What a [`StreamEncoder`] coded, once it has finished.
@@ -625,6 +627,7 @@ impl StreamEncoder {
             data: DataStreamQueue::default(),
             samples: 0,
             frames: 0,
+            mean_need: frame::MeanNeed::default(),
         }
     }
 
@@ -709,14 +712,15 @@ impl StreamEncoder {
         self
     }
 
-    /// Whether the next frame's bits, those the reservoir makes available
-    /// to it when it asks for none beyond the mean, or offers it whatever it
-    /// asks for (see [`BitReservoir::offered_bits`]), pay for the shortest
-    /// frame of eight short windows in every channel but a low frequency
-    /// enhancement channel, with `data_bits` of data stream elements, and
-    /// so for any windows: a frame is given no fewer when it asks for more.
-    /// Near the lowest bitrate they may not, as it is set by the frames of
-    /// long windows (see [`StreamConfig::min_bits_per_second`]).
+    /// Whether the bits the next frame is taken to be given (see
+    /// [`FrameRate::most_bits`](frame::FrameRate::most_bits)) pay for the
+    /// shortest frame of eight short windows in every channel but a low
+    /// frequency enhancement channel, with `data_bits` of data stream
+    /// elements, and so for any windows. Near the lowest bitrate they may
+    /// not, as it is set by the frames of long windows (see
+    /// [`StreamConfig::min_bits_per_second`]). A frame steered by its need
+    /// may be given fewer, but no fewer than the bits it can be coded in,
+    /// where a mean frame holds them (see [`frame::elements_bits`]).
     fn affords_short(&self, data_bits: u32) -> bool {
         self.shortest_short_frame_bits + data_bits <= self.rate.most_bits()
     }
@@ -846,7 +850,13 @@ impl StreamEncoder {
             element.prepare(start, afford_short);
         }
         let demand = self.elements.iter().map(ElementEncoder::demand).sum();
-        let available_bits = frame::elements_bits(&self.config, &self.rate, &demand, data_bits);
+        let available_bits = frame::elements_bits(
+            &self.config,
+            &self.rate,
+            &demand,
+            &mut self.mean_need,
+            data_bits,
+        );
         let mut elements = self.quantize(available_bits);
         if let Some(least) = self.rate.least_bits() {
             let overhead = frame::frame_overhead_bits(&self.config, data_bits);
@@ -1356,11 +1366,17 @@ mod tests {
         let share = element_bits as f64 / frame_bits as f64;
         assert!(share > 0.975, "{share}");
         // The reservoir is never full, which would have frames filled out,
-        // and keeps what lies within half a mean frame of its maximum, for
-        // frames that ask for more.
-        let mean = 128_000 * FRAME_SAMPLES as u64 / 44_100;
-        let full = (reservoir.max_bits() / 2 / 32) as u32;
-        let kept = ((reservoir.max_bits() - mean / 2) / 2 / 32) as u32;
+        // and keeps for frames that ask for more what steering's floor
+        // leaves it (see `frame::reservoir_floor`): this noise's frames
+        // need at most 1.25 times the running mean of the frames' needs
+        // (1.11 measured), and draw on it no lower than the floor of that
+        // need, 94% of half of its maximum. Above the floor, where it lies
+        // is set by the bits the loops leave and the pull toward half, which
+        // nothing holds: it holds 87 to 106 of 145.
+        let max = reservoir.max_bits() as f64;
+        let full = (max / 2.0 / 32.0) as u32;
+        let floor = frame::reservoir_floor(max, 1.25f64.sqrt());
+        let kept = ((floor - 1.0) / 2.0 / 32.0) as u32;
         assert!(
             fullness.iter().all(|&f| (kept..full).contains(&f)),
             "{fullness:?}"

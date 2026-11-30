@@ -207,7 +207,8 @@ impl BitReservoir {
         bits.clamp(0, 8 * longest as i128) as u32
     }
 
-    /// The bits the next frame is offered whatever it asks for: the mean,
+    /// The bits the next frame is offered whatever it asks for, which
+    /// decide whether it can be coded in eight short windows: the mean,
     /// and a quarter of what the reservoir holds beyond `max_bit_reservoir`
     /// less half of `mean_framelength`, or beyond half of
     /// `max_bit_reservoir` where that is more, in whole bits, and no more
@@ -233,13 +234,11 @@ impl BitReservoir {
     }
 
     /// The state after the last frame spent, in whole bits.
-    #[cfg(any(test, feature = "unstable"))]
     pub fn state_bits(&self) -> u64 {
         self.state / self.sample_rate
     }
 
-    /// `max_bit_reservoir`.
-    #[cfg(any(test, feature = "unstable"))]
+    /// `max_bit_reservoir`, in whole bits.
     pub fn max_bits(&self) -> u64 {
         self.max / self.sample_rate
     }

@@ -246,6 +246,9 @@ pub struct ElementEncoder {
     /// Where the input ends among the samples buffered, once the stream is
     /// padded past it.
     input_end: Option<usize>,
+    /// Whether the block of the frame being coded reaches the end of the
+    /// input.
+    ending: bool,
     /// Each channel of the frame being coded, kept from one frame to the
     /// next for its memory.
     prepared: Vec<PreparedChannel>,
@@ -307,6 +310,10 @@ pub struct ElementEncoder {
     shaping: Shaping,
     /// The bits of the frame being coded beside its lines.
     lineless: LinelessBits,
+    /// The bits each channel of the frame being coded takes within its
+    /// allowance (see [`bits_within_allowance`](Self::bits_within_allowance)),
+    /// 0 for a silent channel and a low frequency enhancement channel.
+    allowance_bits: [u32; 2],
     /// How the second channel of the last pair that shared its window was
     /// given its bits, for tests.
     #[cfg(test)]
@@ -381,6 +388,7 @@ impl ElementEncoder {
             sampling_frequency,
             kind,
             input_end: None,
+            ending: false,
             channels: (0..channels)
                 .map(|_| {
                     let mut channel = ChannelEncoder::new(sampling_frequency, kind, quiet);
@@ -416,6 +424,7 @@ impl ElementEncoder {
             spectrum_clipping: loops::SPECTRUM_CLIPPING,
             shaping: Shaping::default(),
             lineless: LinelessBits::default(),
+            allowance_bits: [0; 2],
             #[cfg(test)]
             second_channel: None,
         }
@@ -592,6 +601,7 @@ impl ElementEncoder {
         let padded = self
             .input_end
             .is_some_and(|end| end < start + FRAME_SAMPLES);
+        self.ending = (self.input_end).is_some_and(|end| end < start + 2 * FRAME_SAMPLES);
         self.prepare_spectra(!padded);
     }
 
@@ -605,6 +615,7 @@ impl ElementEncoder {
         self.joint();
         self.find_silence();
         self.count_lineless();
+        self.count_allowance();
     }
 
     /// Each channel's windows and the lines of its block transformed with
@@ -1185,6 +1196,32 @@ impl ElementEncoder {
         self.lineless = lineless;
     }
 
+    /// Each channel's bits within its allowance, for
+    /// [`allowance_bits`](Self::allowance_bits) and the shares of a pair
+    /// (see [`shares_by_need`](Self::shares_by_need)): counted as the frame
+    /// is prepared, and again where [`unshape`](Self::unshape) changes the
+    /// lines.
+    fn count_allowance(&mut self) {
+        self.allowance_bits = [0; 2];
+        if self.kind == ElementKind::Lfe {
+            return;
+        }
+        for c in 0..self.prepared.len() {
+            if !self.prepared[c].silent {
+                self.allowance_bits[c] = self.bits_within_allowance(c);
+            }
+        }
+    }
+
+    /// The bits that the lines of the channels of the frame prepared that
+    /// are coded with lines take within their allowance (see
+    /// [`bits_within_allowance`](Self::bits_within_allowance)); none for a
+    /// low frequency enhancement channel, whose model's allowance is that
+    /// of all its lines, of which it sends [`LFE_LINES`] at most.
+    pub fn allowance_bits(&self) -> u32 {
+        self.allowance_bits.iter().sum()
+    }
+
     /// The fewest bits the frame prepared can be coded in: its fields, and
     /// its channels without lines or temporal noise shaping, which
     /// [`quantize`](Self::quantize) drops where they do not fit.
@@ -1222,6 +1259,9 @@ impl ElementEncoder {
         Demand {
             bit_allocation,
             side_info_bits: self.lineless.element_with_tns(),
+            allowance_bits: self.allowance_bits(),
+            least_bits: self.least_bits(),
+            ending: self.ending,
         }
     }
 
@@ -1474,6 +1514,7 @@ impl ElementEncoder {
         self.lineless.channels_with_tns[c] = self.lineless.channels_without_tns[c];
         self.weigh();
         self.find_silence();
+        self.count_allowance();
     }
 
     /// Each channel's weights from its filters' gains, those of a band
@@ -1776,7 +1817,7 @@ impl ElementEncoder {
     /// `budgets` in all, shared between them: each is given the bits of
     /// its channel without lines, and of the rest a share in proportion to
     /// the bits its lines take within their allowance (see
-    /// [`bits_within_allowance`](Self::bits_within_allowance)), within
+    /// [`allowance_bits`](Self::allowance_bits)), within
     /// [`LEAST_SHARE`] and its complement, or in frames of eight short
     /// windows [`LEAST_SHORT_SHARE`] and its complement; `budgets` as they
     /// are where neither channel's lines take any.
@@ -1784,7 +1825,7 @@ impl ElementEncoder {
         let lineless = self.lineless.channels_with_tns;
         let total = budgets[0] + budgets[1];
         let rest = total.saturating_sub(lineless[0] + lineless[1]);
-        let needs = [0, 1].map(|c| f64::from(self.bits_within_allowance(c)));
+        let needs = self.allowance_bits.map(f64::from);
         let sum = needs[0] + needs[1];
         if sum == 0.0 {
             return budgets;
