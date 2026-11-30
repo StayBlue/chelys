@@ -377,6 +377,27 @@ impl BandCount {
     };
 }
 
+/// A band's quantization before the one a [`Counting`] holds: the
+/// `sf_decoder` its lines were quantized with, their largest magnitude and
+/// their last count. The outer loop's iterations move a band's step back
+/// and forth, amplifying it and then raising the common step, so that a
+/// band often returns to the step before its last; it is then not
+/// quantized and counted again.
+#[derive(Clone, Copy)]
+struct PreviousBand {
+    quantized_at: u16,
+    largest: u32,
+    count: BandCount,
+}
+
+impl PreviousBand {
+    const NONE: Self = Self {
+        quantized_at: UNQUANTIZED,
+        largest: 0,
+        count: BandCount::NONE,
+    };
+}
+
 /// The coding of a channel's lines that the loops last counted, with the
 /// scalefactors of the outer loop that it was counted with.
 pub struct Counting<'a> {
@@ -397,6 +418,10 @@ pub struct Counting<'a> {
     /// The bits each group's bands were last counted in, kept for a band
     /// counted again with the same lines and top class.
     band_counts: Vec<[BandCount; MAX_BANDS]>,
+    /// Each group's bands as they were quantized before the quantization
+    /// above, and their lines.
+    previous: Vec<[PreviousBand; MAX_BANDS]>,
+    previous_lines: [i32; FRAME_LINES],
     /// Each group's lines counted at the step counted last, which each
     /// count counts into.
     counted: Vec<Counted>,
@@ -438,6 +463,8 @@ impl<'a> Counting<'a> {
             largest: vec![[0; MAX_BANDS]; groups],
             quantized_at: vec![[UNQUANTIZED; MAX_BANDS]; groups],
             band_counts: vec![[BandCount::NONE; MAX_BANDS]; groups],
+            previous: vec![[PreviousBand::NONE; MAX_BANDS]; groups],
+            previous_lines: [0; FRAME_LINES],
             counted: (coding.windows.groups(coding.sampling_frequency))
                 .map(Counted::new)
                 .collect(),
@@ -524,8 +551,25 @@ impl<'a> Counting<'a> {
                 }
                 let band = bands.band(sb);
                 let range = start + band.start..start + band.end;
-                self.largest[g][sb] =
-                    (self.lines).quantize(sf_decoder, range.clone(), &mut self.x_quant[range]);
+                let previous = &mut self.previous[g][sb];
+                let (lines, previous_lines) = (
+                    &mut self.x_quant[range.clone()],
+                    &mut self.previous_lines[range.clone()],
+                );
+                if previous.quantized_at == u16::from(sf_decoder) {
+                    lines.swap_with_slice(previous_lines);
+                    std::mem::swap(&mut self.quantized_at[g][sb], &mut previous.quantized_at);
+                    std::mem::swap(&mut self.largest[g][sb], &mut previous.largest);
+                    std::mem::swap(&mut self.band_counts[g][sb], &mut previous.count);
+                    continue;
+                }
+                previous_lines.copy_from_slice(lines);
+                *previous = PreviousBand {
+                    quantized_at: self.quantized_at[g][sb],
+                    largest: self.largest[g][sb],
+                    count: self.band_counts[g][sb],
+                };
+                self.largest[g][sb] = (self.lines).quantize(sf_decoder, range, lines);
                 self.quantized_at[g][sb] = u16::from(sf_decoder);
             }
             self.x_quant[start + bands.offset(sent)..start + bands.lines()].fill(0);
