@@ -103,6 +103,32 @@ when the evidence is recorded again with another version.
 *User, 2026-11-12: document where ffmpeg filled gaps left by the standard. The
 marker phrases were proposed by the agent and approved by the user.*
 
+## Public documentation
+
+The documentation that docs.rs publishes, built with the features a crate's
+`[package.metadata.docs.rs]` selects, or else its default features, is
+written for the crate's callers. A doc comment (`///` or `//!`, crate and
+module docs included) that rustdoc shows there holds no maintainers' notes:
+no `Spec gap:` or `Spec reading:` marker, "Settled by decoding with"
+evidence, name of the test that provides it, decoder or GstPEAQ version
+given with such a note, or measurement that only shows why a choice was
+made, such as a PEAQ grade. Such a note goes in a plain `//` comment at the
+same place. Where the decision changes what the item does, what it writes or
+the errors it gives, its doc comment states that as a fact about the item.
+Measured behaviour that a caller needs, such as the bitrate a quality level
+typically gives, stays in the doc comment, as does PEAQ where it defines the
+quality scale. Doc comments that rustdoc does not show there, such as those
+of items outside the public API and of modules marked `#[doc(hidden)]` (each
+`internals` module and `chelys-core`'s `__private`), may hold such notes.
+`chelys-conformance`, which is not published, keeps the versions in its
+documentation, as the other entries ask.
+
+A crate's `Cargo.toml` description names only what its callers get.
+
+*User, 2026-11-30, when maintainers' notes were found in the published
+documentation and moved to plain comments: the wording was proposed by the
+agent and approved by the user.*
+
 ## mpg123 and LAME as sources of evidence
 
 mpg123 and LAME may also be used as black-box decoders for evidence, as
