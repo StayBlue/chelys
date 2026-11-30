@@ -9,7 +9,7 @@ use super::frame::Demand;
 use crate::channel::{self, CodedChannel, CodedGroup, FRAME_LINES};
 use crate::channel_configuration::ElementKind;
 use crate::filterbank::Filterbank;
-use crate::loops::inner::restoration_error;
+use crate::loops::inner::{Search, restoration_error};
 use crate::loops::{self, ChannelCoding};
 use crate::noise_substitution::{self, BandSet, Noise};
 use crate::noiseless::pulses::Pulses;
@@ -286,6 +286,9 @@ pub struct ElementEncoder {
     /// Whether the bits the loops leave are spent, as at a variable or mean
     /// rate (see [`ChannelCoding::spend_all`]).
     spend_all: bool,
+    /// How the bits of bands within their allowance are estimated, by
+    /// bisection at a variable or mean rate (see [`Search`]).
+    search: Search,
     /// Whether a pair's channels share its bits by what their lines take
     /// within their allowance, rather than equally (see
     /// [`code_element`](Self::code_element)).
@@ -416,6 +419,11 @@ impl ElementEncoder {
             quiet: quiet.reading,
             within_allowance,
             spend_all: within_allowance,
+            search: if within_allowance {
+                Search::Bisection
+            } else {
+                Search::FromEstimate
+            },
             shares_by_need: false,
             band_bits: [None; MAX_BANDS],
             noise_factor: 1.0,
@@ -1151,6 +1159,7 @@ impl ElementEncoder {
             ],
             &self.intensity,
             &left.noise,
+            self.search,
             &mut self.band_bits,
         );
         let mut lines_mid_side = 0;
@@ -1839,8 +1848,9 @@ impl ElementEncoder {
     }
 
     /// The bits that the lines of channel `c` of the frame prepared take
-    /// with each scalefactor band at the coarsest step within its allowed
-    /// distortion `xmin`, its bands of noise left out: those of each
+    /// with each scalefactor band at a step within its allowed distortion
+    /// `xmin` whose next coarser step is not, its bands of noise left out:
+    /// those of each
     /// band's lines in its best codebook alone, as the choice of M/S
     /// stereo estimates them (see [`band_bits`](loops::inner::band_bits)),
     /// and taken from its estimates where it made them.
@@ -1870,6 +1880,7 @@ impl ElementEncoder {
                     &prepared.spectrum[range.clone()],
                     &prepared.weights[range],
                     prepared.xmin[band.group][band.sfb],
+                    self.search,
                     &mut scratch,
                 )
             })

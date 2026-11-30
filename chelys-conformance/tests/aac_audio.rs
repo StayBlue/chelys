@@ -316,19 +316,46 @@ fn snr_rises_with_the_bitrate() {
 /// shape, no more than 1 dB of its SNR at any bitrate: the same encode
 /// without it, through `StreamEncoder::without_tns`, gives at most that
 /// much more.
+///
+/// The SNR is that of the samples before the input's last 2048, which the
+/// blocks of the frames that reach its end hold. No filter shapes those
+/// frames, but their bits differ between the encodes: the bits a frame asks
+/// the bit reservoir for follow its need, counted with its filters before
+/// the loops may drop them (see `ElementEncoder::quantize`), and the
+/// reservoir carries what one frame takes to those after it, up to the
+/// frame in which the sweep is cut off, which needs the most of any and is
+/// coded in eight short windows. At 128 kbit/s, a frame shortly before the
+/// cut was given 87 more bits shaped, for a filter that was then dropped,
+/// and the cut 72 fewer, of about 5900: over all of the input, channel 1
+/// decoded at 68.8 dB shaped and 70.1 dB unshaped, where with each band's
+/// step searched by bisection in estimating its bits, it decoded at 68.3
+/// and 68.6 dB.
+///
+/// The shaped coding's SNR over those last 2048 samples, in each channel at
+/// each bitrate, is to stay within 0.5 dB, a margin for the decoder and the
+/// arithmetic of other machines, of what it was where each band's step was
+/// searched by bisection in estimating its bits (see the encoder's
+/// `Search`), as `SHAPED_END` gives it. `snr_rises_with_the_bitrate`, which
+/// takes the whole sweep, holds it only 9 dB or more below what it decodes
+/// at.
 #[test]
 fn temporal_noise_shaping_costs_a_sweep_little() {
     use chelys_aac::internals::channel_configuration::ChannelConfiguration;
     use chelys_aac::internals::rate::Control;
     use chelys_aac::internals::{StreamConfig, StreamEncoder};
 
+    // The SNR of the shaped coding over the input's last 2048 samples in each
+    // channel, where bands' steps were searched by bisection, in dB rounded
+    // down to 0.1, at each bitrate.
+    const SHAPED_END: [[f64; 2]; 3] = [[47.8, 45.4], [55.3, 51.2], [72.8, 65.5]];
+    const MARGIN: f64 = 0.5;
     let sample_rate = 44_100;
     let len = 3 * sample_rate as usize;
     let input = [
         sweep(sample_rate, len, 20.0, 20_000.0),
         sweep(sample_rate, len, 30.0, 18_000.0),
     ];
-    for bits_per_second in [96_000, 128_000, 256_000] {
+    for (bits_per_second, shaped_end) in [96_000, 128_000, 256_000].into_iter().zip(SHAPED_END) {
         let config = StreamConfig {
             sampling_frequency: SamplingFrequency::Hz44100,
             channel_configuration: ChannelConfiguration::Stereo,
@@ -349,15 +376,24 @@ fn temporal_noise_shaping_costs_a_sweep_little() {
             encoder.finish(&mut stream);
             let decoded = ffmpeg::decode_aac(&stream);
             assert_eq!(decoded.diagnostics, "");
-            [0, 1].map(|c| snr(&input[c], &decoded.samples, 2, c, DELAY))
+            [0..len - 2048, len - 2048..len].map(|span| {
+                [0, 1].map(|c| snr_over(&input[c], &decoded.samples, (2, c), DELAY, span.clone()))
+            })
         };
-        let (shaped, unshaped) = (snrs(true), snrs(false));
+        let ([shaped, shaped_tail], [unshaped, _]) = (snrs(true), snrs(false));
         for c in 0..2 {
             assert!(
                 shaped[c] > unshaped[c] - 1.0,
                 "{bits_per_second} bit/s, channel {c}: {:.2} dB shaped, {:.2} dB unshaped",
                 shaped[c],
                 unshaped[c]
+            );
+            assert!(
+                shaped_tail[c] >= shaped_end[c] - MARGIN,
+                "{bits_per_second} bit/s, channel {c}: {:.2} dB shaped at the end, {:.1} dB \
+                 before",
+                shaped_tail[c],
+                shaped_end[c]
             );
         }
     }
@@ -1612,7 +1648,7 @@ fn pre_echo_level(input: &[f64], onsets: &[usize], error: f64, span: usize) -> f
 /// their range, `TNS_MAX_BANDS` (15.8 kHz at 44.1 kHz, 16 kHz at 32 kHz,
 /// 15.75 kHz at 48 kHz), from 1024 to 512 samples before each attack (see
 /// [`pre_echo_below`]). It lowers that pre-echo of each signal at every
-/// rate, by 2.6 to 22.3 dB, 17.8, 5.5 and 6.7 dB on average over the rates
+/// rate, by 2.8 to 22.3 dB, 17.8, 5.7 and 6.6 dB on average over the rates
 /// for the clicks, pulses and bars; each signal is to gain 2 dB on average,
 /// and none to lose at any rate.
 ///
@@ -1646,7 +1682,7 @@ fn pre_echo_level(input: &[f64], onsets: &[usize], error: f64, span: usize) -> f
 /// is to stay within 0.5 dB, a margin for the decoders and the arithmetic
 /// of other machines, of what it was before the rate control gave the
 /// frames of attacks more bits than the others, as `SHAPED_BEFORE` gives
-/// it. It now lies 0.8 to 10.4 dB below.
+/// it. It now lies 0.8 to 10.6 dB below.
 ///
 /// With block switching, as the encoder codes, short windows hold back the
 /// noise of the attacks, and the frames of short windows and the start and
