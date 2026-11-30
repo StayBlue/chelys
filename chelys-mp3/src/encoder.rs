@@ -4,8 +4,9 @@
 //! The encoder as the library offers it: PCM in, frames out, as the PCM
 //! arrives.
 
+use chelys_core::__private::sample;
 use chelys_core::FrameSink;
-use chelys_core::sample::{self, NonFiniteSample, Sample};
+use chelys_core::{NonFiniteSample, Sample};
 
 use super::config::{Config, ConfigError};
 use super::stream::StreamEncoder;
@@ -39,7 +40,7 @@ use super::stream::StreamEncoder;
 pub struct Encoder {
     stream: StreamEncoder,
     /// The input of each channel, converted to the encoder's scale and
-    /// clamped to [`MAX_MAGNITUDE`](chelys_core::sample::MAX_MAGNITUDE),
+    /// clamped to [`MAX_MAGNITUDE`](chelys_core::__private::sample::MAX_MAGNITUDE),
     /// reused between calls. Lines that need more bits than their granule
     /// has even at the largest step, as from some hundreds of times full
     /// scale at low bitrates, lose their highest frequencies (see the outer

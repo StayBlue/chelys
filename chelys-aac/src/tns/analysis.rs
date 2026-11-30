@@ -519,7 +519,7 @@ fn analysis_filter(lines: &mut [f64], a: &[f64]) {
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::BitWriter;
+    use chelys_core::__private::bitstream::BitWriter;
 
     use super::*;
     use crate::noiseless::decoder::{self, BitReader, IcsInfo, Noise};

@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 /// The ancillary data queued for frames not yet coded, and how many of its
 /// bits each frame may carry.

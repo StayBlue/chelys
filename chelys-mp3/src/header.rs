@@ -8,7 +8,7 @@
 
 use crate::granule::GRANULE_LINES;
 use crate::side_info::SideInfo;
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 const SYNCWORD: u32 = 0xFFF;
 /// The sync word that marks MPEG-2.5, "eleven ones and a zero" (US

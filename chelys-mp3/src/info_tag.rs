@@ -24,8 +24,8 @@ use super::header::{Bitrate, Emphasis, Header, Mode, SamplingFrequency};
 use super::rate::StreamRate;
 use super::side_info::SideInfo;
 use super::stream::StreamConfig;
-use chelys_core::bitstream::BitWriter;
-use chelys_core::crc;
+use chelys_core::__private::bitstream::BitWriter;
+use chelys_core::__private::crc;
 
 /// The bytes of the tag: 120 of the Xing fields, 36 of the extension.
 const TAG_LEN: usize = 156;

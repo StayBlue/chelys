@@ -5,7 +5,7 @@
 //! the `channel_pair_element()` (Table 14) and the `lfe_channel_element()`
 //! (Table 23).
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use super::ics::write_individual_channel_stream;
 use crate::channel::CodedChannel;
@@ -180,7 +180,7 @@ impl CodedElement {
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::binary_digits;
+    use chelys_core::__private::bitstream::binary_digits;
 
     use super::*;
     use crate::sampling_frequency::SamplingFrequency;

@@ -5,7 +5,7 @@
 //! `spectral_data()` with smaller magnitudes, and the amounts by which the
 //! decoder restores them, in `pulse_data()` (Table 21, clause 9.3).
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use crate::scalefactor_bands::{GroupBands, Transform};
 
@@ -167,7 +167,7 @@ impl Pulses {
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::binary_digits;
+    use chelys_core::__private::bitstream::binary_digits;
 
     use super::*;
     use crate::sampling_frequency::SamplingFrequency;

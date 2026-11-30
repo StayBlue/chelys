@@ -349,7 +349,7 @@ impl StreamEncoder {
     /// behind until later calls.
     ///
     /// The samples are to be finite and within
-    /// [`MAX_MAGNITUDE`](chelys_core::sample::MAX_MAGNITUDE), as
+    /// 65536 times full scale, as
     /// [`Encoder`](crate::Encoder) converts them; they are not checked.
     ///
     /// # Panics

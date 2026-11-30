@@ -4,7 +4,7 @@
 //! The bitpacking convention (clause 2): each field written least
 //! significant bit first, into each byte from its least significant bit.
 //! The bits are written in the opposite order from chelys's other codecs,
-//! which `chelys_core::bitstream` writes most significant bit first.
+//! which `chelys_core::__private::bitstream` writes most significant bit first.
 
 /// A packet being written, bit by bit (clause 2.1.4).
 #[derive(Debug, Default)]

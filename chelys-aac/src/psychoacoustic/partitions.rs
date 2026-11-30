@@ -3,10 +3,10 @@
 
 //! The threshold calculation partitions of the psychoacoustic model
 //! (clause C.1.4, step 5), by sampling frequency and FFT: Tables C.1 to
-//! C.24, which `chelys_core::psychoacoustic::partitions` transcribes.
+//! C.24, which `chelys_core::__private::psychoacoustic::partitions` transcribes.
 
-pub use chelys_core::psychoacoustic::partitions::Row;
-use chelys_core::psychoacoustic::partitions::{self, Fft};
+pub use chelys_core::__private::psychoacoustic::partitions::Row;
+use chelys_core::__private::psychoacoustic::partitions::{self, Fft};
 
 use crate::sampling_frequency::SamplingFrequency;
 use crate::scalefactor_bands::Transform;

@@ -4,7 +4,8 @@
 //! The encoder as the library offers it: PCM in, frames out, as the PCM
 //! arrives.
 
-use chelys_core::sample::{self, NonFiniteSample, Sample};
+use chelys_core::__private::sample;
+use chelys_core::{NonFiniteSample, Sample};
 
 use super::config::{Config, ConfigError};
 use super::stream::{FRAME_SAMPLES, FrameSink, StreamEncoder};

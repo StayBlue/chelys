@@ -54,8 +54,9 @@ pub use encoder::{Encoder, Finished};
 /// takes samples already converted to `f64` at full scale 1.0, and does
 /// not check them: unlike [`Encoder`]'s methods, it neither refuses a
 /// sample that is NaN or infinite nor clamps one. The samples are to be
-/// finite and within [`MAX_MAGNITUDE`](chelys_core::sample::MAX_MAGNITUDE).
+/// finite and within 65536 times full scale.
 #[cfg(feature = "unstable")]
+#[doc(hidden)]
 pub mod internals {
     pub use super::granule::*;
     pub use super::stream::*;
@@ -85,7 +86,7 @@ pub mod internals {
     );
 
     pub mod bitstream {
-        pub use chelys_core::bitstream::*;
+        pub use chelys_core::__private::bitstream::*;
     }
 }
 

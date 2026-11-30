@@ -5,7 +5,7 @@
 //! codebook codes, sent in `section_data()` (Table 17), and their choice by
 //! the greedy merge of clause C.8.3.
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use super::codebooks::{CLASSES, Codebook, class};
 use super::scalefactors;

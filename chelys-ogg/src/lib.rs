@@ -67,6 +67,7 @@ impl<F: FnMut(&[u8])> PageSink for F {
 /// The page writer, for chelys's own conformance tests. It follows the
 /// code, not a stable API, and may change in any release.
 #[cfg(feature = "unstable")]
+#[doc(hidden)]
 pub mod internals {
     pub use crate::page::{Limits, MAX_SEGMENTS, NO_PACKET_ENDS, Pager, crc};
 

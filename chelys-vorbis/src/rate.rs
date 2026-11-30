@@ -21,7 +21,7 @@
 //! and the offset moves slowly, so that each block is coded as the
 //! variable rate of its offset codes it.
 
-use chelys_core::steering::{self, MeanSteering, OFFSETS_DB};
+use chelys_core::__private::steering::{self, MeanSteering, OFFSETS_DB};
 
 use super::encoder::HOP;
 

@@ -16,8 +16,8 @@ use std::f64::consts::PI;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use chelys_core::fft::{Complex, RealFft};
-use chelys_core::psychoacoustic::spreading_function;
+use chelys_core::__private::fft::{Complex, RealFft};
+use chelys_core::__private::psychoacoustic::spreading_function;
 
 use crate::channel::FRAME_LINES;
 use crate::filterbank::{FIRST_SHORT, PCM_SCALE};

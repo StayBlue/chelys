@@ -31,7 +31,9 @@ categories = ["multimedia::audio", "multimedia::encoding"]
 [workspace.dependencies]
 chelys = { path = "chelys", version = "0.0.2" }
 chelys-aac = { path = "chelys-aac", version = "0.0.2" }
-chelys-core = { path = "chelys-core", version = "0.0.2" }
+# Exactly this version: the codec crates share its hidden `__private`
+# module, which is not part of its API and may change in any release.
+chelys-core = { path = "chelys-core", version = "=0.0.2" }
 chelys-mp3 = { path = "chelys-mp3", version = "0.0.2" }
 # Without chelys's AAC encoder, for MP4 files of packets from any encoder;
 # `chelys`'s `aac` feature turns it on.

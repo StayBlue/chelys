@@ -16,7 +16,7 @@
 //! raised the grades at each offset: before, the levels were 0.2 to 0.4 dB
 //! lower in stereo, and 0.3 to 0.6 dB in one channel.
 
-use chelys_core::quality::{self, CALIBRATION_LEVELS};
+use chelys_core::__private::calibration::{self, CALIBRATION_LEVELS};
 
 /// Offsets in dB, for each of [`CALIBRATION_LEVELS`].
 type Offsets = [f64; CALIBRATION_LEVELS.len()];
@@ -57,13 +57,13 @@ const MONO: Offsets = [7.7, 5.5, 4.4, 3.2, 2.2, 1.2, 0.1, -1.4, -3.3, -5.5, -6.7
 ///
 /// # Panics
 ///
-/// If `level` is above [`quality::MAX_LEVEL`].
+/// If `level` is above [`MAX_LEVEL`](chelys_core::quality::MAX_LEVEL).
 pub(crate) fn noise_offset_db(level: u8, channels: usize) -> f64 {
     let offsets = match channels {
         1 => &MONO,
         _ => &STEREO,
     };
-    quality::interpolate(level, offsets)
+    calibration::interpolate(level, offsets)
 }
 
 #[cfg(test)]

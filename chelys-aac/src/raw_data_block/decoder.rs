@@ -192,7 +192,7 @@ pub fn raw_data_block_of(block: &[u8], fs: SamplingFrequency, mpeg4: bool) -> Bl
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::BitWriter;
+    use chelys_core::__private::bitstream::BitWriter;
 
     use super::*;
     use crate::channel::CodedChannel;

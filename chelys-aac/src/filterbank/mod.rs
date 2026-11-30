@@ -11,7 +11,7 @@
 
 pub mod windows;
 
-use chelys_core::mdct::Mdct;
+use chelys_core::__private::mdct::Mdct;
 
 use crate::channel::FRAME_LINES;
 use crate::sampling_frequency::SamplingFrequency;

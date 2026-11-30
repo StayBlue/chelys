@@ -2123,7 +2123,7 @@ pub(super) const SHARED_ATTACKS: bool = true;
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::BitWriter;
+    use chelys_core::__private::bitstream::BitWriter;
 
     use super::*;
     use crate::noiseless::decoder::{BitReader, Element, element_of};

@@ -18,7 +18,7 @@ pub mod ics;
 
 use std::ops::Range;
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use super::channel_configuration::{ChannelConfiguration, ElementKind};
 use element::CodedElement;
@@ -246,7 +246,7 @@ pub fn write(
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::binary_digits;
+    use chelys_core::__private::bitstream::binary_digits;
 
     use super::*;
     use crate::channel::CodedChannel;

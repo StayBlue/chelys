@@ -4,9 +4,10 @@
 //! The encoder as the library offers it: PCM in, packets out, as the PCM
 //! arrives.
 
-use chelys_core::mdct::Mdct;
-use chelys_core::sample::{self, NonFiniteSample, Sample};
-use chelys_core::steering::{MeanSteering, OFFSETS_DB};
+use chelys_core::__private::mdct::Mdct;
+use chelys_core::__private::sample;
+use chelys_core::__private::steering::{MeanSteering, OFFSETS_DB};
+use chelys_core::{NonFiniteSample, Sample};
 
 use super::audio;
 use super::buffer::Buffer;
@@ -43,14 +44,14 @@ pub(crate) const HOP: u64 = BLOCK as u64 / 2;
 const KEPT: usize = BLOCK + HOP as usize;
 
 /// The scale of the spectrum that a decoder takes, against the MDCT of
-/// `chelys_core::mdct`, `X_k = 2 * sum z_n cos(2 pi / N (n + n_0)(k +
+/// `chelys_core::__private::mdct`, `X_k = 2 * sum z_n cos(2 pi / N (n + n_0)(k +
 /// 1/2))` of the windowed samples `z_n`, at full scale 1.0, for a block of
 /// `n` samples, short or long: `N` is `n`.
 ///
 /// Spec gap: the specification does not define the inverse MDCT, and so
 /// neither its scale, its phase nor its sign: it refers to a paper (its
 /// reference \[1\]) that is not among chelys's sources. The inverse of
-/// `chelys_core::mdct`, with the window and the overlap and add of clauses
+/// `chelys_core::__private::mdct`, with the window and the overlap and add of clauses
 /// 4.3.1 and 4.3.8, is `2 / N` times the sum of `X_k cos(2 pi / N (n +
 /// n_0)(k + 1/2))`; the decoder's inverse is taken to be that sum alone,
 /// for blocks of either size, and the spectrum is scaled by `2 / N` to

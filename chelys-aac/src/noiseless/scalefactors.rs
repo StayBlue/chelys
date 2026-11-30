@@ -25,7 +25,7 @@
 //! difference as it would be without it; the scalefactor given for the
 //! band is not used.
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use super::codebooks::{Codeword, SCALEFACTOR_CODEWORDS};
 use super::sections::{BandValue, Sections};

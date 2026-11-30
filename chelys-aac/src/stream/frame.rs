@@ -4,7 +4,7 @@
 //! A frame of coded elements and the data streams it carries, as long as
 //! the bit reservoir allows, framed as the stream asks.
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use super::{FRAME_SAMPLES, FrameSink, StreamConfig};
 use crate::adts;

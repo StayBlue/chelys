@@ -6,7 +6,7 @@
 //! by the sign bits of an unsigned codebook and, in `ESC_HCB`, by the
 //! escape sequences of its lines (clause 9.3).
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use super::codebooks::{
     CLASSES, Codebook, ESC_FLAG, PAIRED_BITS_1, PAIRED_BITS_2, PAIRED_BITS_3, PAIRED_BITS_4,
@@ -212,7 +212,7 @@ pub(super) fn write(codebook: &SpectrumCodebook, lines: &[i32], w: &mut BitWrite
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::BitWriter;
+    use chelys_core::__private::bitstream::BitWriter;
 
     use super::super::codebooks::{MAX_MAGNITUDE, class};
     use super::super::decoder::{BitReader, Noise, spectral_data};

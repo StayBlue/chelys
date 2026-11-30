@@ -13,7 +13,7 @@
 //! meets each level's target, interpolated between the settings swept.
 
 use crate::header::Version;
-use chelys_core::quality::{self, CALIBRATION_LEVELS};
+use chelys_core::__private::calibration::{self, CALIBRATION_LEVELS};
 
 /// Bits per line per channel, for each of [`CALIBRATION_LEVELS`].
 type Budgets = [f64; CALIBRATION_LEVELS.len()];
@@ -76,7 +76,7 @@ const MONO: Budgets = [
 ///
 /// # Panics
 ///
-/// If `level` is above [`quality::MAX_LEVEL`].
+/// If `level` is above [`MAX_LEVEL`](chelys_core::quality::MAX_LEVEL).
 pub(crate) fn bits_per_line(level: u8, channels: usize, version: Version) -> f64 {
     let budgets = match channels {
         1 => &MONO,
@@ -86,7 +86,7 @@ pub(crate) fn bits_per_line(level: u8, channels: usize, version: Version) -> f64
         Version::Mpeg1 => 1.0,
         Version::Mpeg2 => LOWER_BUDGET_SCALE,
     };
-    scale * quality::interpolate(level, budgets)
+    scale * calibration::interpolate(level, budgets)
 }
 
 /// What the budgets of the lower sampling frequencies of ISO/IEC 13818-3
@@ -149,7 +149,7 @@ const LOWER_MONO_EXCESS: Excesses = [11.2, 10.8, 10.4, 9.9, 9.4, 7.8, 5.5, 4.5, 
 ///
 /// # Panics
 ///
-/// If `level` is above [`quality::MAX_LEVEL`].
+/// If `level` is above [`MAX_LEVEL`](chelys_core::quality::MAX_LEVEL).
 pub(crate) fn typical_excess_db(level: u8, channels: usize, version: Version) -> f64 {
     let excesses = match (version, channels) {
         (Version::Mpeg1, 1) => &MONO_EXCESS,
@@ -157,7 +157,7 @@ pub(crate) fn typical_excess_db(level: u8, channels: usize, version: Version) ->
         (Version::Mpeg2, 1) => &LOWER_MONO_EXCESS,
         (Version::Mpeg2, _) => &LOWER_STEREO_EXCESS,
     };
-    quality::interpolate(level, excesses)
+    calibration::interpolate(level, excesses)
 }
 
 /// Noise offsets in dB, for each of [`CALIBRATION_LEVELS`].
@@ -205,13 +205,13 @@ const MONO_OFFSETS: Offsets = [9.0, 7.1, 6.6, 6.2, 5.6, 4.9, 4.3, 3.1, 1.6, 0.2,
 ///
 /// # Panics
 ///
-/// If `level` is above [`quality::MAX_LEVEL`].
+/// If `level` is above [`MAX_LEVEL`](chelys_core::quality::MAX_LEVEL).
 pub(crate) fn noise_offset_db(level: u8, channels: usize) -> f64 {
     let offsets = match channels {
         1 => &MONO_OFFSETS,
         _ => &STEREO_OFFSETS,
     };
-    quality::interpolate(level, offsets)
+    calibration::interpolate(level, offsets)
 }
 
 #[cfg(test)]

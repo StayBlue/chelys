@@ -5,8 +5,8 @@
 //! in an `adts_frame()` (Table 5) of its own, after a header that a
 //! decoder can start from, and optionally a CRC that protects them.
 
-use chelys_core::bitstream::BitWriter;
-use chelys_core::crc;
+use chelys_core::__private::bitstream::BitWriter;
+use chelys_core::__private::crc;
 
 use super::channel_configuration::ChannelConfiguration;
 use super::raw_data_block::Block;
@@ -156,7 +156,7 @@ pub fn crc_check(header: &[u8], block: &Block) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::binary_digits;
+    use chelys_core::__private::bitstream::binary_digits;
 
     use super::*;
     use crate::channel::CodedChannel;
@@ -411,7 +411,7 @@ mod tests {
 
     /// The CRC of `bits` through the shift register of figure A.9 of
     /// ISO/IEC 11172-3 as drawn, its stages one by one, written apart from
-    /// `chelys_core::crc`: each bit is added to the output of b15, and the
+    /// `chelys_core::__private::crc`: each bit is added to the output of b15, and the
     /// sum is fed into b0 and added into the inputs of b2 and b15, for
     /// G(X) = X^16 + X^15 + X^2 + 1, from all ones. The word is b15..b0.
     fn figure_a9(bits: impl IntoIterator<Item = bool>) -> u16 {

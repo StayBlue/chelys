@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use super::{ID_DSE, Protected};
 
@@ -133,7 +133,7 @@ impl DataStreamQueue {
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::binary_digits;
+    use chelys_core::__private::bitstream::binary_digits;
 
     use super::*;
 

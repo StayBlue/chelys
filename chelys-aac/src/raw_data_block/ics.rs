@@ -3,7 +3,7 @@
 
 //! The `individual_channel_stream()` (Table 16) of a coded channel.
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use crate::channel::CodedChannel;
 use crate::noiseless::scalefactors;
@@ -42,7 +42,7 @@ pub fn write_individual_channel_stream(
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::binary_digits;
+    use chelys_core::__private::bitstream::binary_digits;
 
     use super::*;
     use crate::channel::{CodedGroup, FRAME_LINES};

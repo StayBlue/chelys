@@ -51,8 +51,8 @@ pub mod partitions;
 
 use std::f64::consts::PI;
 
-use chelys_core::fft::{Complex, RealFft};
-use chelys_core::psychoacoustic::spreading_function;
+use chelys_core::__private::fft::{Complex, RealFft};
+use chelys_core::__private::psychoacoustic::spreading_function;
 
 use super::floor::{Floor, INVERSE_DB_TABLE, MULTIPLIER, RANGE};
 use super::setup::BLOCKSIZES;

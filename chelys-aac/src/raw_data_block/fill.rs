@@ -5,7 +5,7 @@
 //! 28) of fill data: what pads a frame to the length the bitrate needs
 //! once the bit reservoir is full (clauses 8.8.2.2 and C.7.3).
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use super::ID_FIL;
 
@@ -68,7 +68,7 @@ pub fn write_fill(w: &mut BitWriter, bits: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::binary_digits;
+    use chelys_core::__private::bitstream::binary_digits;
 
     use super::*;
 

@@ -4,8 +4,8 @@
 //! How the frames' lengths are chosen at a variable or mean rate: the
 //! noise each band is allowed, and for a mean rate how it is steered.
 
-use chelys_core::steering;
-pub use chelys_core::steering::MeanSteering;
+use chelys_core::__private::steering;
+pub use chelys_core::__private::steering::MeanSteering;
 
 /// How the frames' lengths are chosen, as a [`StreamConfig`] has it: a
 /// [`Rate`](crate::Rate) with what it fixes for the stream.

@@ -1567,7 +1567,7 @@ mod tests {
             assert!(plain.lines()[line].abs() > 1);
         }
         assert!(clipped.bits(false) < plain.bits(false));
-        let mut w = chelys_core::bitstream::BitWriter::new();
+        let mut w = chelys_core::__private::bitstream::BitWriter::new();
         crate::raw_data_block::ics::write_individual_channel_stream(&clipped, false, &mut w);
         assert_eq!(w.bit_len() as u32, clipped.bits(false));
     }

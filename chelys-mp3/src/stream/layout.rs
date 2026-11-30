@@ -21,9 +21,9 @@ use crate::{
     granule::{BlockType, GRANULE_LINES},
     header::PaddingSchedule,
 };
+use chelys_core::__private::bitstream::BitWriter;
+use chelys_core::__private::crc;
 use chelys_core::FrameSink;
-use chelys_core::bitstream::BitWriter;
-use chelys_core::crc;
 
 /// Appends one frame (clause 2.4.1.2): the header, the `crc_check` word if
 /// the header asks for one, the side information, and then `main_data`

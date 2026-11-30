@@ -5,7 +5,7 @@
 //! `GASpecificConfig()` (Table 4.1): what a decoder of raw frames, as
 //! from an MPEG-4 file, needs to be told of the stream.
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use super::channel_configuration::ChannelConfiguration;
 use super::sampling_frequency::SamplingFrequency;
@@ -45,7 +45,7 @@ pub fn audio_specific_config(
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::binary_digits;
+    use chelys_core::__private::bitstream::binary_digits;
 
     use super::*;
 

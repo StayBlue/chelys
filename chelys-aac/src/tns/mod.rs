@@ -16,7 +16,7 @@
 
 pub mod analysis;
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use crate::channel::FRAME_LINES;
 use crate::sampling_frequency::SamplingFrequency;
@@ -331,7 +331,7 @@ impl Tns {
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::binary_digits;
+    use chelys_core::__private::bitstream::binary_digits;
 
     use super::*;
     use crate::scalefactor_bands::{num_swb, swb_offsets};

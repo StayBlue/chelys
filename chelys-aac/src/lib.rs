@@ -93,8 +93,9 @@ pub use stream::FrameSink;
 /// [`StreamEncoder::encode`](crate::internals::StreamEncoder::encode)
 /// takes samples already converted to `f64` at full scale 1.0, and does
 /// not check them: it is for the caller to keep them finite, and within
-/// [`MAX_MAGNITUDE`](chelys_core::sample::MAX_MAGNITUDE).
+/// 65536 times full scale.
 #[cfg(feature = "unstable")]
+#[doc(hidden)]
 pub mod internals {
     pub use super::stream::*;
 

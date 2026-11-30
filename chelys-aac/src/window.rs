@@ -7,7 +7,7 @@
 //! set: the transform and the window groups whose scalefactor bands the
 //! frame's lines are sent in.
 
-use chelys_core::bitstream::BitWriter;
+use chelys_core::__private::bitstream::BitWriter;
 
 use crate::sampling_frequency::SamplingFrequency;
 use crate::scalefactor_bands::{GroupBands, Transform};
@@ -234,7 +234,7 @@ impl Windows {
 
 #[cfg(test)]
 mod tests {
-    use chelys_core::bitstream::binary_digits;
+    use chelys_core::__private::bitstream::binary_digits;
 
     use super::*;
 

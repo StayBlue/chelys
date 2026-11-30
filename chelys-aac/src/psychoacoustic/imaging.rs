@@ -7,7 +7,7 @@
 
 use std::f64::consts::PI;
 
-use chelys_core::fft::Complex;
+use chelys_core::__private::fft::Complex;
 
 use super::{
     Analysis, Block, BlockThreshold, MAX_PARTITIONS, Model, Quiet, RPELEV_LONG, RPELEV_SHORT,

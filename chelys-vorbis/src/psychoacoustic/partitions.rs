@@ -20,7 +20,7 @@
 
 use std::ops::Range;
 
-use chelys_core::psychoacoustic::partitions::{self, Row, SAMPLE_RATES};
+use chelys_core::__private::psychoacoustic::partitions::{self, Row, SAMPLE_RATES};
 
 pub use partitions::Fft;
 

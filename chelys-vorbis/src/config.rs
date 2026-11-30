@@ -156,8 +156,7 @@ pub const MIN_BITS_PER_SAMPLE: f64 = 0.125;
 
 /// The most bits for each sample of each channel that [`Rate::Mean`] and
 /// [`Rate::Constant`] take: about what music takes at a noise offset of
-/// -29 dB, near the lowest the steering keeps (see
-/// [`OFFSETS_DB`](chelys_core::steering::OFFSETS_DB)).
+/// -29 dB, near the lowest the steering keeps, -30 dB.
 pub const MAX_BITS_PER_SAMPLE: f64 = 6.0;
 
 /// What to encode: the sample rate, the channels and the rate.

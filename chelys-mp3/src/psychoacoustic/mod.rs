@@ -16,7 +16,7 @@ pub mod switching;
 
 use std::f64::consts::PI;
 
-use chelys_core::fft::RealFft;
+use chelys_core::__private::fft::RealFft;
 
 use super::granule::{BlockType, GRANULE_LINES};
 use super::header::{SamplingFrequency, Version};

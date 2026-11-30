@@ -67,6 +67,7 @@ pub use packet::{Packet, PacketSink};
 /// bitstream's fields. They follow the code, not a stable API, and may
 /// change in any release.
 #[cfg(feature = "unstable")]
+#[doc(hidden)]
 pub mod internals {
     /// Wraps each module in one that re-exports its public items, as a
     /// private module cannot itself be re-exported.
