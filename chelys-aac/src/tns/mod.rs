@@ -145,16 +145,23 @@ impl WindowFilters {
 /// lines above it, which no band's distortion counts. Measured without the
 /// weights, or with the allowance of the shaped lines' own energy, sweeps
 /// decoded worse (see `ElementEncoder`'s thresholds).
+///
+/// With each window's gain goes the prediction gain of its filter, which
+/// says how unevenly its lines' energy lies in time (see
+/// `ElementEncoder::quantize`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoiseGains {
     /// Each window's gain, and the bands its filter spans.
     windows: [(f64, u8, u8); SHORT_WINDOWS],
+    /// Each window's prediction gain, 1 where it has no filter.
+    prediction: [f64; SHORT_WINDOWS],
 }
 
 impl NoiseGains {
     /// No window filtered.
     pub const NONE: Self = Self {
         windows: [(1.0, 0, 0); SHORT_WINDOWS],
+        prediction: [1.0; SHORT_WINDOWS],
     };
 
     /// The bands that window `w`'s filter spans: none where it has none.
@@ -163,9 +170,16 @@ impl NoiseGains {
         usize::from(from)..usize::from(to)
     }
 
-    /// Window `w`'s filter raises the noise of `bands` by `gain`.
-    pub fn set(&mut self, w: usize, gain: f64, bands: std::ops::Range<usize>) {
+    /// The prediction gain of window `w`'s filter, 1 where it has none.
+    pub fn prediction_gain(&self, w: usize) -> f64 {
+        self.prediction[w]
+    }
+
+    /// Window `w`'s filter, of the prediction gain `prediction`, raises
+    /// the noise of `bands` by `gain`.
+    pub fn set(&mut self, w: usize, gain: f64, prediction: f64, bands: std::ops::Range<usize>) {
         self.windows[w] = (gain, bands.start as u8, bands.end as u8);
+        self.prediction[w] = prediction;
     }
 
     /// The gain of each line of a frame of `windows`, in the order they are

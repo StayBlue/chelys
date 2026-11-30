@@ -96,6 +96,17 @@ pub(super) fn decoder_gain(sf_decoder: u8) -> f64 {
     table[usize::from(sf_decoder)]
 }
 
+/// The error of the line `x` quantized with the step of the scalefactor
+/// `sf_decoder` (see [`Lines::quantize`]) and restored as the decoder
+/// restores it: the restored line less `x`. A magnitude beyond what the
+/// codebooks code is taken as the largest they do.
+pub fn restoration_error(x: f64, sf_decoder: u8) -> f64 {
+    let scaled = power_three_quarters(x) * step_scale(sf_decoder) + MAGIC_NUMBER;
+    let magnitude = truncate(scaled.min(MAX_QUANT)) as usize;
+    let restored = powers_four_thirds()[magnitude] * decoder_gain(sf_decoder);
+    (restored - x.abs()).copysign(x)
+}
+
 /// The weights of lines that no filter of temporal noise shaping spans.
 #[cfg(test)]
 static UNWEIGHTED: [f64; FRAME_LINES] = [1.0; FRAME_LINES];

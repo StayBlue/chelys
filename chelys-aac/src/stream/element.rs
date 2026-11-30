@@ -9,6 +9,7 @@ use super::frame::Demand;
 use crate::channel::{self, CodedChannel, CodedGroup, FRAME_LINES};
 use crate::channel_configuration::ElementKind;
 use crate::filterbank::Filterbank;
+use crate::loops::inner::restoration_error;
 use crate::loops::{self, ChannelCoding};
 use crate::noise_substitution::{self, BandSet, Noise};
 use crate::noiseless::pulses::Pulses;
@@ -1242,6 +1243,41 @@ impl ElementEncoder {
     /// whose filters took most of its bits, decoded to silence in most
     /// frames (the conformance test
     /// `a_tone_keeps_its_lines_beside_filters_it_cannot_afford`).
+    ///
+    /// Spec reading: this deliberately departs from clause C.5, which keeps
+    /// the filter of every window whose prediction gain exceeds the
+    /// threshold, where the lines of a long window, coded unshaped, would
+    /// keep their noise masked in time (see
+    /// [`masked_unshaped`](Self::masked_unshaped)): the filter is dropped,
+    /// and the channel coded again unshaped. A filter shapes the noise
+    /// after the envelope of its lines in time, and raises it by its noise
+    /// gain (see [`NoiseGains`]). Noise spread evenly over a window whose
+    /// energy is uneven in time lies above that energy where it is low, by
+    /// about the prediction gain on a logarithmic average: the prediction
+    /// gain over frequency is about the ratio of the arithmetic to the
+    /// geometric mean of the lines' power envelope in time. Where the
+    /// frame's bits give the bands steps whose noise, so raised, stays
+    /// within what they may take, the filter masks nothing that would not
+    /// be masked, and only adds its noise gain; and the loops, which weigh
+    /// the noise by that gain against `xmin` only, leave it so where every
+    /// band is far within its allowance and the step is set by the bits.
+    ///
+    /// The sweep from 30 Hz to 18 kHz over 3 s at 44.1 kHz in stereo of the
+    /// conformance test `temporal_noise_shaping_costs_a_sweep_little` was
+    /// shaped where it passes 15.2 to 15.8 kHz, the top band of the
+    /// filters' range, by a filter of prediction gain 55 and noise gain 95:
+    /// that frame decoded at an SNR of 47.2, 56.8 and 76.1 dB at 96, 128
+    /// and 256 kbit/s, and with the filter dropped so at 53.1, 63.8 and
+    /// 80.5 dB, as unshaped; and at 96 kbit/s the sweep, but for its last
+    /// two frames, at 62.8 dB, and so at 63.6 dB, as unshaped. Of the long
+    /// windows of 30 s of 8 tracks of music at 44.1 kHz in stereo that were
+    /// shaped, 3 of 180 had their filters dropped so at 64 kbit/s, and none
+    /// of 164 at 128 and 192. Graded with PEAQ (GstPEAQ 0.6.1, black box),
+    /// on the tuning set of 51 tracks of 9 kinds of music at 44.1 kHz in
+    /// stereo, the means stayed -3.178, -0.744 and -0.118 at 64, 128 and
+    /// 192 kbit/s, no track's grade moving by more than 0.001; on the 25
+    /// tracks held out from tuning, -3.167, -0.728 and -0.129, none by more
+    /// than 0.006.
     pub fn quantize(&mut self, available_bits: u32) -> CodedElement {
         if self.lineless.element_with_tns() > available_bits {
             for c in 0..self.prepared.len() {
@@ -1260,18 +1296,91 @@ impl ElementEncoder {
                 self.unshape(c);
             }
         }
-        let element = self.code_element(available_bits);
+        let mut element = self.code_element(available_bits);
         let mut idle = [false; 2];
         for (c, idle) in idle.iter_mut().enumerate().take(self.prepared.len()) {
             *idle = self.prepared[c].tns.is_present() && !self.shapes_lines(&element, c);
         }
-        if !idle.contains(&true) {
-            return element;
+        if idle.contains(&true) {
+            for c in (0..self.prepared.len()).filter(|&c| idle[c]) {
+                self.unshape(c);
+            }
+            element = self.code_element(available_bits);
         }
-        for c in (0..self.prepared.len()).filter(|&c| idle[c]) {
-            self.unshape(c);
+        let mut masked = [false; 2];
+        for (c, masked) in masked.iter_mut().enumerate().take(self.prepared.len()) {
+            *masked = self.masked_unshaped(&element, c);
         }
-        self.code_element(available_bits)
+        if masked.contains(&true) {
+            for c in (0..self.prepared.len()).filter(|&c| masked[c]) {
+                self.unshape(c);
+            }
+            element = self.code_element(available_bits);
+        }
+        element
+    }
+
+    /// Whether channel `c`'s lines of a long window, shaped by its filter
+    /// as `element` codes them, would keep their noise masked unshaped:
+    /// whether, quantized unshaped with the steps `element` codes each band
+    /// with, every band its filter spans would decode with noise within its
+    /// allowed distortion `xmin` divided by the filter's prediction gain;
+    /// the bands from `element`'s `max_sfb` up with noise of their lines'
+    /// energy, and in a band coded as middle and side, the noise of its
+    /// middle and side as [`unshape`](Self::unshape) makes them. In a pair
+    /// that shares its window, `max_sfb` is the pair's, and the bands that
+    /// pad a channel past its own (see [`CodedChannel::extend`]), which
+    /// send nothing, are taken at the step their padding gives, 0, as
+    /// though coded at it.
+    fn masked_unshaped(&self, element: &CodedElement, c: usize) -> bool {
+        let prepared = &self.prepared[c];
+        if !prepared.tns.is_present() || prepared.windows.sequence.transform() != Transform::Long {
+            return false;
+        }
+        let fs = self.sampling_frequency;
+        let channels = element.channels();
+        let steps = |c: usize| &channels[c].groups().next().expect("a group").0.scalefactors;
+        let spans = prepared.gains.bands(0);
+        let prediction = prepared.gains.prediction_gain(0);
+        let max_sfb = channels[c].max_sfb();
+        let noise = &prepared.noise;
+        for band in stereo::bands(prepared.windows, fs, self.ms, &self.intensity, noise) {
+            if !spans.contains(&band.sfb) {
+                continue;
+            }
+            let lines = band.lines.clone();
+            let unshaped = &prepared.unshaped[lines.clone()];
+            let error: f64 = match band.coding {
+                BandCoding::Intensity | BandCoding::Noise => continue,
+                _ if band.sfb >= max_sfb => unshaped.iter().map(|x| x * x).sum(),
+                BandCoding::Plain => {
+                    let step = steps(c)[band.sfb];
+                    (unshaped.iter())
+                        .map(|&x| restoration_error(x, step).powi(2))
+                        .sum()
+                }
+                BandCoding::MidSide => {
+                    let (left, right) = (&self.prepared[0], &self.prepared[1]);
+                    let (mid_step, side_step) = (steps(0)[band.sfb], steps(1)[band.sfb]);
+                    lines
+                        .zip(unshaped)
+                        .map(|(i, &x)| {
+                            let (m, s) = (left.spectrum[i], right.spectrum[i]);
+                            let mut lr = [m + s, m - s];
+                            lr[c] = x;
+                            let mid = restoration_error((lr[0] + lr[1]) / 2.0, mid_step);
+                            let side = restoration_error((lr[0] - lr[1]) / 2.0, side_step);
+                            let error = if c == 0 { mid + side } else { mid - side };
+                            error * error
+                        })
+                        .sum()
+                }
+            };
+            if error * prediction > prepared.xmin[0][band.sfb] {
+                return false;
+            }
+        }
+        true
     }
 
     /// The bits of each channel of the frame that is not silent (see

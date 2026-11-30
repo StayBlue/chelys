@@ -90,9 +90,9 @@ impl Shaping {
         match transform {
             Transform::Long => {
                 if active[0] {
-                    let (filters, gain) = range.shape(spectrum);
+                    let (filters, gain, prediction) = range.shape(spectrum);
                     if filters.n_filt > 0 {
-                        gains.set(0, gain, range.bands.clone());
+                        gains.set(0, gain, prediction, range.bands.clone());
                     }
                     *tns.window_mut(0) = filters;
                 }
@@ -103,9 +103,9 @@ impl Shaping {
                 let lines = transform.lines();
                 for (w, window) in self.by_window.chunks_exact_mut(lines).enumerate() {
                     if active[w] {
-                        let (filters, gain) = range.shape(window);
+                        let (filters, gain, prediction) = range.shape(window);
                         if filters.n_filt > 0 {
-                            gains.set(w, gain, range.bands.clone());
+                            gains.set(w, gain, prediction, range.bands.clone());
                         }
                         *tns.window_mut(w) = filters;
                     }
@@ -248,7 +248,8 @@ impl TargetRange {
     /// frequency (clause C.5): computes the linear prediction of the target
     /// range's lines, and where its gain exceeds the threshold, filters
     /// them with its quantized prediction error filter, and gives the
-    /// filters to send.
+    /// filters to send, how far the decoder's filter raises the noise (see
+    /// [`noise_gain`]) and the prediction gain.
     ///
     /// Spec reading: clause C.5 sends one filter, of `length` "Number of
     /// processed scalefactor bands" (Table C.25). The decoder counts the
@@ -269,7 +270,7 @@ impl TargetRange {
     /// coded in intensity stereo (see `ElementEncoder`'s temporal noise
     /// shaping): a first filter of order 0, which filters nothing, spans
     /// the bands from `top` up, and the filter follows it, `n_filt` 2.
-    fn shape(&self, lines: &mut [f64]) -> (WindowFilters, f64) {
+    fn shape(&self, lines: &mut [f64]) -> (WindowFilters, f64, f64) {
         let order = max_order(self.transform);
         let range = self.line(self.bands.start)..self.line(self.bands.end);
         let mut r = [0.0; MAX_ORDER + 1];
@@ -288,14 +289,14 @@ impl TargetRange {
         // 128 kbit/s, against -1.181.
         let target: f64 = lines[range.clone()].iter().map(|x| x * x).sum();
         if r[0] < LEAST_PREDICTED_SHARE * target {
-            return (WindowFilters::NONE, 1.0);
+            return (WindowFilters::NONE, 1.0, 1.0);
         }
         let mut parcor = [0.0; MAX_ORDER];
-        let Some(gain) = levinson_durbin(&r[..=order], &mut parcor[..order]) else {
-            return (WindowFilters::NONE, 1.0);
+        let Some(prediction) = levinson_durbin(&r[..=order], &mut parcor[..order]) else {
+            return (WindowFilters::NONE, 1.0, 1.0);
         };
-        if gain <= self.threshold {
-            return (WindowFilters::NONE, 1.0);
+        if prediction <= self.threshold {
+            return (WindowFilters::NONE, 1.0, 1.0);
         }
         let mut filter = Filter::none(0);
         let mut quantized = [0.0; MAX_ORDER];
@@ -323,7 +324,7 @@ impl TargetRange {
         // filters nothing. The window is sent without filters, which
         // decodes alike in fewer bits.
         if order == 0 {
-            return (WindowFilters::NONE, 1.0);
+            return (WindowFilters::NONE, 1.0, 1.0);
         }
         filter.order = order as u8;
         // Clause C.5: "if the two most significant bits of each quantized
@@ -352,7 +353,7 @@ impl TargetRange {
             window.filters[0] = filter;
             window.n_filt = 1;
         }
-        (window, gain)
+        (window, gain, prediction)
     }
 
     /// The first line of band `sfb`, or the window's lines for `num_swb`.
