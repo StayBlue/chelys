@@ -91,10 +91,11 @@ struct Demand {
     typical_db: f64,
     /// The running mean of the frames' excess, in dB.
     mean_db: f64,
-    /// The weight of a frame in [`Self::mean_db`] at the start of a stream,
-    /// before which the mean holds [`Self::typical_db`] as that many
-    /// frames, and the least weight of a frame after.
+    /// The frames that [`Self::mean_db`] starts with, all at
+    /// [`Self::typical_db`]: the first frame counted weighs
+    /// `1 / (1 + first_weight)` in it.
     first_weight: f64,
+    /// The least weight a frame counted has in [`Self::mean_db`].
     least_weight: f64,
     /// The frames with noise counted.
     frames: f64,
@@ -111,14 +112,23 @@ const MOST_DEMAND: f64 = 1.6;
 const DEMAND_PRIOR_SECONDS: f64 = 2.6;
 
 /// The seconds over which the mean excess follows the frames once the
-/// stream is longer than that: each frame then weighs as one of that many.
+/// frames counted, with the [`DEMAND_PRIOR_SECONDS`] it starts with, reach
+/// that many seconds: each frame then weighs as one of that many. Frames
+/// without noise are not counted.
 const DEMAND_WINDOW_SECONDS: f64 = 30.0;
 
 /// The largest excess, in dB, a frame counts with.
 const MOST_EXCESS_DB: f64 = 20.0;
 
 impl Demand {
+    /// # Panics
+    ///
+    /// If `typical_db` is not finite, which would leave the budget empty.
     fn new(typical_db: f64, frames_per_second: f64) -> Self {
+        assert!(
+            typical_db.is_finite(),
+            "the typical excess must be finite, not {typical_db}"
+        );
         Self {
             typical_db,
             mean_db: typical_db,
@@ -969,5 +979,11 @@ mod tests {
             );
             assert!(empty && full, "{case}");
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "the typical excess must be finite")]
+    fn a_budget_refuses_a_typical_excess_that_is_not_finite() {
+        Demand::new(f64::NAN, 38.28125);
     }
 }

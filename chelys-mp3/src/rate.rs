@@ -97,7 +97,8 @@ pub enum VariableTarget {
     /// a [`MeanRate`] of `bits_per_second` from a budget of its own that
     /// they leave unused bits in (see `FrameEncoder` in `stream`). The
     /// budget grows where the frames' noise runs above their allowance by
-    /// more than `typical_excess_db` on average.
+    /// more than `typical_excess_db` on average, which must be finite: an
+    /// encoder given another value panics.
     Budget {
         bits_per_second: u32,
         typical_excess_db: f64,
