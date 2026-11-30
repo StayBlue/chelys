@@ -260,8 +260,8 @@ fn white_noise(sample_rate: u32, channels: usize, seconds: f64) -> Vec<Vec<f64>>
 /// bitrate, 256 kbit/s at 32 kHz and 128 at 16 kHz in one channel. In two
 /// channels, where no slot of the table holds that much, those frames go to
 /// the highest, 320 kbit/s and 160. (No level of the quality scale reaches
-/// it with music or noise: at level 100 white noise takes up to 224 kbit/s
-/// at 32 kHz in one channel.) ffmpeg and mpg123 decode every stream without
+/// it with music or noise: at level 100 white noise takes up to 112 kbit/s
+/// at 32 kHz in one channel, 89 on average, and 256 in two.) ffmpeg and mpg123 decode every stream without
 /// complaint, and mpg123 gives the input's length, from the Xing/Info tag.
 /// With the lowest bitrate asked for at that bitrate or above, every frame
 /// is at the lowest.
@@ -371,24 +371,15 @@ fn level(samples: impl Fn(usize) -> f64, start: usize, len: usize) -> f64 {
 /// 13818-3, as ffmpeg decodes it. In each window of 0.1 s whose left
 /// channel is above -70 dB, each channel keeps its level within 1.5 dB and
 /// the left channel is louder by 8 dB within 2.5 dB at levels 30, 50, 80
-/// and 100, and within 2.5 and 3.5 dB at level 0 above -69 dB; at 80 and
-/// 100 within 1.5 and 2 dB down to -75 dB; and no window above -80 dB
-/// decodes to silence. The worst windows at level 0 were 1.4 and 1.9 dB
-/// off at MPEG-2.5's rates and 1.5 and 2.1 dB at 16 kHz; above level 0,
-/// 1.5 dB in level at 16 kHz, just within its bound, and 1.8 dB in panning
-/// at 12 kHz, both at level 30. Below the fade's last 10 dB, where the threshold in
-/// quiet lies, the image narrows, and the right channel, then the left,
-/// are lost at every sampling frequency. At level 0, which allows 12 dB
-/// more noise than the model, the side channel is lost first: at 24 kHz
-/// from the window at -69.4 dB, which decodes 2.9 dB low in the left
-/// channel and 4.6 dB high in the right, as the lowest bands take the
-/// threshold in quiet of their own frequencies (see
-/// `partitions::band_weights` in the psychoacoustic model); with the
-/// partitions of Table D.4.a of ISO/IEC 13818-3, which lie above them, it
-/// was lost from a window at -73.4 dB. That is accepted, and the bound at
-/// level 0 starts at -69 dB for it: about 23 dB SPL with full scale at
-/// 92 dB, near the threshold in quiet of those bands, at the level that
-/// allows the most noise, rather than a rule for quiet fades at level 0.
+/// and 100, and both within 2.5 dB at level 0; at 80 and 100 within 1.5
+/// and 2 dB down to -75 dB; and no window above -80 dB decodes to silence.
+/// The worst windows at level 0 were 1.7 and 2.0 dB off at MPEG-2.5's
+/// rates, at 12 kHz at -69.4 dB, and at 16 kHz the right channel decoded
+/// 2.1 dB loud at -66.4 dB; above level 0, 1.2 and 1.8 dB at 12 kHz at
+/// level 30, and 0.5 and 0.6 dB at the rates of ISO/IEC 13818-3; at levels
+/// 80 and 100 below -70 dB, 1.2 and 1.6 dB at 22.05 kHz. Below the fade's
+/// last 10 dB, where the threshold in quiet lies, the image narrows, and
+/// the right channel, then the left, are lost at every sampling frequency.
 #[test]
 fn a_panned_fade_keeps_its_image_as_at_the_lower_sampling_frequencies() {
     std::thread::scope(|scope| {
@@ -424,7 +415,7 @@ fn a_panned_fade_keeps_its_image_as_at_the_lower_sampling_frequencies() {
                              right {right:.1} dB ({right_in:.1})"
                         );
                         let (level_db, image_db) = match (q, left_in) {
-                            (0, -69.0..) => (2.5, 3.5),
+                            (0, -70.0..) => (2.5, 2.5),
                             (1.., -70.0..) => (1.5, 2.5),
                             (80.., -75.0..) => (1.5, 2.0),
                             (_, -80.0..) => {
@@ -452,8 +443,8 @@ fn a_panned_fade_keeps_its_image_as_at_the_lower_sampling_frequencies() {
 /// channel and 6 dB less in the right, keep each channel's level within
 /// 0.3 dB, and the silence between them, away from the filterbank's span,
 /// decodes below -120 dB. The worst tone was 0.63 dB off, at 11.025 kHz
-/// at level 0, the worst burst 0.12 dB, at 16 kHz, and the loudest silence
-/// -145 dB.
+/// at level 0, the worst burst 0.08 dB, at 22.05 kHz, and the loudest
+/// silence -137 dB, at 16 kHz.
 #[test]
 fn quiet_and_sparse_signals_keep_their_level_as_at_the_lower_sampling_frequencies() {
     std::thread::scope(|scope| {
