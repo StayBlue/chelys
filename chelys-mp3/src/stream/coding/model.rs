@@ -68,6 +68,13 @@ pub(in crate::stream) struct ModelCoding {
     /// steers (see [`quantize_frame`]): at a constant or mean bitrate, but
     /// not at a variable one, which has an offset of its own.
     steered: bool,
+    /// The most noise, as a share of a band's energy, the allowed
+    /// distortion of any band may come to (see [`least_band_snr_db`]):
+    /// infinite where there is no limit.
+    max_ratio: f64,
+    /// Whether each granule's lines above its highest scalefactor band are
+    /// given back their level (see [`loops::level_above_bands`]).
+    keeps_level: bool,
     sampling_frequency: SamplingFrequency,
     /// Whether the frame being coded is coded in MS stereo, and its
     /// granules as every try at coding it starts from, both worked out
@@ -98,6 +105,9 @@ impl ModelCoding {
             },
             fixed_bands_within: matches!(config.rate, StreamRate::Variable(_)),
             steered: !matches!(config.rate, StreamRate::Variable(_)),
+            max_ratio: least_band_snr_db(config).map_or(f64::INFINITY, |db| 10f64.powf(-db / 10.0)),
+            keeps_level: !matches!(config.rate, StreamRate::Variable(_))
+                && loops::keeps_level_above_bands(fs),
             sampling_frequency: fs,
             ms_stereo: false,
             prepared: Vec::new(),
@@ -176,6 +186,7 @@ impl Coding for ModelCoding {
         for granule in frame.iter_mut() {
             for filtered in granule.iter_mut() {
                 let (masking, xmin) = &mut filtered.analysis;
+                masking.limit_ratio(self.max_ratio);
                 *xmin = masking.allowed_distortion(&filtered.xr, fs, self.noise_factor);
             }
         }
@@ -207,6 +218,7 @@ impl Coding for ModelCoding {
             saving_noise_db: self.saving_noise_db,
             fixed_bands_within: self.fixed_bands_within,
             steered: self.steered,
+            keeps_level: self.keeps_level,
             ms_stereo,
             sampling_frequency: fs,
         };
@@ -294,6 +306,9 @@ struct FrameToQuantize<'a> {
     /// Whether a granule first aims for the noise offset the reservoir
     /// steers (see [`quantize_frame`]).
     steered: bool,
+    /// Whether each granule's lines above its highest scalefactor band are
+    /// given back their level.
+    keeps_level: bool,
     ms_stereo: bool,
     sampling_frequency: SamplingFrequency,
 }
@@ -591,6 +606,7 @@ fn quantize_frame(
         saving_noise_db,
         fixed_bands_within,
         steered,
+        keeps_level,
         ms_stereo,
         sampling_frequency: fs,
     } = to_quantize;
@@ -666,10 +682,19 @@ fn quantize_frame(
             let quantize = |xmin: &[f64], bits, intensity| {
                 loops::quantize_granule(xr, xmin, block_type, bits, fs, reuse, intensity, unscaled)
             };
-            let outcome = (raised.as_deref())
+            let mut outcome = (raised.as_deref())
                 .map(|raised| quantize(raised, bits(0.0), None))
                 .filter(|outcome| outcome.within_allowance)
                 .unwrap_or_else(|| quantize(xmin, bits(saving_noise_db), intensity));
+            // Not in intensity stereo, whose right channel marks its zero
+            // part, and whose left channel codes the lines of both.
+            if keeps_level && positions.is_none() {
+                if let Some(kept) =
+                    loops::level_above_bands(&outcome.granule, xr, fs, available_bits)
+                {
+                    outcome.granule = kept;
+                }
+            }
             if gr == 0 {
                 first[channel] = Some((summary, outcome.granule.scalefactors.clone()));
             }
@@ -696,6 +721,77 @@ fn quantize_frame(
         reservoir,
     })
 }
+
+/// The least signal to noise ratio, in dB, that the allowed distortion of
+/// any band leaves at a constant or mean bitrate: [`FLOOR_DB_PER_BIT`] for
+/// each bit per line per channel above [`FLOOR_FROM_BITS`], up to
+/// [`MOST_FLOOR_DB`]. `None` at a variable bitrate, and at or below
+/// [`FLOOR_FROM_BITS`], where the model's allowance is left as it is.
+///
+/// Spec reading: this deliberately departs from Annex C, whose loops take
+/// the allowed distortion from the model (clause C.1.5.4.1). Model 2 allows
+/// the upper bands of noisy music noise within a few dB of their energy.
+/// Normal blocks rarely need scalefactors at the higher bitrates, and their
+/// noise follows the global step, so the bands the model allows most
+/// noise come out near their allowance, where PEAQ's measures of level
+/// difference (ADBB, from the detection probability of ITU-R BS.1387-2,
+/// clause 4.7) count a change of a dB or more in the band's level: mostly
+/// a loss, as lines under half a step quantise to zero. Measured on
+/// chelys's output with the FFT ear model of that clause, which reproduced
+/// GstPEAQ's ADBB to 0.03 on average, 60% of ADBB's steps at 192 kbit/s
+/// in stereo at 44.1 kHz were losses and the rest gains, nearly all above
+/// 8 kHz.
+///
+/// Graded with PEAQ (GstPEAQ 0.6.1, black box) on 51 tracks of nine kinds
+/// of music at 44.1 kHz in stereo, with the level above the highest band
+/// kept (see [`loops::level_above_bands`]), each floor tried raised the
+/// mean grade, against neither, as follows; the floor of each bitrate is
+/// the highest that kept PEAQ's test bandwidth (BandwidthTestB):
+/// - 128 kbit/s: +0.049 at 3 dB and +0.044 at 5, against +0.044 with the
+///   level kept alone; 0.029 lower than neither at 10 dB;
+/// - 160 kbit/s: +0.019 at 4 dB, +0.023 at 6, and +0.028 at 8, where the
+///   bandwidth fell by 1 FFT line;
+/// - 192 kbit/s: +0.034 at 7.3 dB, +0.044 at 8 and +0.055 at 9, every track
+///   higher and ADBB falling from 0.39 to 0.12; +0.060 at 10 dB, where the
+///   bandwidth fell from 810 to 806 FFT lines, and +0.056 at 12, to 783;
+/// - 256 kbit/s: +0.018 at 8 dB and +0.029 at 10; +0.042 at 12, where the
+///   bandwidth fell from 832 to 828;
+/// - 320 kbit/s: +0.014 at 10 dB; +0.026 at 12, where the bandwidth fell
+///   from 856 to 851, and +0.039 at 16, to 826.
+///
+/// At 96 kbit/s, which has no floor, 0.8 dB rose by 0.009 more than the
+/// level kept alone. At 64 kbit/s in mono, 3 dB rose by 0.067 with it, and
+/// at 64 kbit/s in stereo at 22.05 kHz, where the level is not kept, it
+/// changed nothing.
+///
+/// A variable bitrate has no floor: matched in size to it by its offset
+/// (`--vbr-noise`), with the floor applied before the offset, floors of 6,
+/// 8 and 11 dB graded 0.012, 0.016 and 0.018 lower at 211 kbit/s.
+fn least_band_snr_db(config: &StreamConfig) -> Option<f64> {
+    let bits_per_second = match config.rate {
+        StreamRate::Constant(bitrate) => bitrate.bits_per_second(),
+        StreamRate::Mean(mean) => mean.bits_per_second(),
+        StreamRate::Variable(_) => return None,
+    };
+    let lines_per_second =
+        config.mode.channels() as f64 * f64::from(config.sampling_frequency.hz());
+    let bits_per_line = f64::from(bits_per_second) / lines_per_second;
+    let floor_db = FLOOR_DB_PER_BIT * (bits_per_line - FLOOR_FROM_BITS);
+    (floor_db > 0.0).then_some(floor_db.min(MOST_FLOOR_DB))
+}
+
+/// How much the least signal to noise ratio of [`least_band_snr_db`] rises,
+/// in dB, with each bit per line per channel.
+const FLOOR_DB_PER_BIT: f64 = 8.25;
+
+/// The bits per line per channel from which the allowed distortion leaves a
+/// least signal to noise ratio (see [`least_band_snr_db`]): those of
+/// 96 kbit/s in stereo at 44.1 kHz.
+const FLOOR_FROM_BITS: f64 = 1.09;
+
+/// The highest least signal to noise ratio, in dB, the allowed distortion
+/// leaves (see [`least_band_snr_db`]).
+const MOST_FLOOR_DB: f64 = 10.0;
 
 /// The share of a band's energy per line that the reservoir's offset raises
 /// the band's allowed distortion to at most (see [`raised_allowance`]):

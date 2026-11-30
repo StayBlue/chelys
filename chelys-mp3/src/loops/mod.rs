@@ -8,11 +8,13 @@
 mod inner;
 mod outer;
 pub mod scfsi;
+mod top_band;
 
 pub use inner::Unscaled;
 #[cfg(any(test, feature = "unstable"))]
 pub use inner::{inner_loop, quantize};
 pub use outer::{Bits, Outcome, Reuse, SAVING_NOISE_DB, Saving, excess, outer_loop_with};
+pub use top_band::{keeps_level_above_bands, level_above_bands};
 #[cfg(feature = "unstable")]
 pub use {inner::step_size, outer::outer_loop};
 

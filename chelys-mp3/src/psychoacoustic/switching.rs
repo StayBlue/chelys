@@ -48,6 +48,27 @@ impl SwitchedMasking {
         }
     }
 
+    /// Lowers the model's ratio of allowed noise to signal energy in every
+    /// band, [`Masking::ratio`] and [`ShortMasking::ratio`], to at most
+    /// `max_ratio`. The threshold in quiet still bounds the allowed
+    /// distortion from below (see [`Masking::allowed_distortion`]).
+    pub fn limit_ratio(&mut self, max_ratio: f64) {
+        let long = |masking: &mut Masking| {
+            (masking.ratio.iter_mut()).for_each(|ratio| *ratio = ratio.min(max_ratio));
+        };
+        let short = |masking: &mut ShortMasking| {
+            (masking.ratio.iter_mut().flatten()).for_each(|ratio| *ratio = ratio.min(max_ratio));
+        };
+        match self {
+            Self::Normal(masking) | Self::Start(masking) | Self::Stop(masking) => long(masking),
+            Self::Short(masking) => short(masking),
+            Self::Mixed(masking, short_masking) => {
+                long(masking);
+                short(short_masking);
+            }
+        }
+    }
+
     /// The line energies of the long FFT, [`Masking::spectrum`].
     pub fn spectrum(&self) -> &[f64] {
         match self {
