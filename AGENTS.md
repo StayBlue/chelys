@@ -445,3 +445,19 @@ Record the versions of aoTuV and FFmpeg the benchmark was run with in the
 
 *User, 2026-11-24, when a benchmark for chelys's Vorbis encoder was to be
 chosen: the wording was proposed by the agent and approved by the user.*
+
+## Benchmark encoders' speed
+
+The encoders that "LAME's encoder as a benchmark", "FFmpeg's AAC encoder as a
+benchmark" and "Vorbis encoders as benchmarks" allow may also be timed, as
+black boxes, to compare their encoding speed with chelys's. Each is run on the
+same input, at the same bitrate or quality level and other settings as for its
+grades. Its output is discarded. Only the whole process's wall-clock time, CPU
+time and count of instructions retired are measured. Its functions are not
+profiled, traced or broken down. chelys is timed in the same way, on the same
+input. An encoder's speed shows how far chelys's speed has to go, not how to
+get there. The versions are recorded as for the grades.
+
+*User, 2026-11-29, when the speed of chelys's AAC encoder was to be compared
+with FFmpeg's: the wording was proposed by the agent and approved by the
+user.*
