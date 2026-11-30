@@ -9,7 +9,7 @@ use std::f64::consts::TAU;
 use chelys::mp3::DELAY;
 use chelys_conformance::{Decoder, ffmpeg, lame, mpg123};
 use chelys_mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
-use chelys_mp3::internals::rate::{MeanRate, StreamRate, VariableRate};
+use chelys_mp3::internals::rate::{MeanRate, StreamRate, VariableRate, VariableTarget};
 use chelys_mp3::internals::side_info::SideInfo;
 use chelys_mp3::internals::{StreamConfig, encode_pcm_with_info_tag, info_tag};
 
@@ -88,7 +88,9 @@ fn decoders_read_the_tag_at_every_sampling_frequency() {
             StreamRate::Variable(VariableRate {
                 lowest: at(Hz32000, 32),
                 highest: at(Hz32000, 320),
-                noise_offset_db: 0.0,
+                target: VariableTarget::Noise {
+                    noise_offset_db: 0.0,
+                },
             }),
             Mode::SingleChannel,
             false,
@@ -110,7 +112,9 @@ fn decoders_read_the_tag_at_every_sampling_frequency() {
             StreamRate::Variable(VariableRate {
                 lowest: at(Hz16000, 8),
                 highest: at(Hz16000, 160),
-                noise_offset_db: 0.0,
+                target: VariableTarget::Noise {
+                    noise_offset_db: 0.0,
+                },
             }),
             Mode::Stereo,
             false,
@@ -127,7 +131,9 @@ fn decoders_read_the_tag_at_every_sampling_frequency() {
             StreamRate::Variable(VariableRate {
                 lowest: at(Hz8000, 8),
                 highest: at(Hz8000, 64),
-                noise_offset_db: 0.0,
+                target: VariableTarget::Noise {
+                    noise_offset_db: 0.0,
+                },
             }),
             Mode::SingleChannel,
             false,

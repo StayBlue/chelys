@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 
 use super::calibration;
 use super::header::{Bitrate, Flags, Mode, SamplingFrequency};
-use super::rate::{self, MeanRate, VariableRate};
+use super::rate::{self, MeanRate, VariableRate, VariableTarget};
 use super::stream::{StreamConfig, max_ancillary_bits};
 
 /// The sample rates the encoder takes, in Hz: those of MPEG-1, those of the
@@ -88,21 +88,25 @@ pub enum Rate {
     /// A mean bitrate between the lowest and the highest of the
     /// [`bitrates`], kept by switching between the two nearest to it.
     Mean { bits_per_second: u32 },
-    /// Each frame at the lowest bitrate, from `min_kbps` to `max_kbps`, at
-    /// which the quantisation noise of every band stays within what the
-    /// psychoacoustic model allows it, raised by the noise offset of
-    /// `level`: a level of the [`quality`](crate::quality) scale that
-    /// chelys's encoders share, from 0 to
-    /// [`MAX_LEVEL`](crate::quality::MAX_LEVEL), higher for better quality.
+    /// Each frame at the lowest bitrate, from `min_kbps` to `max_kbps`, that
+    /// holds it coded as at a mean bitrate of the budget of `level`: a level
+    /// of the [`quality`](crate::quality) scale that chelys's encoders
+    /// share, from 0 to [`MAX_LEVEL`](crate::quality::MAX_LEVEL), higher for
+    /// better quality. What a frame's granules leave of the budget goes to
+    /// later frames as far as a mean rate's bit reservoir would hold it, and
+    /// beyond that is not spent: frames that need fewer bits, such as quiet
+    /// ones, take lower bitrates.
     ///
-    /// It is [`Rate::Variable`] with the offset the level maps to in the
-    /// stream's channels, calibrated to the scale's grades at 44.1 kHz in
-    /// one channel and in two, and taken over at every other sampling
-    /// frequency. At 32 and 48 kHz the grades are expected to be near the
-    /// scale's, but have not been measured.
+    /// The budget is the bits per line of each channel the level maps to in
+    /// the stream's channels, within `min_kbps` and `max_kbps`, calibrated to
+    /// the scale's grades at 44.1 kHz in one channel and in two, and taken
+    /// over at every other sampling frequency. At 32 and 48 kHz the grades
+    /// are expected to be near the scale's, but have not been measured.
     /// At the lower sampling frequencies PEAQ grades every stream far
-    /// lower, and MPEG-2.5 it cannot grade, but there too a higher level
-    /// allows less noise.
+    /// lower, but there too a higher level spends more bits. MPEG-2.5,
+    /// which PEAQ cannot grade, keeps [`Rate::Variable`] with the noise
+    /// offset each level was calibrated at before its budget, in the
+    /// stream's channels.
     Quality {
         level: u8,
         /// One of the [`bitrates`]; `None` for the lowest.
@@ -330,7 +334,29 @@ fn lower_rate(
     channels: usize,
 ) -> Result<rate::StreamRate, ConfigError> {
     let (sample_rate, version) = (fs.hz(), fs.version());
-    let rate = match rate {
+    let table = |kbps: u32| {
+        Bitrate::from_kbps(version, kbps)
+            .ok_or(ConfigError::UnsupportedBitrate { sample_rate, kbps })
+    };
+    let bounds = |min_kbps: Option<u32>, max_kbps: Option<u32>| {
+        let mut bitrates = Bitrate::all(version);
+        let lowest = match min_kbps {
+            Some(kbps) => table(kbps)?,
+            None => bitrates.next().expect("a table of bitrates"),
+        };
+        let highest = match max_kbps {
+            Some(kbps) => table(kbps)?,
+            None => bitrates.last().expect("a table of bitrates"),
+        };
+        if lowest.bits_per_second() > highest.bits_per_second() {
+            return Err(ConfigError::BitrateRange {
+                min_kbps: lowest.bits_per_second() / 1000,
+                max_kbps: highest.bits_per_second() / 1000,
+            });
+        }
+        Ok((lowest, highest))
+    };
+    Ok(match rate {
         Rate::Quality {
             level,
             min_kbps,
@@ -339,19 +365,27 @@ fn lower_rate(
             if level > crate::quality::MAX_LEVEL {
                 return Err(ConfigError::QualityLevel { level });
             }
-            Rate::Variable {
-                min_kbps,
-                max_kbps,
-                noise_offset_db: calibration::noise_offset_db(level, channels),
-            }
+            let (lowest, highest) = bounds(min_kbps, max_kbps)?;
+            let target = match fs.mpeg25() {
+                true => VariableTarget::Noise {
+                    noise_offset_db: calibration::noise_offset_db(level, channels),
+                },
+                false => {
+                    let lines = f64::from(sample_rate) * channels as f64;
+                    let bits_per_second =
+                        (calibration::bits_per_line(level, channels) * lines).round();
+                    VariableTarget::Budget {
+                        bits_per_second: (bits_per_second as u32)
+                            .clamp(lowest.bits_per_second(), highest.bits_per_second()),
+                    }
+                }
+            };
+            rate::StreamRate::Variable(VariableRate {
+                lowest,
+                highest,
+                target,
+            })
         }
-        rate => rate,
-    };
-    let table = |kbps: u32| {
-        Bitrate::from_kbps(version, kbps)
-            .ok_or(ConfigError::UnsupportedBitrate { sample_rate, kbps })
-    };
-    Ok(match rate {
         Rate::Constant { kbps } => rate::StreamRate::Constant(table(kbps)?),
         Rate::Mean { bits_per_second } => rate::StreamRate::Mean(
             MeanRate::new(version, bits_per_second).ok_or(ConfigError::UnsupportedMeanBitrate {
@@ -364,31 +398,16 @@ fn lower_rate(
             max_kbps,
             noise_offset_db,
         } => {
-            let mut bitrates = Bitrate::all(version);
-            let lowest = match min_kbps {
-                Some(kbps) => table(kbps)?,
-                None => bitrates.next().expect("a table of bitrates"),
-            };
-            let highest = match max_kbps {
-                Some(kbps) => table(kbps)?,
-                None => bitrates.last().expect("a table of bitrates"),
-            };
-            if lowest.bits_per_second() > highest.bits_per_second() {
-                return Err(ConfigError::BitrateRange {
-                    min_kbps: lowest.bits_per_second() / 1000,
-                    max_kbps: highest.bits_per_second() / 1000,
-                });
-            }
+            let (lowest, highest) = bounds(min_kbps, max_kbps)?;
             if !noise_offset_db.is_finite() {
                 return Err(ConfigError::NoiseOffset { noise_offset_db });
             }
             rate::StreamRate::Variable(VariableRate {
                 lowest,
                 highest,
-                noise_offset_db,
+                target: VariableTarget::Noise { noise_offset_db },
             })
         }
-        Rate::Quality { .. } => unreachable!("lowered to a variable rate"),
         Rate::Free { bits_per_second } => rate::StreamRate::Constant(
             Bitrate::free(version, bits_per_second).ok_or_else(|| {
                 let in_table = bits_per_second % 1000 == 0

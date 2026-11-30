@@ -71,21 +71,32 @@ impl MeanRate {
     }
 }
 
-/// A bitrate for each frame by the noise its granules leave: the lowest of
-/// those tried from `lowest` to `highest` at which the quantisation noise of
-/// every scalefactor band stays within what the psychoacoustic model allows
-/// it, raised by `noise_offset_db`.
-///
-/// The offset scales the allowed distortion `xmin` of every band by
-/// `10^(noise_offset_db / 10)` before the iteration loops see it: above 0
-/// it allows more noise, and gives smaller frames, below 0 less. It departs
-/// from Annex C, whose loops take `xmin` as the model gives it, and is 0
-/// for that.
+/// A bitrate for each frame, from `lowest` to `highest`, by what its
+/// [`target`](VariableTarget) asks of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VariableRate {
     pub lowest: Bitrate,
     pub highest: Bitrate,
-    pub noise_offset_db: f64,
+    pub target: VariableTarget,
+}
+
+/// What a [`VariableRate`] keeps each frame to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VariableTarget {
+    /// The lowest bitrate at which the quantisation noise of every
+    /// scalefactor band stays within what the psychoacoustic model allows
+    /// it, raised by `noise_offset_db`.
+    ///
+    /// The offset scales the allowed distortion `xmin` of every band by
+    /// `10^(noise_offset_db / 10)` before the iteration loops see it: above
+    /// 0 it allows more noise, and gives smaller frames, below 0 less. It
+    /// departs from Annex C, whose loops take `xmin` as the model gives it,
+    /// and is 0 for that.
+    Noise { noise_offset_db: f64 },
+    /// The lowest bitrate whose frame holds the frame's granules, coded as at
+    /// a [`MeanRate`] of `bits_per_second` from a budget of its own that
+    /// they leave unused bits in (see `FrameEncoder` in `stream`).
+    Budget { bits_per_second: u32 },
 }
 
 impl VariableRate {
@@ -115,9 +126,22 @@ impl VariableRate {
             .collect()
     }
 
-    /// The factor `noise_offset_db` scales the allowed distortion by.
+    /// The factor the target's noise offset scales the allowed distortion
+    /// by: 1 for a budget, which takes the model's allowance as a mean rate
+    /// does.
     pub fn noise_factor(self) -> f64 {
-        10f64.powf(self.noise_offset_db / 10.0)
+        match self.target {
+            VariableTarget::Noise { noise_offset_db } => 10f64.powf(noise_offset_db / 10.0),
+            VariableTarget::Budget { .. } => 1.0,
+        }
+    }
+
+    /// The bits per second of the target's budget, if it has one.
+    pub fn budget(self) -> Option<u32> {
+        match self.target {
+            VariableTarget::Budget { bits_per_second } => Some(bits_per_second),
+            VariableTarget::Noise { .. } => None,
+        }
     }
 }
 
@@ -299,7 +323,9 @@ mod tests {
         let rate = VariableRate {
             lowest: at(64),
             highest: at(128),
-            noise_offset_db: 0.0,
+            target: VariableTarget::Noise {
+                noise_offset_db: 0.0,
+            },
         };
         let kbps: Vec<u32> = (rate.bitrates().iter())
             .map(|b| b.bits_per_second() / 1000)
@@ -307,10 +333,20 @@ mod tests {
         assert_eq!(kbps, [64, 80, 96, 112, 128]);
         assert_eq!(rate.noise_factor(), 1.0);
         let louder = VariableRate {
-            noise_offset_db: 10.0,
+            target: VariableTarget::Noise {
+                noise_offset_db: 10.0,
+            },
             ..rate
         };
         assert!((louder.noise_factor() - 10.0).abs() < 1e-12);
+        let budget = VariableRate {
+            target: VariableTarget::Budget {
+                bits_per_second: 96_000,
+            },
+            ..rate
+        };
+        assert_eq!(budget.noise_factor(), 1.0);
+        assert_eq!(budget.budget(), Some(96_000));
     }
 
     /// For every pattern of bitrates within and outside the allowance, and

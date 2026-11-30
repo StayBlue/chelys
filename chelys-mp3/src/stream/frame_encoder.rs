@@ -12,7 +12,7 @@ use crate::DELAY;
 use crate::ancillary::AncillaryQueue;
 use crate::granule::{BlockType, GRANULE_LINES, MAX_PART2_3_LENGTH};
 use crate::header::{Bitrate, PaddingSchedule, Version};
-use crate::rate::{MeanRateSchedule, StreamRate};
+use crate::rate::{MeanRateSchedule, StreamRate, VariableRate, VariableTarget};
 use crate::reservoir::Reservoir;
 use crate::{filterbank, rate, scalefactor_bands};
 use chelys_core::FrameSink;
@@ -34,6 +34,44 @@ enum Schedule {
         /// The index in `bitrates` of the frame before.
         previous: usize,
     },
+    Budget {
+        /// The bitrates a frame may have, lowest first.
+        bitrates: Vec<Bitrate>,
+        budget: Budget,
+    },
+}
+
+/// The budget the frames of a [`VariableTarget::Budget`] are coded from.
+struct Budget {
+    account: Reservoir,
+    /// The main data bits of a frame at the budget's rate, which the
+    /// account gains each frame, less its ancillary data.
+    frame_bits: f64,
+    /// The share of a bit the account is still owed.
+    owed: f64,
+}
+
+impl Budget {
+    fn new(config: &StreamConfig, variable: VariableRate, bits_per_second: u32) -> Self {
+        let fs = config.sampling_frequency;
+        let samples = fs.version().samples_per_frame() as f64;
+        let frame_bytes = f64::from(bits_per_second) * samples / 8.0 / f64::from(fs.hz());
+        // The header, CRC and side information, the same at every bitrate.
+        let header = config.frame_header(variable.highest, false, false, false);
+        let overhead = 8 * variable.highest.frame_len(fs, false) - main_data_bits(&header);
+        Self {
+            account: Reservoir::budget(frame_bytes.ceil() as usize, fs.version()),
+            frame_bits: 8.0 * frame_bytes - overhead as f64,
+            owed: 0.0,
+        }
+    }
+
+    /// The whole bits the account gains for a frame with `ancillary_bits`.
+    fn next_frame_bits(&mut self, ancillary_bits: usize) -> usize {
+        let bits = (self.frame_bits - ancillary_bits as f64).max(0.0) + self.owed;
+        self.owed = bits.fract();
+        bits as usize
+    }
 }
 
 impl Schedule {
@@ -50,9 +88,15 @@ impl Schedule {
                 Self::Constant(bitrate, PaddingSchedule::new(bitrate, fs))
             }
             StreamRate::Mean(mean) => Self::Mean(MeanRateSchedule::new(mean, fs)),
-            StreamRate::Variable(variable) => Self::Variable {
-                bitrates: variable.bitrates(),
-                previous: 0,
+            StreamRate::Variable(variable) => match variable.target {
+                VariableTarget::Noise { .. } => Self::Variable {
+                    bitrates: variable.bitrates(),
+                    previous: 0,
+                },
+                VariableTarget::Budget { bits_per_second } => Self::Budget {
+                    bitrates: variable.bitrates(),
+                    budget: Budget::new(config, variable, bits_per_second),
+                },
             },
         }
     }
@@ -294,6 +338,11 @@ impl<C: Coding> FrameEncoder<C> {
                 self.quantize_at(&filtered, bitrate, padding, true, ancillary_bits, false)
                     .expect("a frame coded in full")
             }
+            Schedule::Budget { bitrates, .. } => {
+                let mut bitrates = bitrates.clone();
+                bitrates.truncate(self.useful_bitrates(&bitrates, ancillary_bits));
+                self.quantize_budget(&filtered, &bitrates, ancillary_bits)
+            }
             Schedule::Variable { bitrates, previous } => {
                 // From the bitrate below the last frame's, at which most
                 // frames within their allowance at the last frame's are
@@ -494,6 +543,90 @@ impl<C: Coding> FrameEncoder<C> {
                 reservoir,
             },
         ))
+    }
+
+    /// Quantises a frame once from the [`Budget`], as at a mean rate of its
+    /// bits per second, and keeps it at the lowest of `bitrates` whose frame,
+    /// with the bit reservoir, holds what it uses, or at the highest coded
+    /// again from the reservoir as the frame finds it if none does.
+    ///
+    /// Spec gap: neither standard says how to choose a frame's bitrate (see
+    /// [`rate::search_variable`]). The frame's granules are given the budget
+    /// as at a mean rate its reservoir: their share of it, what it lends, and
+    /// the noise offset its fill steers (see `quantize_frame` in
+    /// `stream::coding::model`). What they leave goes to the budget, and
+    /// beyond its room is dropped, rather than spent as at a mean rate: the
+    /// frame then takes a lower bitrate.
+    fn quantize_budget(
+        &mut self,
+        frame: &[Vec<Filtered<C::Analysis>>],
+        bitrates: &[Bitrate],
+        ancillary_bits: usize,
+    ) -> FrameAtBitrate {
+        let fs = self.config.sampling_frequency;
+        let shares = frame.len() * self.pcm.len();
+        let Schedule::Budget { budget, .. } = &mut self.schedule else {
+            unreachable!("a budget")
+        };
+        let frame_bits = budget.next_frame_bits(ancillary_bits);
+        let mut account = budget.account.clone();
+        let coded = self
+            .coding
+            .quantize(
+                frame,
+                frame_bits / shares,
+                &mut account.clone(),
+                true,
+                false,
+            )
+            .expect("a frame coded in full");
+        // Counted once: each granule's bits take its Huffman coding again.
+        let bit_lens = |coded: &CodedFrame| -> Vec<usize> {
+            (coded.granules.iter().flatten())
+                .map(|granule| granule.bit_len(fs))
+                .collect()
+        };
+        let lens = bit_lens(&coded);
+        let used: usize = lens.iter().sum();
+        let slot_bits = |bitrate: Bitrate| {
+            main_data_bits(&self.config.frame_header(bitrate, false, false, false))
+                .checked_sub(ancillary_bits)
+                .expect("the ancillary data fits in the frame")
+        };
+        let reservoir = |bitrate: Bitrate| self.reservoir.for_frame(bitrate.frame_len(fs, true));
+        let held = (bitrates.iter())
+            .find(|&&bitrate| used <= 8 * reservoir(bitrate).bytes() + slot_bits(bitrate));
+        let (kept, used) = match held {
+            Some(&bitrate) => {
+                let (mut reservoir, slot_bits) = (reservoir(bitrate), slot_bits(bitrate));
+                let main_data_begin = reservoir.bytes();
+                let mean_bits = slot_bits / shares;
+                for &len in &lens {
+                    reservoir.granule_done(mean_bits, len);
+                }
+                let kept = FrameAtBitrate {
+                    bitrate,
+                    padding: false,
+                    coded,
+                    main_data_begin,
+                    unshared_bits: slot_bits - shares * mean_bits,
+                    reservoir,
+                };
+                (kept, used)
+            }
+            None => {
+                let highest = *bitrates.last().expect("a bitrate");
+                let kept = (self.quantize_at(frame, highest, false, true, ancillary_bits, false))
+                    .expect("a frame coded in full");
+                let used = bit_lens(&kept.coded).iter().sum();
+                (kept, used)
+            }
+        };
+        account.credit(frame_bits as isize - used as isize);
+        if let Schedule::Budget { budget, .. } = &mut self.schedule {
+            budget.account = account;
+        }
+        kept
     }
 
     /// Quantises a frame at `bitrate`, with or without `padding`, from the

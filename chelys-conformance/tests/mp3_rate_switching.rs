@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use chelys_conformance::{DECODERS, Decoder};
 use chelys_mp3::internals::header::{Bitrate, Flags, Mode, SamplingFrequency};
-use chelys_mp3::internals::rate::{MeanRate, StreamRate, VariableRate};
+use chelys_mp3::internals::rate::{MeanRate, StreamRate, VariableRate, VariableTarget};
 use chelys_mp3::internals::{StreamConfig, encode_pcm};
 
 /// Loud noise and a quiet tone in turn, each for a fifth of `seconds`,
@@ -69,7 +69,9 @@ fn every_decoder_follows_the_bitrate_from_frame_to_frame() {
         StreamRate::Variable(VariableRate {
             lowest: at(fs, lowest),
             highest: at(fs, highest),
-            noise_offset_db: 0.0,
+            target: VariableTarget::Noise {
+                noise_offset_db: 0.0,
+            },
         })
     };
     let mean = |fs: SamplingFrequency, kbps: u32| {

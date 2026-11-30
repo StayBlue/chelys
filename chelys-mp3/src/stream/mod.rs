@@ -148,7 +148,9 @@ pub fn encode_pcm_with_info_tag(config: &StreamConfig, channels: &[&[f64]]) -> V
 /// if the mode allows it, and frames short of bits are coded in intensity
 /// stereo if the mode allows that (Annex G.2).
 ///
-/// At a [`StreamRate::Variable`] each frame is kept at a bitrate at which every
+/// At a [`StreamRate::Variable`] whose target is the noise
+/// ([`VariableTarget::Noise`](crate::rate::VariableTarget::Noise)), each
+/// frame is kept at a bitrate at which every
 /// band's noise stays within its allowance (see [`loops::excess`](crate::loops::excess)). In
 /// MPEG-1, a frame of normal blocks is quantised once, each granule left as
 /// coarse as its allowance lets it, and kept at the lowest bitrate whose
@@ -159,9 +161,12 @@ pub fn encode_pcm_with_info_tag(config: &StreamConfig, channels: &[&[f64]]) -> V
 /// kept at the lowest of those at which their noise stays within its
 /// allowance. None is coded above the lowest bitrate whose slot holds the
 /// most bits that every granule of every channel can have.
-/// Frames are not padded. Intensity stereo, which gives up the stereo image
-/// above its bound for bits, is tried only at the highest bitrate, where a
-/// larger frame is no longer to be had.
+/// Intensity stereo, which gives up the stereo image above its bound for
+/// bits, is tried only at the highest bitrate, where a larger frame is no
+/// longer to be had. One whose target is a budget
+/// ([`VariableTarget::Budget`](crate::rate::VariableTarget::Budget)) is
+/// coded once, as at a mean bitrate of the budget, and kept at the lowest
+/// bitrate that holds it. At a variable bitrate frames are not padded.
 ///
 /// Spec reading: a padded frame is one slot longer to keep a mean bitrate
 /// (clause 2.4.2.3: "the frame contains an additional slot to adjust the
@@ -557,7 +562,7 @@ mod tests {
         StreamRate::Variable(rate::VariableRate {
             lowest: at(kbps[0]),
             highest: at(kbps[1]),
-            noise_offset_db,
+            target: rate::VariableTarget::Noise { noise_offset_db },
         })
     }
 

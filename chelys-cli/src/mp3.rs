@@ -36,18 +36,20 @@ MPEG-2.5 Layer III at 8, 11.025 and 12 kHz (experimental).
                      24 kHz and below; for links of a fixed capacity.
                      mpg123 and LAME decode it; ffmpeg (n9.1) does not
                      (default: off)
-  --vbr              give each frame the lowest bitrate at which the noise
-                     of every band stays within what the psychoacoustic
-                     model allows, at a level of quality
+  --vbr              give each frame the lowest bitrate that holds it, coded
+                     from the budget of a mean bitrate that a level of
+                     quality sets, which frames that need fewer bits leave
+                     unspent
   --quality LEVEL    with --vbr, the level of quality, from 0 to 100,
                      higher for better quality and mostly larger files, on
                      a scale shared with chelys aac --vbr (default 80)
   --min-bitrate KBPS with --vbr, the lowest bitrate a frame may have, from
                      the list above (default: the lowest)
   --max-bitrate KBPS with --vbr, the highest (default: the highest)
-  --vbr-noise DB     with --vbr, in place of --quality, allow each band
-                     this many dB more noise than the model does, or less
-                     if negative
+  --vbr-noise DB     with --vbr, in place of --quality, give each frame the
+                     lowest bitrate at which the noise of every band stays
+                     within what the psychoacoustic model allows, raised
+                     by this many dB, or lowered if negative
   --no-joint-stereo  code two channels as left and right throughout
                      (default: code each frame in MS stereo where the
                      channels are alike)
@@ -57,8 +59,8 @@ MPEG-2.5 Layer III at 8, 11.025 and 12 kHz (experimental).
   --intensity-stereo code the upper bands of each frame of two channels in
                      intensity stereo where the frame is short of bits,
                      keeping only the level of each channel there and not
-                     its fine structure; for low bitrates; with --vbr, only
-                     at the highest bitrate (default: off)
+                     its fine structure; for low bitrates; with --vbr-noise,
+                     only at the highest bitrate (default: off)
   --mixed-blocks     where an attack switches to short blocks, keep the
                      normal block in the two lowest subbands (up to 1.4 kHz
                      at 44.1 kHz), for their frequency resolution; frames
@@ -136,38 +138,22 @@ impl Options {
 }
 
 /// The level of quality `--vbr` codes at unless `--quality` or `--vbr-noise`
-/// says otherwise. At 44.1 kHz in stereo, level 80 allows each band 2.2 dB
-/// more noise than the psychoacoustic model does, and over 51 tracks of
-/// nine kinds of music averages 211 kbit/s and a grade of -0.12 (PEAQ,
-/// GstPEAQ 0.6.1, black box). That is close to the 3 dB `--vbr` allowed
-/// before the scale (200 kbit/s and -0.160 there), as the model's own
-/// allowance spends more bits than listeners need. 3 dB was chosen while
-/// every frame's bitrate was searched by coding the frame at each bitrate
-/// tried. Graded with PEAQ (GstPEAQ 0.6.1, black box), 22 tracks of pop
-/// music at 44.1 kHz in stereo then averaged 178 kbit/s and a grade of
-/// -0.19 at 3 dB (-0.26 at worst), above the -0.22 (-0.32) of a constant
-/// 178 kbit/s. Above 3 dB `--vbr` gained
-/// nothing over a constant bitrate of its mean: 162 kbit/s and -0.27 (-0.39)
-/// at 4 dB, against -0.27 (-0.39) at a constant 160 kbit/s; 148 kbit/s and
-/// -0.37 (-0.55) at 5 dB, against -0.38 (-0.47) at a constant 148 kbit/s;
-/// and 134 kbit/s and -0.50 (-0.78) at 6 dB, the worst track sparse and
-/// tonal. Before the threshold in quiet was taken as noise has it, 3 dB gave
-/// 153 kbit/s and -0.37 (-0.51 at worst); in a blind ABX test of that
-/// track's worst passage at 4 dB before granules within their allowance
-/// left their bits to the reservoir (184 kbit/s, -0.35, and -0.65 at worst),
-/// a listener could not tell it from the input.
+/// says otherwise. At 44.1 kHz, level 80 gives a budget of 2.23 bits per
+/// line in each channel, and over 51 tracks of nine kinds of music averages
+/// 192 kbit/s in stereo and 95 kbit/s in one channel, for the scale's grade
+/// of -0.12 (PEAQ, GstPEAQ 0.6.1, black box).
 ///
-/// Since frames of normal blocks are quantised once instead, their noise
-/// unshaped (see `chelys::mp3::Encoder`), `--vbr` gains over a constant
-/// bitrate of its mean above 3 dB too: the pop music averages 180 kbit/s
-/// and -0.15 (-0.21) at 3 dB, against -0.21 (-0.32) at a constant
-/// 180 kbit/s, and 161 kbit/s and -0.25 (-0.39) at 4.5 dB, against -0.27
-/// (-0.38) at a constant 162 kbit/s. The offset is not raised to win back
-/// the 2-3% more bits the single coding spends: it keeps the allowance of
-/// the frames still searched, and of the lower sampling frequencies, where
-/// nothing changed, and the gain is taken as quality, most of it on the
-/// worst tracks. A size matched to the search's would be particular to the
-/// tracks it was matched on.
+/// It was chosen when level 80 allowed each band 2.2 dB more noise than the
+/// psychoacoustic model does, and averaged 211 kbit/s in stereo, close to
+/// the 3 dB `--vbr` allowed before the scale (200 kbit/s and -0.160 there),
+/// as the model's own allowance spends more bits than listeners need. 3 dB
+/// was chosen while every frame's bitrate was searched by coding the frame
+/// at each bitrate tried. Graded with PEAQ (GstPEAQ 0.6.1, black box), 22
+/// tracks of pop music at 44.1 kHz in stereo then averaged 178 kbit/s and a
+/// grade of -0.19 at 3 dB (-0.26 at worst), above the -0.22 (-0.32) of a
+/// constant 178 kbit/s. In an earlier version, at 4 dB (184 kbit/s, -0.35,
+/// and -0.65 at worst), a listener could not tell the worst passage of the
+/// worst track from the input in a blind ABX test.
 const DEFAULT_QUALITY: u8 = 80;
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {

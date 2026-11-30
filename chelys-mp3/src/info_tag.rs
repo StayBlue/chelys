@@ -383,7 +383,7 @@ fn misc(config: &StreamConfig) -> u8 {
 mod tests {
     use super::*;
     use crate::header::Flags;
-    use crate::rate::VariableRate;
+    use crate::rate::{VariableRate, VariableTarget};
 
     fn config(fs: SamplingFrequency, rate: StreamRate, mode: Mode) -> StreamConfig {
         StreamConfig {
@@ -408,7 +408,9 @@ mod tests {
         let rate = StreamRate::Variable(VariableRate {
             lowest: kbps(fs, 32),
             highest: kbps(fs, 320),
-            noise_offset_db: 0.0,
+            target: VariableTarget::Noise {
+                noise_offset_db: 0.0,
+            },
         });
         let config = config(fs, rate, Mode::Stereo);
         let header = header(&config).unwrap();

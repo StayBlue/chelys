@@ -43,7 +43,7 @@
 //! ever more bits. Linear in the grade, the levels from 75 to 100 would
 //! hold all of -1 to 0, where most streams are coded; squared, the levels
 //! from 50 to 100 do. Chelys's MP3 encoder at 44.1 kHz in stereo averages
-//! 72 kbit/s at level 0, 143 at 50, 211 at 80 and 260 at 100.
+//! 79 kbit/s at level 0, 127 at 50, 192 at 80 and 253 at 100.
 
 /// The highest level, of the best quality.
 pub const MAX_LEVEL: u8 = 100;

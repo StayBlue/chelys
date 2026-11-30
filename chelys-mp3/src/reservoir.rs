@@ -44,6 +44,10 @@ pub struct Reservoir {
     stream_max_bytes: usize,
     /// The limit of the frame being coded.
     max_bytes: usize,
+    /// Whether what a granule leaves beyond the room is dropped rather
+    /// than stuffing that the granule is made to spend first (see
+    /// [`budget`](Self::budget)).
+    drops_unused: bool,
 }
 
 impl Reservoir {
@@ -76,6 +80,7 @@ impl Reservoir {
             bits: 0,
             stream_max_bytes: max_bytes,
             max_bytes,
+            drops_unused: false,
         }
     }
 
@@ -87,6 +92,7 @@ impl Reservoir {
             bits: 0,
             stream_max_bytes: 0,
             max_bytes: 0,
+            drops_unused: false,
         }
     }
 
@@ -98,6 +104,7 @@ impl Reservoir {
             bits: 0,
             stream_max_bytes: usize::MAX / 16,
             max_bytes: usize::MAX / 16,
+            drops_unused: false,
         }
     }
 
@@ -127,7 +134,32 @@ impl Reservoir {
             bits: self.bits.min(8 * max_bytes as isize),
             stream_max_bytes: self.stream_max_bytes,
             max_bytes,
+            drops_unused: self.drops_unused,
         }
+    }
+
+    /// A budget for a variable bitrate (see
+    /// [`VariableTarget::Budget`](crate::rate::VariableTarget::Budget)), of
+    /// the size of the reservoir [`new`](Self::new) gives frames of
+    /// `largest_frame_bytes`: lent and steered from as that reservoir is,
+    /// but what a granule leaves beyond its room is dropped, as the frame
+    /// then takes a lower bitrate, rather than spent
+    /// ([`least_use`](Self::least_use) is always 0). It is
+    /// [`credit`](Self::credit)ed each frame.
+    pub fn budget(largest_frame_bytes: usize, version: Version) -> Self {
+        let max_bytes = Self::new(largest_frame_bytes, version).max_bytes;
+        Self {
+            bits: 0,
+            stream_max_bytes: max_bytes,
+            max_bytes,
+            drops_unused: true,
+        }
+    }
+
+    /// Adds `bits` to a [`budget`](Self::budget) for a frame, against what
+    /// its granules took from it, and drops what passes its limit.
+    pub fn credit(&mut self, bits: isize) {
+        self.bits = (self.bits + bits).min(8 * self.max_bytes as isize);
     }
 
     /// The largest number of bytes the reservoir may hold in the frame
@@ -167,8 +199,9 @@ impl Reservoir {
     }
 
     /// How much more noise than the psychoacoustic model allows, in dB, a
-    /// granule coded now first aims for at a constant or mean bitrate (see
-    /// `quantize_frame` in `stream::coding::model`): from 4 dB when the
+    /// granule coded now first aims for at a constant or mean bitrate, or
+    /// with a budget (see `quantize_frame` in `stream::coding::model`):
+    /// from 4 dB when the
     /// reservoir is empty down to 0 when it is full, in proportion to its
     /// fill. A frame whose length leaves no room for a reservoir aims for
     /// the model's allowance itself.
@@ -184,6 +217,9 @@ impl Reservoir {
     /// reservoir to hold what it leaves unused: below that, the bits it
     /// leaves would end up as stuffing.
     pub fn least_use(&self, mean_bits: usize) -> usize {
+        if self.drops_unused {
+            return 0;
+        }
         let room = 8 * self.max_bytes as isize - self.bits;
         usize::try_from(mean_bits as isize - room).unwrap_or(0)
     }
@@ -206,6 +242,7 @@ impl Reservoir {
             bits: 0,
             stream_max_bytes: self.stream_max_bytes,
             max_bytes: 0,
+            drops_unused: false,
         }
     }
 
@@ -316,6 +353,23 @@ mod tests {
         assert_eq!(reservoir.end_frame(0), 160);
         // 0.8 * 160 = 128 bytes are kept; 32 are released.
         assert_eq!(reservoir.granule_bits(500, 0.0), 500 + 8 * 32);
+    }
+
+    /// A budget lends and steers as a reservoir of its size does, but never
+    /// makes a granule spend, and drops what passes its limit.
+    #[test]
+    fn a_budget_drops_what_it_has_no_room_for() {
+        let mut budget = Reservoir::budget(800, Version::Mpeg1);
+        assert_eq!(budget.noise_offset_db(), 4.0);
+        budget.granule_done(500, 0);
+        assert_eq!(budget.least_use(2000), 0);
+        budget.credit(-200);
+        assert_eq!(budget.bytes(), 37);
+        budget.credit(3000);
+        assert_eq!(budget.bytes(), 160);
+        assert_eq!(budget.noise_offset_db(), 0.0);
+        assert_eq!(budget.least_use(2000), 0);
+        assert_eq!(budget.granule_bits(500, 0.0), 500 + 8 * 32);
     }
 
     /// Between frames the reservoir keeps what the shortest frame could

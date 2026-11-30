@@ -72,8 +72,8 @@ pub struct Outcome {
 const PREEMPHASIS_BANDS: std::ops::Range<usize> = LONG_BANDS - 4..LONG_BANDS;
 
 /// How much more noise than its allowance, in dB, a normal block within its
-/// allowance may be given to save bits at a constant or mean bitrate (see
-/// [`outer_loop`]).
+/// allowance may be given to save bits at a constant or mean bitrate, and
+/// with a budget (see [`outer_loop`]).
 pub const SAVING_NOISE_DB: f64 = 4.0;
 
 /// Quantises the nonzero lines `xr` of a granule of `block_type` in at most
@@ -775,9 +775,10 @@ fn fit(
 /// much as the rest. A band whose lines are all zero allows no distortion
 /// and has none. Spec gap: the lines above the last scalefactor band have
 /// no allowed distortion (clause C.1.5.4.1 gives `xmin` for the bands
-/// only), and are not measured. At a variable bitrate they are therefore
-/// kept only as far as the step the bands below them need: over one minute
-/// of each of nine tracks, one of each kind of music, at level 80, they
+/// only), and are not measured. At a variable bitrate by the noise they
+/// are therefore kept only as far as the step the bands below them need:
+/// over one minute of each of nine tracks, one of each kind of music, at
+/// level 80 (as the noise was then), they
 /// decoded at least 20 dB too quiet in 13 to 25% of the granules with
 /// content there in two channels, and 21 to 36% in one, at 16 and
 /// 22.05 kHz, where they start at 7.25 and 10 kHz (2 to 18% at a constant

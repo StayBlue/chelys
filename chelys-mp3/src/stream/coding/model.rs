@@ -27,12 +27,14 @@ pub(in crate::stream) struct ModelCoding {
     ms_allowed: bool,
     intensity_allowed: bool,
     /// The factor the allowed distortion of every band is scaled by: 1 but
-    /// at a variable bitrate (see [`rate::VariableRate`](crate::rate::VariableRate)).
+    /// at a variable bitrate by the noise (see
+    /// [`rate::VariableTarget::Noise`](crate::rate::VariableTarget::Noise)).
+    /// A variable bitrate with a budget is coded as a mean rate is.
     noise_factor: f64,
     /// How much more noise than its allowance, in dB, a normal block within
     /// its allowance may be given to leave bits to the reservoir (see
     /// [`loops::outer_loop`]): [`loops::SAVING_NOISE_DB`] but at a variable
-    /// bitrate, where it is 0. There the allowance is already raised by
+    /// bitrate by the noise, where it is 0. There the allowance is already raised by
     /// [`noise_factor`](Self::noise_factor), and a frame is kept at a
     /// bitrate only if its noise stays within it; a granule given more
     /// noise than that would push its frame to the highest bitrate. Graded
@@ -44,8 +46,8 @@ pub(in crate::stream) struct ModelCoding {
     saving_noise_db: f64,
     /// Whether a normal block that leaves bits to the reservoir keeps the
     /// bands fixed at zero within their allowance too (see
-    /// [`loops::Saving::fixed_bands_within`]): at a variable bitrate, but
-    /// not at a constant or mean one.
+    /// [`loops::Saving::fixed_bands_within`]): at a variable bitrate by the
+    /// noise, but not at a constant or mean one, or with a budget.
     ///
     /// Spec gap: the bands fixed at zero, at MPEG-2.5's 8 kHz alone, cannot
     /// be amplified, and the outer loop leaves them out of its test (see
@@ -62,11 +64,13 @@ pub(in crate::stream) struct ModelCoding {
     /// to 20.0, 25.5 to 24.8 and 28.6 to 28.0, with the fixed bands of as
     /// many frames beyond their allowance as before. At a constant or mean
     /// bitrate the frame's bits are given, and the bands fixed at zero are
-    /// left out as before.
+    /// left out as before; with a budget too, which keeps a frame at no
+    /// bitrate for its noise.
     fixed_bands_within: bool,
     /// Whether a granule first aims for the noise offset the reservoir
-    /// steers (see [`quantize_frame`]): at a constant or mean bitrate, but
-    /// not at a variable one, which has an offset of its own.
+    /// steers (see [`quantize_frame`]): at a constant or mean bitrate and
+    /// with a budget, but not at a variable bitrate by the noise, which has
+    /// an offset of its own.
     steered: bool,
     /// The most noise, as a share of a band's energy, the allowed
     /// distortion of any band may come to (see [`least_band_snr_db`]):
@@ -92,6 +96,10 @@ impl ModelCoding {
             StreamRate::Variable(variable) => variable.noise_factor(),
             _ => 1.0,
         };
+        // A variable bitrate by the noise of each frame; a budget is coded
+        // as a mean rate is.
+        let by_noise =
+            matches!(config.rate, StreamRate::Variable(variable) if variable.budget().is_none());
         Self {
             models: (0..config.mode.channels())
                 .map(|_| BlockSwitching::new(fs))
@@ -99,15 +107,14 @@ impl ModelCoding {
             ms_allowed,
             intensity_allowed,
             noise_factor,
-            saving_noise_db: match config.rate {
-                StreamRate::Variable(_) => 0.0,
-                _ => loops::SAVING_NOISE_DB,
+            saving_noise_db: match by_noise {
+                true => 0.0,
+                false => loops::SAVING_NOISE_DB,
             },
-            fixed_bands_within: matches!(config.rate, StreamRate::Variable(_)),
-            steered: !matches!(config.rate, StreamRate::Variable(_)),
+            fixed_bands_within: by_noise,
+            steered: !by_noise,
             max_ratio: least_band_snr_db(config).map_or(f64::INFINITY, |db| 10f64.powf(-db / 10.0)),
-            keeps_level: !matches!(config.rate, StreamRate::Variable(_))
-                && loops::keeps_level_above_bands(fs),
+            keeps_level: !by_noise && loops::keeps_level_above_bands(fs),
             sampling_frequency: fs,
             ms_stereo: false,
             prepared: Vec::new(),
@@ -511,9 +518,10 @@ impl IntensityTry {
 /// level; the conformance test is
 /// `intensity_stereo_keeps_the_level_of_each_channel_at_the_lower_sampling_frequencies`.
 ///
-/// Spec reading: at a constant or mean bitrate, a granule is first
-/// quantised against its allowed distortion raised by the offset the
-/// reservoir's fill gives ([`Reservoir::noise_offset_db`]): 4 dB when the
+/// Spec reading: at a constant or mean bitrate, and with a budget, a
+/// granule is first quantised against its allowed distortion raised by the
+/// offset the reservoir's fill gives ([`Reservoir::noise_offset_db`]),
+/// or the budget's: 4 dB when the
 /// reservoir is empty, falling to 0 as it fills, but in each band to no
 /// more than half the band's energy per line (see [`raised_allowance`]).
 /// If it meets that allowance, a normal block is given the coarsest step
@@ -723,9 +731,10 @@ fn quantize_frame(
 }
 
 /// The least signal to noise ratio, in dB, that the allowed distortion of
-/// any band leaves at a constant or mean bitrate: [`FLOOR_DB_PER_BIT`] for
+/// any band leaves at a constant or mean bitrate, or the mean bitrate of a
+/// budget: [`FLOOR_DB_PER_BIT`] for
 /// each bit per line per channel above [`FLOOR_FROM_BITS`], up to
-/// [`MOST_FLOOR_DB`]. `None` at a variable bitrate, and at or below
+/// [`MOST_FLOOR_DB`]. `None` at a variable bitrate by the noise, and at or below
 /// [`FLOOR_FROM_BITS`], where the model's allowance is left as it is.
 ///
 /// Spec reading: this deliberately departs from Annex C, whose loops take
@@ -764,14 +773,14 @@ fn quantize_frame(
 /// at 64 kbit/s in stereo at 22.05 kHz, where the level is not kept, it
 /// changed nothing.
 ///
-/// A variable bitrate has no floor: matched in size to it by its offset
+/// A variable bitrate by the noise has no floor: matched in size to it by its offset
 /// (`--vbr-noise`), with the floor applied before the offset, floors of 6,
 /// 8 and 11 dB graded 0.012, 0.016 and 0.018 lower at 211 kbit/s.
 fn least_band_snr_db(config: &StreamConfig) -> Option<f64> {
     let bits_per_second = match config.rate {
         StreamRate::Constant(bitrate) => bitrate.bits_per_second(),
         StreamRate::Mean(mean) => mean.bits_per_second(),
-        StreamRate::Variable(_) => return None,
+        StreamRate::Variable(variable) => variable.budget()?,
     };
     let lines_per_second =
         config.mode.channels() as f64 * f64::from(config.sampling_frequency.hz());
