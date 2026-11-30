@@ -66,28 +66,47 @@ const MONO: Budgets = [
 
 /// The budget, in bits per line per channel, of `level` (see
 /// [`VariableTarget::Budget`](crate::rate::VariableTarget::Budget)) in
-/// `channels` channels.
+/// `channels` channels at the sampling frequencies of `version`.
 ///
 /// Spec gap: the other sampling frequencies of ISO/IEC 11172-3 and the
 /// lower ones of ISO/IEC 13818-3 take the budgets calibrated at 44.1 kHz,
 /// in bits per line, as PEAQ grades every stream at 22.05 kHz far below the
-/// same stream's grade at 44.1 kHz would be (see [`noise_offset_db`]).
-/// There, at 104 kbit/s in two channels, level 83, of the same total size
-/// as the variable bitrate by the noise at level 80, graded 0.144 higher
-/// (38 of 51 tracks higher); but the tracks it had given the most bits fell
-/// furthest, by up to 0.68, as a budget gives every track alike, until the
-/// budget grew for them (see `Demand` in `stream::frame_encoder`).
+/// same stream's grade at 44.1 kHz would be (see [`noise_offset_db`]); the
+/// lower ones [`LOWER_BUDGET_SCALE`] times them.
 ///
 /// # Panics
 ///
 /// If `level` is above [`quality::MAX_LEVEL`].
-pub(crate) fn bits_per_line(level: u8, channels: usize) -> f64 {
+pub(crate) fn bits_per_line(level: u8, channels: usize, version: Version) -> f64 {
     let budgets = match channels {
         1 => &MONO,
         _ => &STEREO,
     };
-    quality::interpolate(level, budgets)
+    let scale = match version {
+        Version::Mpeg1 => 1.0,
+        Version::Mpeg2 => LOWER_BUDGET_SCALE,
+    };
+    scale * quality::interpolate(level, budgets)
 }
+
+/// What the budgets of the lower sampling frequencies of ISO/IEC 13818-3
+/// are multiplied by, so that level 80 spends at 22.05 kHz in two channels
+/// what the variable bitrate by the noise did at its level 80, about
+/// 104 kbit/s on average over 51 tracks of nine kinds of music, rather
+/// than 99.
+///
+/// Spec gap: at 104 kbit/s, level 83 without this, of the same total size
+/// as the variable bitrate by the noise at level 80, graded 0.144 higher
+/// (38 of 51 tracks higher; PEAQ, GstPEAQ 0.6.1, black box); but the
+/// tracks it had given the most bits fell furthest, by up to 0.68, as a
+/// budget gives every track alike, and by up to 0.23 once the budget grew
+/// for them (see `Demand` in `stream::frame_encoder`), with the mean 0.184
+/// higher. At 99 kbit/s, with every level spending what it does at
+/// 44.1 kHz, tracks fell by up to 0.40 against level 80 by the noise. With
+/// this, level 80 averaged 103.8 kbit/s against its 104.0 and graded 0.111
+/// higher, no track lower by more than 0.27; on 25 other tracks, 102.5
+/// kbit/s against 101.4 graded 0.170 higher, none lower by more than 0.20.
+const LOWER_BUDGET_SCALE: f64 = 1.05;
 
 /// The typical mean excess of a stream's frames, in dB, for each of
 /// [`CALIBRATION_LEVELS`] (see
@@ -109,13 +128,14 @@ const STEREO_EXCESS: Excesses = [12.7, 11.9, 11.0, 9.8, 8.7, 7.0, 5.7, 4.8, 4.5,
 const MONO_EXCESS: Excesses = [8.7, 7.5, 6.5, 5.7, 5.1, 4.6, 4.1, 4.0, 3.8, 3.4, 3.2];
 
 /// Two channels at the lower sampling frequencies of ISO/IEC 13818-3,
-/// measured at 22.05 kHz. MPEG-2.5 codes by the noise (see
+/// measured at 22.05 kHz, at the budgets of 44.1 kHz (without
+/// [`LOWER_BUDGET_SCALE`]). MPEG-2.5 codes by the noise (see
 /// [`noise_offset_db`]).
 const LOWER_STEREO_EXCESS: Excesses =
     [14.5, 14.1, 13.7, 13.4, 12.9, 12.0, 10.0, 7.0, 4.9, 3.8, 3.5];
 
 /// One channel at the lower sampling frequencies of ISO/IEC 13818-3,
-/// measured at 22.05 kHz.
+/// measured at 22.05 kHz, as in two channels.
 const LOWER_MONO_EXCESS: Excesses = [11.2, 10.8, 10.4, 9.9, 9.4, 7.8, 5.5, 4.5, 4.1, 3.8, 3.7];
 
 /// The typical mean excess, in dB, of `level` in `channels` channels at
@@ -258,6 +278,11 @@ mod tests {
                     },
                     _ => VariableTarget::Budget {
                         bits_per_second: (setting(budgets)
+                            * if sample_rate < 32_000 {
+                                LOWER_BUDGET_SCALE
+                            } else {
+                                1.0
+                            }
                             * f64::from(sample_rate)
                             * f64::from(channels))
                         .round()

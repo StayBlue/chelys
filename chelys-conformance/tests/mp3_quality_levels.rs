@@ -374,10 +374,10 @@ fn level(samples: impl Fn(usize) -> f64, start: usize, len: usize) -> f64 {
 /// and 100, and both within 2.5 dB at level 0; at 80 and 100 within 1.5
 /// and 2 dB down to -75 dB; and no window above -80 dB decodes to silence.
 /// The worst windows at level 0 were 1.7 and 2.0 dB off at MPEG-2.5's
-/// rates, at 12 kHz at -69.4 dB, and at 16 kHz the right channel decoded
-/// 2.1 dB loud at -66.4 dB; above level 0, 1.2 and 1.8 dB at 12 kHz at
-/// level 30, and 0.5 and 0.6 dB at the rates of ISO/IEC 13818-3; at levels
-/// 80 and 100 below -70 dB, 1.2 and 1.6 dB at 22.05 kHz. Below the fade's
+/// rates, at 12 kHz at -69.4 dB, and 0.5 and 0.6 dB at the rates of
+/// ISO/IEC 13818-3; above level 0, 1.2 and 1.8 dB at 12 kHz at level 30,
+/// and 0.5 and 0.6 dB at the rates of ISO/IEC 13818-3; at levels 80 and
+/// 100 below -70 dB, 1.2 and 1.6 dB at 22.05 kHz. Below the fade's
 /// last 10 dB, where the threshold in quiet lies, the image narrows, and
 /// the right channel, then the left, are lost at every sampling frequency.
 #[test]
@@ -443,8 +443,8 @@ fn a_panned_fade_keeps_its_image_as_at_the_lower_sampling_frequencies() {
 /// channel and 6 dB less in the right, keep each channel's level within
 /// 0.3 dB, and the silence between them, away from the filterbank's span,
 /// decodes below -120 dB. The worst tone was 0.63 dB off, at 11.025 kHz
-/// at level 0, the worst burst 0.08 dB, at 22.05 kHz, and the loudest
-/// silence -137 dB, at 16 kHz.
+/// at level 0, the worst burst 0.09 dB, at 16 kHz, and the loudest
+/// silence -143 dB, at 16 kHz.
 #[test]
 fn quiet_and_sparse_signals_keep_their_level_as_at_the_lower_sampling_frequencies() {
     std::thread::scope(|scope| {

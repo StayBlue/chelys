@@ -373,7 +373,7 @@ fn lower_rate(
                 false => {
                     let lines = f64::from(sample_rate) * channels as f64;
                     let bits_per_second =
-                        (calibration::bits_per_line(level, channels) * lines).round();
+                        (calibration::bits_per_line(level, channels, version) * lines).round();
                     VariableTarget::Budget {
                         bits_per_second: (bits_per_second as u32)
                             .clamp(lowest.bits_per_second(), highest.bits_per_second()),

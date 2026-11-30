@@ -81,10 +81,11 @@ struct Budget {
 /// (see `calibration`), at level 80 at 44.1 kHz the mean grade moved by
 /// +0.002 in two channels, the lowest grade rising from -0.420 to -0.287,
 /// and by -0.006 in one channel (on 25 other tracks, +0.001 and -0.002). At
-/// 22.05 kHz in two channels, at level 83, it rose by 0.040 for 1.4% more
-/// bits, and the lowest grade from -2.64 to -2.31; against the variable
-/// bitrate by the noise, of the same total size, no track fell by more than
-/// 0.23.
+/// 22.05 kHz in two channels, at the budget of level 83 at 44.1 kHz, it
+/// rose by 0.040 for 1.4% more bits, and the lowest grade from -2.64 to
+/// -2.31; against the variable bitrate by the noise, of the same total
+/// size, no track fell by more than 0.23 (see also
+/// `calibration::LOWER_BUDGET_SCALE`).
 struct Demand {
     /// The mean excess of the frames below which the budget is not raised.
     typical_db: f64,
