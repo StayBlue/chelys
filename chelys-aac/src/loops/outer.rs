@@ -8,6 +8,10 @@
 use super::inner::{Counting, decoder_gain, first_inner_loop, inner_loop, powers_four_thirds};
 use crate::scalefactor_bands::MAX_BANDS;
 
+/// The iterations after the one of least excess at which the outer loop
+/// stops, where none since has had less (see [`outer_loop`]).
+pub const STALLED_ITERATIONS: u32 = 4;
+
 /// The most that the outer loop amplifies a band by, in steps of the
 /// quantizer: the largest difference of two scalefactors that the
 /// scalefactor codebook codes (Table A.1), as every band starts at 0 (see
@@ -40,6 +44,29 @@ pub const MAX_AMPLIFICATION: u8 = 60;
 /// keeping the least excess -2.35, -2.17 and -2.15; at 192 kbit/s, keeping
 /// it gave -0.650, -0.664 and -0.682 (restoring the last, -0.690 at 6 dB),
 /// and at 64 kbit/s -3.756, -3.749 and -3.748 (-3.791).
+///
+/// Spec reading: this deliberately departs from figure C.7 too, which
+/// iterates until one of its conditions stops it: the loop also stops
+/// once [`STALLED_ITERATIONS`] iterations after the one of least excess
+/// have had none less. With the threshold in quiet lowered at constant
+/// rates (see
+/// [`StreamConfig::quiet_lowered_db`](crate::stream::StreamConfig::quiet_lowered_db)),
+/// a channel of quiet piano at 128 kbit/s took 14 iterations on average,
+/// against 1 unlowered, and one of rock 20, of which the last 9 on average
+/// came after the one kept. Graded with PEAQ (GstPEAQ 0.6.1, black box),
+/// on the tuning set of 51 tracks of 9 kinds of music at 44.1 kHz in
+/// stereo, stopping so gave means of -3.178, -0.744 and -0.118 at 64, 128
+/// and 192 kbit/s, against -3.172, -0.774 and -0.118 without, better on
+/// 15, 48 and 24 tracks; after 2, 3 and 6 stalled iterations, 0.026,
+/// -0.001 and 0.013 less at 128 kbit/s than after 4, and after 3, 0.011
+/// less at 64 kbit/s. At a variable rate it raised the means at levels 50
+/// and 80 of the quality scale by 0.081 and 0.014, every track's, at the
+/// same lengths, before the levels were calibrated again (see
+/// `calibration`). The iterations in which the
+/// excess no longer falls shape the noise toward the allowance, which PEAQ
+/// grades lower (see `allowance::within_allowance`). It cut the encoder's
+/// instructions by 13 to 28% on three tracks of four at 64 kbit/s and on
+/// all four at 128 kbit/s, and by 0 to 4% at 192.
 ///
 /// `xmin` gives each window group's bands, in the order of
 /// [`Counting::groups`].
@@ -138,6 +165,7 @@ pub fn outer_loop<'a>(
     // and step.
     let mut best_scalefactors = counting.scalefactors.clone();
     let mut best: Option<(f64, u8)> = None;
+    let mut stalled = 0;
     loop {
         // Calculate the distortion for each scalefactor band.
         quantization_distortion(&counting, gain, &mut distortion, &mut measured_at);
@@ -145,6 +173,9 @@ pub fn outer_loop<'a>(
         if best.is_none_or(|(least, _)| excess < least) {
             best = Some((excess, gain));
             best_scalefactors.copy_from_slice(&counting.scalefactors);
+            stalled = 0;
+        } else {
+            stalled += 1;
         }
         // Amplify the scalefactor bands with more than the allowed
         // distortion.
@@ -163,7 +194,7 @@ pub fn outer_loop<'a>(
         let below_limit = (counting.scalefactors.iter())
             .flatten()
             .all(|&scalefactor| scalefactor <= MAX_AMPLIFICATION.min(gain));
-        if all_amplified || !below_limit || !violated {
+        if all_amplified || !below_limit || !violated || stalled >= STALLED_ITERATIONS {
             break;
         }
         match inner_loop(&mut counting, gain, 1) {
