@@ -247,6 +247,24 @@ pub(super) struct FrameEncoder<C: Coding> {
     /// About how many samples apart frames begin their main data in
     /// themselves (see [`Self::starts_independent`]).
     independent_period: Option<NonZeroU32>,
+    /// What [`Self::quantize_budget`] did with each frame.
+    #[cfg(test)]
+    budget_log: Vec<BudgetFrame>,
+}
+
+/// A frame coded from a budget, as [`FrameEncoder::quantize_budget`] kept it.
+#[cfg(test)]
+#[derive(Debug)]
+struct BudgetFrame {
+    /// The bits the frame used, coded from the budget.
+    used: usize,
+    /// The bitrates the frame could have, and the bits each frame's slot
+    /// and the bit reservoir would hold.
+    bitrates: Vec<(Bitrate, usize)>,
+    kept: Bitrate,
+    /// The account after the frame, and its limit.
+    account_bits: isize,
+    account_limit: isize,
 }
 
 /// What a [`FrameEncoder`] wrote, once it has finished.
@@ -278,6 +296,8 @@ impl<C: Coding> FrameEncoder<C> {
             ancillary: AncillaryQueue::default(),
             ahead: (0..channels).map(|_| None).collect(),
             independent_period: None,
+            #[cfg(test)]
+            budget_log: Vec::new(),
         }
     }
 
@@ -705,6 +725,13 @@ impl<C: Coding> FrameEncoder<C> {
         let reservoir = |bitrate: Bitrate| self.reservoir.for_frame(bitrate.frame_len(fs, true));
         let held = (bitrates.iter())
             .find(|&&bitrate| used <= 8 * reservoir(bitrate).bytes() + slot_bits(bitrate));
+        #[cfg(test)]
+        let logged = (
+            used,
+            (bitrates.iter())
+                .map(|&bitrate| (bitrate, 8 * reservoir(bitrate).bytes() + slot_bits(bitrate)))
+                .collect(),
+        );
         let (kept, used) = match held {
             Some(&bitrate) => {
                 let (mut reservoir, slot_bits) = (reservoir(bitrate), slot_bits(bitrate));
@@ -735,6 +762,14 @@ impl<C: Coding> FrameEncoder<C> {
         if let Schedule::Budget { budget, .. } = &mut self.schedule {
             budget.account = account;
             budget.demand.frame_done(kept.coded.excess);
+            #[cfg(test)]
+            self.budget_log.push(BudgetFrame {
+                used: logged.0,
+                bitrates: logged.1,
+                kept: kept.bitrate,
+                account_bits: budget.account.bits(),
+                account_limit: 8 * budget.account.max_bytes() as isize,
+            });
         }
         kept
     }
@@ -780,5 +815,158 @@ impl<C: Coding> FrameEncoder<C> {
             unshared_bits: shared_bits - shares * mean_bits,
             reservoir,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header::SamplingFrequency;
+    use crate::stream::coding::ModelCoding;
+    use crate::stream::{Flags, Mode};
+
+    /// Two seconds each of silence, loud noise and a quiet tone, twice, in
+    /// `channels` that differ.
+    fn input(fs: SamplingFrequency, channels: usize) -> Vec<Vec<f64>> {
+        let hz = f64::from(fs.hz());
+        let mut seed = 5u64;
+        let mut noise = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        };
+        let len = (12.0 * hz) as usize;
+        (0..channels)
+            .map(|channel| {
+                (0..len)
+                    .map(|t| {
+                        let s = t as f64 / hz;
+                        match (s / 2.0) as usize % 3 {
+                            0 => 0.0,
+                            1 => 0.6 * noise(),
+                            _ => {
+                                0.01 * (std::f64::consts::TAU
+                                    * (440.0 + 110.0 * channel as f64)
+                                    * s)
+                                    .sin()
+                            }
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The budget's log of each frame of `input` coded at `rate`.
+    fn budget_log(fs: SamplingFrequency, mode: Mode, rate: VariableRate) -> Vec<BudgetFrame> {
+        let config = StreamConfig {
+            rate: StreamRate::Variable(rate),
+            sampling_frequency: fs,
+            mode,
+            crc_protected: false,
+            flags: Flags::default(),
+        };
+        let coding = ModelCoding::new(&config);
+        let reservoir = Reservoir::new(rate.lowest.frame_len(fs, true), fs.version());
+        let mut encoder = FrameEncoder::new(config, coding, reservoir);
+        let input = input(fs, mode.channels());
+        let channels: Vec<&[f64]> = input.iter().map(Vec::as_slice).collect();
+        encoder.encode(&channels, &mut Vec::new());
+        std::mem::take(&mut encoder.budget_log)
+    }
+
+    fn budget(
+        fs: SamplingFrequency,
+        lowest: u32,
+        highest: u32,
+        kbps: u32,
+        typical: f64,
+    ) -> VariableRate {
+        let at = |kbps| Bitrate::from_kbps(fs.version(), kbps).expect("a bitrate of the table");
+        VariableRate {
+            lowest: at(lowest),
+            highest: at(highest),
+            target: VariableTarget::Budget {
+                bits_per_second: 1000 * kbps,
+                typical_excess_db: typical,
+            },
+        }
+    }
+
+    const JOINT: Mode = Mode::JointStereo {
+        intensity_stereo: false,
+        ms_stereo: true,
+    };
+
+    /// Each frame coded from a budget is kept at the lowest bitrate whose
+    /// slot, with the bit reservoir, holds what it used, and one that no
+    /// bitrate holds at the highest; and the budget's account stays within
+    /// its limit. Silence, noise and a quiet tone take bitrates from the
+    /// lowest up, and the account empties and fills.
+    #[test]
+    fn a_budget_frame_takes_the_lowest_bitrate_that_holds_it() {
+        let cases = [
+            (
+                SamplingFrequency::Hz44100,
+                JOINT,
+                budget(SamplingFrequency::Hz44100, 32, 320, 128, 4.5),
+                false,
+            ),
+            (
+                SamplingFrequency::Hz22050,
+                Mode::SingleChannel,
+                budget(SamplingFrequency::Hz22050, 8, 160, 48, 4.1),
+                false,
+            ),
+            // A budget raised up to 1.6 times 64 kbit/s, whose noisy frames
+            // no bitrate up to 64 kbit/s holds.
+            (
+                SamplingFrequency::Hz44100,
+                JOINT,
+                budget(SamplingFrequency::Hz44100, 32, 64, 64, 0.0),
+                true,
+            ),
+        ];
+        for (fs, mode, rate, falls_back) in cases {
+            let log = budget_log(fs, mode, rate);
+            let case = format!("{fs:?}, {rate:?}");
+            assert!(!log.is_empty(), "{case}");
+            for (index, frame) in log.iter().enumerate() {
+                let held = frame
+                    .bitrates
+                    .iter()
+                    .position(|&(_, holds)| frame.used <= holds);
+                let expected = match held {
+                    Some(held) => frame.bitrates[held].0,
+                    None => frame.bitrates.last().expect("a bitrate").0,
+                };
+                assert_eq!(frame.kept, expected, "{case}, frame {index}: {frame:?}");
+                assert!(
+                    (0..=frame.account_limit).contains(&frame.account_bits),
+                    "{case}, frame {index}: {frame:?}"
+                );
+            }
+            let mut kept: Vec<_> = log
+                .iter()
+                .map(|frame| frame.kept.bits_per_second())
+                .collect();
+            kept.sort_unstable();
+            kept.dedup();
+            assert!(
+                kept.len() >= 2 + usize::from(!falls_back)
+                    && kept[0] == rate.lowest.bits_per_second(),
+                "{case}: {kept:?}"
+            );
+            let fell_back = log
+                .iter()
+                .filter(|frame| frame.bitrates.iter().all(|&(_, holds)| frame.used > holds))
+                .count();
+            assert_eq!(fell_back > 0, falls_back, "{case}: {fell_back} frames");
+            let (empty, full) = (
+                log.iter().any(|frame| frame.account_bits < 8 * 8),
+                log.iter()
+                    .any(|frame| frame.account_bits > frame.account_limit - 8 * 8),
+            );
+            assert!(empty && full, "{case}");
+        }
     }
 }

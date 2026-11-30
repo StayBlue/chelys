@@ -162,6 +162,12 @@ impl Reservoir {
         self.bits = (self.bits + bits).min(8 * self.max_bytes as isize);
     }
 
+    /// The bits the reservoir holds, which may be below zero within a frame.
+    #[cfg(test)]
+    pub fn bits(&self) -> isize {
+        self.bits
+    }
+
     /// The largest number of bytes the reservoir may hold in the frame
     /// being coded.
     #[cfg(any(test, feature = "unstable"))]

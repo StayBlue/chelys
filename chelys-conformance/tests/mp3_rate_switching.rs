@@ -56,7 +56,8 @@ fn snr(input: &[f64], output: &[f32], range: &Range<usize>, delay: usize) -> f64
 }
 
 /// Every decoder finds each frame and its main data however the bitrate
-/// changes, at a variable bitrate and at a mean between two of the table:
+/// changes, at a variable bitrate, by the noise and from a budget, and at a
+/// mean between two of the table:
 /// it reports nothing, and the quiet tone decodes cleanly, which it would
 /// not from misplaced main data. The output is 1057 samples behind the input, less what the
 /// decoder trims from its start; the delay is the one at which the first
@@ -74,6 +75,16 @@ fn every_decoder_follows_the_bitrate_from_frame_to_frame() {
             },
         })
     };
+    let budget = |fs, lowest, highest, kbps: u32| {
+        StreamRate::Variable(VariableRate {
+            lowest: at(fs, lowest),
+            highest: at(fs, highest),
+            target: VariableTarget::Budget {
+                bits_per_second: kbps * 1000,
+                typical_excess_db: 4.5,
+            },
+        })
+    };
     let mean = |fs: SamplingFrequency, kbps: u32| {
         StreamRate::Mean(MeanRate::new(fs.version(), kbps * 1000).unwrap())
     };
@@ -86,6 +97,8 @@ fn every_decoder_follows_the_bitrate_from_frame_to_frame() {
         (Hz32000, variable(Hz32000, 32, 320), Mode::Stereo, true),
         (Hz44100, mean(Hz44100, 150), ms, false),
         (Hz22050, variable(Hz22050, 8, 160), ms, false),
+        (Hz48000, budget(Hz48000, 32, 320, 160), ms, false),
+        (Hz16000, budget(Hz16000, 8, 160, 48), Mode::Stereo, true),
         (Hz24000, mean(Hz24000, 50), Mode::SingleChannel, true),
         (
             Hz11025,

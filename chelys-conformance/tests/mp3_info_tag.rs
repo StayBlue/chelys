@@ -57,7 +57,8 @@ fn first_channel(samples: &[f32], channels: usize) -> Vec<f32> {
 }
 
 /// At every sampling frequency, in one channel and two, at constant, mean
-/// and variable bitrates, with and without the error check:
+/// and variable bitrates, by the noise and from a budget, with and without
+/// the error check:
 ///
 /// - mpg123 and LAME give the input exactly: as many samples, lined up to
 ///   the sample. They skip the tag's frame and the encoder delay and 529
@@ -117,6 +118,32 @@ fn decoders_read_the_tag_at_every_sampling_frequency() {
                 },
             }),
             Mode::Stereo,
+            false,
+        ),
+        (
+            Hz44100,
+            StreamRate::Variable(VariableRate {
+                lowest: at(Hz44100, 32),
+                highest: at(Hz44100, 320),
+                target: VariableTarget::Budget {
+                    bits_per_second: 192_000,
+                    typical_excess_db: 4.5,
+                },
+            }),
+            ms,
+            true,
+        ),
+        (
+            Hz24000,
+            StreamRate::Variable(VariableRate {
+                lowest: at(Hz24000, 8),
+                highest: at(Hz24000, 160),
+                target: VariableTarget::Budget {
+                    bits_per_second: 48_000,
+                    typical_excess_db: 4.1,
+                },
+            }),
+            Mode::SingleChannel,
             false,
         ),
         (Hz11025, StreamRate::Constant(at(Hz11025, 32)), ms, false),
