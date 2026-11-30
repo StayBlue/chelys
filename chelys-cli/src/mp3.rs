@@ -39,7 +39,11 @@ MPEG-2.5 Layer III at 8, 11.025 and 12 kHz (experimental).
   --vbr              give each frame the lowest bitrate that holds it, coded
                      from the budget of a mean bitrate that a level of
                      quality sets, which frames that need fewer bits leave
-                     unspent, and which grows for music that needs more
+                     unspent, and which grows for music that needs more;
+                     at 8, 11.025 and 12 kHz, the lowest bitrate at which
+                     the noise of every band stays within what the
+                     psychoacoustic model allows, raised by as many dB as
+                     the level sets, as with --vbr-noise
   --quality LEVEL    with --vbr, the level of quality, from 0 to 100,
                      higher for better quality and mostly larger files, on
                      a scale shared with chelys aac --vbr (default 80)
@@ -60,7 +64,8 @@ MPEG-2.5 Layer III at 8, 11.025 and 12 kHz (experimental).
                      intensity stereo where the frame is short of bits,
                      keeping only the level of each channel there and not
                      its fine structure; for low bitrates; with --vbr-noise,
-                     only at the highest bitrate (default: off)
+                     and with --vbr at 8, 11.025 and 12 kHz, only at the
+                     highest bitrate (default: off)
   --mixed-blocks     where an attack switches to short blocks, keep the
                      normal block in the two lowest subbands (up to 1.4 kHz
                      at 44.1 kHz), for their frequency resolution; frames

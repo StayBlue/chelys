@@ -243,8 +243,10 @@ pub fn frame(header: &Header, stream: &Stream) -> Vec<u8> {
     tag.extend_from_slice(&encoder_version());
     // Revision 1, and the "VBR method": constant bitrate, "restricted VBR
     // targetting a given average bitrate (ABR)", or "full VBR method1".
-    // Spec reading: a mean rate targets an average bitrate, and the variable
-    // rate is the encoder's only full VBR method.
+    // Spec reading: a mean rate targets an average bitrate. A variable rate
+    // is a full VBR method by either target: by the noise, and from a
+    // budget, whose frames leave what they do not need unspent rather than
+    // keep its average (see `VariableTarget`).
     let method = match config.rate {
         StreamRate::Constant(_) => 1,
         StreamRate::Mean(_) => 2,

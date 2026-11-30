@@ -159,14 +159,21 @@ pub fn encode_pcm_with_info_tag(config: &StreamConfig, channels: &[&[f64]]) -> V
 /// frame before it, as
 /// [`rate::search_variable`](crate::rate::search_variable) tries them, and
 /// kept at the lowest of those at which their noise stays within its
-/// allowance. None is coded above the lowest bitrate whose slot holds the
-/// most bits that every granule of every channel can have.
-/// Intensity stereo, which gives up the stereo image above its bound for
-/// bits, is tried only at the highest bitrate, where a larger frame is no
-/// longer to be had. One whose target is a budget
-/// ([`VariableTarget::Budget`](crate::rate::VariableTarget::Budget)) is
-/// coded once, as at a mean bitrate of the budget, and kept at the lowest
-/// bitrate that holds it. At a variable bitrate frames are not padded.
+/// allowance. Intensity stereo, which gives up the stereo image above its
+/// bound for bits, is tried only at the highest bitrate, where a larger
+/// frame is no longer to be had.
+///
+/// At one whose target is a budget
+/// ([`VariableTarget::Budget`](crate::rate::VariableTarget::Budget)), each
+/// frame is coded once, as at a mean bitrate of the budget, and in
+/// intensity stereo, where the mode allows it, if it is short of bits, as
+/// at a constant bitrate; it is kept at the lowest bitrate that holds it,
+/// and one that no bitrate holds is coded again at the highest, from the
+/// bit reservoir as it finds it.
+///
+/// At either, no frame is coded above the lowest bitrate whose slot holds
+/// the most bits that every granule of every channel can have, and frames
+/// are not padded.
 ///
 /// Spec reading: a padded frame is one slot longer to keep a mean bitrate
 /// (clause 2.4.2.3: "the frame contains an additional slot to adjust the

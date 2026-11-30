@@ -318,10 +318,13 @@ impl<C: Coding> FrameEncoder<C> {
     /// its granules with their own shares, `mean_bits` (clause C.1.5.3.4),
     /// where its coding takes from the reservoir. A granule may not use all
     /// of its share, as one that is silent, or at the most that
-    /// `part2_3_length` allows, and at a variable bitrate a frame of normal
-    /// blocks is coded against a reservoir of its own (see
-    /// [`Self::quantize_within`]); what the frame's granules leave is
-    /// stuffing.
+    /// `part2_3_length` allows; what the frame's granules leave is stuffing.
+    /// At a variable bitrate by the noise, a frame of normal blocks is coded
+    /// against a reservoir of its own (see [`Self::quantize_within`]), and
+    /// with a budget every frame is coded against the budget (see
+    /// [`Self::quantize_budget`]); those frames share nothing of the
+    /// reservoir, and what it holds is stuffing. With a budget, only a frame
+    /// that no bitrate holds, coded again at the highest, shares it.
     fn drains(&self) -> bool {
         self.starts_independent(self.frame_lens.len() as u64 + 1)
     }
