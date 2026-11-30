@@ -377,6 +377,7 @@ fn lower_rate(
                     VariableTarget::Budget {
                         bits_per_second: (bits_per_second as u32)
                             .clamp(lowest.bits_per_second(), highest.bits_per_second()),
+                        typical_excess_db: calibration::typical_excess_db(level, channels, version),
                     }
                 }
             };

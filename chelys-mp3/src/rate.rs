@@ -95,8 +95,13 @@ pub enum VariableTarget {
     Noise { noise_offset_db: f64 },
     /// The lowest bitrate whose frame holds the frame's granules, coded as at
     /// a [`MeanRate`] of `bits_per_second` from a budget of its own that
-    /// they leave unused bits in (see `FrameEncoder` in `stream`).
-    Budget { bits_per_second: u32 },
+    /// they leave unused bits in (see `FrameEncoder` in `stream`). The
+    /// budget grows where the frames' noise runs above their allowance by
+    /// more than `typical_excess_db` on average.
+    Budget {
+        bits_per_second: u32,
+        typical_excess_db: f64,
+    },
 }
 
 impl VariableRate {
@@ -139,7 +144,9 @@ impl VariableRate {
     /// The bits per second of the target's budget, if it has one.
     pub fn budget(self) -> Option<u32> {
         match self.target {
-            VariableTarget::Budget { bits_per_second } => Some(bits_per_second),
+            VariableTarget::Budget {
+                bits_per_second, ..
+            } => Some(bits_per_second),
             VariableTarget::Noise { .. } => None,
         }
     }
@@ -342,6 +349,7 @@ mod tests {
         let budget = VariableRate {
             target: VariableTarget::Budget {
                 bits_per_second: 96_000,
+                typical_excess_db: 5.0,
             },
             ..rate
         };

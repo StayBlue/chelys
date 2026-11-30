@@ -12,6 +12,7 @@
 //! settings whose mean grade over its 51 tracks of nine kinds of music
 //! meets each level's target, interpolated between the settings swept.
 
+use crate::header::Version;
 use chelys_core::quality::{self, CALIBRATION_LEVELS};
 
 /// Bits per line per channel, for each of [`CALIBRATION_LEVELS`].
@@ -37,9 +38,14 @@ type Budgets = [f64; CALIBRATION_LEVELS.len()];
 /// size, graded 0.072 higher (48 of 51 tracks higher), PEAQ's measure of
 /// level difference (ADBB) falling from 0.30 to -0.06.
 ///
+/// The budgets the sweep gave each level are scaled, by 0.95 at levels 0 to
+/// 30 to 0.998 at 100, so that each level keeps the mean size it had once the
+/// budget grows for the tracks whose frames need more bits (see `Demand`
+/// in `stream::frame_encoder`).
+///
 /// [`VariableTarget::Noise`]: crate::rate::VariableTarget::Noise
 const STEREO: Budgets = [
-    0.90, 1.00, 1.10, 1.20, 1.31, 1.45, 1.65, 1.93, 2.23, 2.71, 3.63,
+    0.854, 0.950, 1.047, 1.137, 1.252, 1.390, 1.602, 1.889, 2.190, 2.686, 3.621,
 ];
 
 /// One channel, calibrated at 44.1 kHz on the tracks mixed down to the
@@ -52,9 +58,10 @@ const STEREO: Budgets = [
 /// -0.418, -0.115, 0.020, 0.086 and 0.114. The variable bitrate by the
 /// noise spent 42 kbit/s at level 0, 85 at 50, 112 at 80 and 128 at 100;
 /// at its 114 kbit/s at level 80, a budget of 115 kbit/s, of the same
-/// total size, graded 0.132 higher, every track higher.
+/// total size, graded 0.132 higher, every track higher. The budgets are
+/// scaled as in two channels, by 0.983 at level 0 to 0.992 at 100.
 const MONO: Budgets = [
-    1.02, 1.15, 1.24, 1.35, 1.45, 1.59, 1.77, 1.99, 2.17, 2.41, 2.49,
+    1.003, 1.140, 1.228, 1.338, 1.433, 1.575, 1.753, 1.973, 2.149, 2.386, 2.469,
 ];
 
 /// The budget, in bits per line per channel, of `level` (see
@@ -68,7 +75,8 @@ const MONO: Budgets = [
 /// There, at 104 kbit/s in two channels, level 83, of the same total size
 /// as the variable bitrate by the noise at level 80, graded 0.144 higher
 /// (38 of 51 tracks higher); but the tracks it had given the most bits fell
-/// furthest, by up to 0.68, as a budget gives every track alike.
+/// furthest, by up to 0.68, as a budget gives every track alike, until the
+/// budget grew for them (see `Demand` in `stream::frame_encoder`).
 ///
 /// # Panics
 ///
@@ -79,6 +87,57 @@ pub(crate) fn bits_per_line(level: u8, channels: usize) -> f64 {
         _ => &STEREO,
     };
     quality::interpolate(level, budgets)
+}
+
+/// The typical mean excess of a stream's frames, in dB, for each of
+/// [`CALIBRATION_LEVELS`] (see
+/// [`VariableTarget::Budget`](crate::rate::VariableTarget::Budget)): over
+/// the 51 tracks the budgets were calibrated on, the median of each
+/// track's mean, over its frames, of how far the noise of its noisiest
+/// band ran above its allowance, coded from the budget the sweep gave the
+/// level without the demand, and 0.25 dB above it, rounded to 0.1 dB.
+/// 0.25 dB above the median is where the tracks that need the most bits
+/// gained most for the least loss elsewhere, at 22.05 kHz at level 83.
+type Excesses = [f64; CALIBRATION_LEVELS.len()];
+
+/// Two channels at the sampling frequencies of ISO/IEC 11172-3, measured
+/// at 44.1 kHz.
+const STEREO_EXCESS: Excesses = [12.7, 11.9, 11.0, 9.8, 8.7, 7.0, 5.7, 4.8, 4.5, 4.0, 3.8];
+
+/// One channel at the sampling frequencies of ISO/IEC 11172-3, measured at
+/// 44.1 kHz.
+const MONO_EXCESS: Excesses = [8.7, 7.5, 6.5, 5.7, 5.1, 4.6, 4.1, 4.0, 3.8, 3.4, 3.2];
+
+/// Two channels at the lower sampling frequencies of ISO/IEC 13818-3,
+/// measured at 22.05 kHz. MPEG-2.5 codes by the noise (see
+/// [`noise_offset_db`]).
+const LOWER_STEREO_EXCESS: Excesses =
+    [14.5, 14.1, 13.7, 13.4, 12.9, 12.0, 10.0, 7.0, 4.9, 3.8, 3.5];
+
+/// One channel at the lower sampling frequencies of ISO/IEC 13818-3,
+/// measured at 22.05 kHz.
+const LOWER_MONO_EXCESS: Excesses = [11.2, 10.8, 10.4, 9.9, 9.4, 7.8, 5.5, 4.5, 4.1, 3.8, 3.7];
+
+/// The typical mean excess, in dB, of `level` in `channels` channels at
+/// the sampling frequencies of `version` (see [`Excesses`]).
+///
+/// Spec gap: the medians differ by sampling frequency as the budgets, in
+/// bits per line, do not: at level 40 in two channels, 12.6 dB at
+/// 22.05 kHz against 8.4 at 44.1. They were measured at 44.1 and
+/// 22.05 kHz, and are taken for the other sampling frequencies of each
+/// standard.
+///
+/// # Panics
+///
+/// If `level` is above [`quality::MAX_LEVEL`].
+pub(crate) fn typical_excess_db(level: u8, channels: usize, version: Version) -> f64 {
+    let excesses = match (version, channels) {
+        (Version::Mpeg1, 1) => &MONO_EXCESS,
+        (Version::Mpeg1, _) => &STEREO_EXCESS,
+        (Version::Mpeg2, 1) => &LOWER_MONO_EXCESS,
+        (Version::Mpeg2, _) => &LOWER_STEREO_EXCESS,
+    };
+    quality::interpolate(level, excesses)
 }
 
 /// Noise offsets in dB, for each of [`CALIBRATION_LEVELS`].
@@ -144,6 +203,17 @@ mod tests {
     /// A higher level never spends fewer bits, nor allows more noise.
     #[test]
     fn the_setting_follows_the_level() {
+        let excesses = [
+            &STEREO_EXCESS,
+            &MONO_EXCESS,
+            &LOWER_STEREO_EXCESS,
+            &LOWER_MONO_EXCESS,
+        ];
+        for (table, excesses) in excesses.iter().enumerate() {
+            for pair in excesses.windows(2) {
+                assert!(pair[1] < pair[0], "excesses {table}: {excesses:?}");
+            }
+        }
         for (table, budgets) in [&STEREO, &MONO].iter().enumerate() {
             for pair in budgets.windows(2) {
                 assert!(pair[1] > pair[0], "budgets {table}: {budgets:?}");
@@ -157,26 +227,22 @@ mod tests {
     }
 
     /// A level is a budget of its bits per line in the configuration's own
-    /// table, times the lines of every channel, within the bounds; at the
-    /// sampling frequencies of MPEG-2.5, the variable rate of its offset.
+    /// table, times the lines of every channel, within the bounds, with the
+    /// typical excess of its standard and channels; at the sampling
+    /// frequencies of MPEG-2.5, the variable rate of its offset.
     #[test]
     fn a_level_lowers_to_its_budget_or_offset() {
+        let (stereo, mono) = ((&STEREO, &STEREO_OFFSETS), (&MONO, &MONO_OFFSETS));
         let cases = [
-            (44_100, ChannelMode::Stereo, &STEREO, &STEREO_OFFSETS, 2),
-            (
-                32_000,
-                ChannelMode::DualChannel,
-                &STEREO,
-                &STEREO_OFFSETS,
-                2,
-            ),
-            (48_000, ChannelMode::Mono, &MONO, &MONO_OFFSETS, 1),
-            (22_050, ChannelMode::Stereo, &STEREO, &STEREO_OFFSETS, 2),
-            (16_000, ChannelMode::Mono, &MONO, &MONO_OFFSETS, 1),
-            (11_025, ChannelMode::Stereo, &STEREO, &STEREO_OFFSETS, 2),
-            (8_000, ChannelMode::Mono, &MONO, &MONO_OFFSETS, 1),
+            (44_100, ChannelMode::Stereo, stereo, &STEREO_EXCESS, 2),
+            (32_000, ChannelMode::DualChannel, stereo, &STEREO_EXCESS, 2),
+            (48_000, ChannelMode::Mono, mono, &MONO_EXCESS, 1),
+            (22_050, ChannelMode::Stereo, stereo, &LOWER_STEREO_EXCESS, 2),
+            (16_000, ChannelMode::Mono, mono, &LOWER_MONO_EXCESS, 1),
+            (11_025, ChannelMode::Stereo, stereo, &LOWER_STEREO_EXCESS, 2),
+            (8_000, ChannelMode::Mono, mono, &LOWER_MONO_EXCESS, 1),
         ];
-        for (sample_rate, mode, budgets, offsets, channels) in cases {
+        for (sample_rate, mode, (budgets, offsets), excesses, channels) in cases {
             for (index, level) in CALIBRATION_LEVELS.into_iter().chain([55]).enumerate() {
                 let quality = Rate::Quality {
                     level,
@@ -196,6 +262,7 @@ mod tests {
                             * f64::from(channels))
                         .round()
                         .clamp(32_000.0, 64_000.0) as u32,
+                        typical_excess_db: setting(excesses),
                     },
                 };
                 let config = Config::new(sample_rate, mode, quality).lower().unwrap();
@@ -210,6 +277,19 @@ mod tests {
                             noise_offset_db: expected,
                         },
                     ) => assert!((noise_offset_db - expected).abs() < 1e-12, "{context}"),
+                    (
+                        VariableTarget::Budget {
+                            bits_per_second,
+                            typical_excess_db,
+                        },
+                        VariableTarget::Budget {
+                            bits_per_second: expected_bits,
+                            typical_excess_db: expected_db,
+                        },
+                    ) => {
+                        assert_eq!(bits_per_second, expected_bits, "{context}");
+                        assert!((typical_excess_db - expected_db).abs() < 1e-12, "{context}");
+                    }
                     (target, expected) => assert_eq!(target, expected, "{context}"),
                 }
                 assert_eq!(

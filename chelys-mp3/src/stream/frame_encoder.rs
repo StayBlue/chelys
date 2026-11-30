@@ -49,10 +49,111 @@ struct Budget {
     frame_bits: f64,
     /// The share of a bit the account is still owed.
     owed: f64,
+    demand: Demand,
+}
+
+/// How far the noise of a stream's frames has run above their allowance,
+/// which raises the bits its [`Budget`] gains each frame.
+///
+/// Spec gap: neither standard says how many bits a variable bitrate should
+/// spend (see [`rate::search_variable`]). A budget alone gives every stream
+/// alike, and the music whose frames need the most bits suffers most: at
+/// 22.05 kHz in two channels, the tracks the variable bitrate by the noise
+/// had given the most bits graded up to 0.68 lower at the same total size
+/// (PEAQ, GstPEAQ 0.6.1, black box). A frame's excess, how far the noise of
+/// its noisiest band runs above its allowance
+/// ([`CodedFrame::excess`](super::coding::CodedFrame::excess)), averaged in
+/// dB over a track's frames coded from the budget, follows the bits that
+/// variable bitrate gave the track: over 51 tracks of nine kinds of music,
+/// their correlation was 0.81 at 22.05 kHz and 0.76 at 44.1 kHz. So where
+/// the mean runs above the level's typical excess (see
+/// [`VariableTarget::Budget`]), the budget is doubled for each
+/// [`DEMAND_DB_PER_DOUBLING`] above it, up to [`MOST_DEMAND`]. It is never
+/// lowered: taken down as far for the tracks below the typical excess, at
+/// 8 dB per doubling, the mean grade at 22.05 kHz fell by 0.077 at about the
+/// same size, as those tracks lost more than the others gained. Of 3.5, 5,
+/// 6 and 8 dB per doubling, with the typical excess as here or up to 1.5 dB
+/// higher, all graded about as a budget alone of the same size; the tracks
+/// that need the most bits gained about as much at 3.5, 5 and 6 dB, and
+/// less at 8.
+///
+/// With the levels' budgets scaled so that each keeps the mean size it had
+/// (see `calibration`), at level 80 at 44.1 kHz the mean grade moved by
+/// +0.002 in two channels, the lowest grade rising from -0.420 to -0.287,
+/// and by -0.006 in one channel (on 25 other tracks, +0.001 and -0.002). At
+/// 22.05 kHz in two channels, at level 83, it rose by 0.040 for 1.4% more
+/// bits, and the lowest grade from -2.64 to -2.31; against the variable
+/// bitrate by the noise, of the same total size, no track fell by more than
+/// 0.23.
+struct Demand {
+    /// The mean excess of the frames below which the budget is not raised.
+    typical_db: f64,
+    /// The running mean of the frames' excess, in dB.
+    mean_db: f64,
+    /// The weight of a frame in [`Self::mean_db`] at the start of a stream,
+    /// before which the mean holds [`Self::typical_db`] as that many
+    /// frames, and the least weight of a frame after.
+    first_weight: f64,
+    least_weight: f64,
+    /// The frames with noise counted.
+    frames: f64,
+}
+
+/// The rise in the frames' mean excess, in dB, that doubles the budget.
+const DEMAND_DB_PER_DOUBLING: f64 = 6.0;
+
+/// The most a [`Demand`] multiplies the budget by.
+const MOST_DEMAND: f64 = 1.6;
+
+/// The seconds of a stream's start that its mean excess is taken to have
+/// at [`Demand::typical_db`].
+const DEMAND_PRIOR_SECONDS: f64 = 2.6;
+
+/// The seconds over which the mean excess follows the frames once the
+/// stream is longer than that: each frame then weighs as one of that many.
+const DEMAND_WINDOW_SECONDS: f64 = 30.0;
+
+/// The largest excess, in dB, a frame counts with.
+const MOST_EXCESS_DB: f64 = 20.0;
+
+impl Demand {
+    fn new(typical_db: f64, frames_per_second: f64) -> Self {
+        Self {
+            typical_db,
+            mean_db: typical_db,
+            first_weight: DEMAND_PRIOR_SECONDS * frames_per_second,
+            least_weight: 1.0 / (DEMAND_WINDOW_SECONDS * frames_per_second),
+            frames: 0.0,
+        }
+    }
+
+    /// What the budget's bits are multiplied by.
+    fn scale(&self) -> f64 {
+        2f64.powf((self.mean_db - self.typical_db) / DEMAND_DB_PER_DOUBLING)
+            .clamp(1.0, MOST_DEMAND)
+    }
+
+    /// Counts a frame coded with `excess` (see
+    /// [`CodedFrame::excess`](super::coding::CodedFrame::excess)); one
+    /// without noise, as silence, is left out.
+    fn frame_done(&mut self, excess: f64) {
+        if excess <= 0.0 {
+            return;
+        }
+        let db = (10.0 * excess.log10()).clamp(0.0, MOST_EXCESS_DB);
+        self.frames += 1.0;
+        let weight = (1.0 / (self.frames + self.first_weight)).max(self.least_weight);
+        self.mean_db += weight * (db - self.mean_db);
+    }
 }
 
 impl Budget {
-    fn new(config: &StreamConfig, variable: VariableRate, bits_per_second: u32) -> Self {
+    fn new(
+        config: &StreamConfig,
+        variable: VariableRate,
+        bits_per_second: u32,
+        typical_excess_db: f64,
+    ) -> Self {
         let fs = config.sampling_frequency;
         let samples = fs.version().samples_per_frame() as f64;
         let frame_bytes = f64::from(bits_per_second) * samples / 8.0 / f64::from(fs.hz());
@@ -63,12 +164,14 @@ impl Budget {
             account: Reservoir::budget(frame_bytes.ceil() as usize, fs.version()),
             frame_bits: 8.0 * frame_bytes - overhead as f64,
             owed: 0.0,
+            demand: Demand::new(typical_excess_db, f64::from(fs.hz()) / samples),
         }
     }
 
     /// The whole bits the account gains for a frame with `ancillary_bits`.
     fn next_frame_bits(&mut self, ancillary_bits: usize) -> usize {
-        let bits = (self.frame_bits - ancillary_bits as f64).max(0.0) + self.owed;
+        let frame_bits = self.demand.scale() * self.frame_bits;
+        let bits = (frame_bits - ancillary_bits as f64).max(0.0) + self.owed;
         self.owed = bits.fract();
         bits as usize
     }
@@ -93,9 +196,12 @@ impl Schedule {
                     bitrates: variable.bitrates(),
                     previous: 0,
                 },
-                VariableTarget::Budget { bits_per_second } => Self::Budget {
+                VariableTarget::Budget {
+                    bits_per_second,
+                    typical_excess_db,
+                } => Self::Budget {
                     bitrates: variable.bitrates(),
-                    budget: Budget::new(config, variable, bits_per_second),
+                    budget: Budget::new(config, variable, bits_per_second, typical_excess_db),
                 },
             },
         }
@@ -625,6 +731,7 @@ impl<C: Coding> FrameEncoder<C> {
         account.credit(frame_bits as isize - used as isize);
         if let Schedule::Budget { budget, .. } = &mut self.schedule {
             budget.account = account;
+            budget.demand.frame_done(kept.coded.excess);
         }
         kept
     }

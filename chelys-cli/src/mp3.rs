@@ -39,7 +39,7 @@ MPEG-2.5 Layer III at 8, 11.025 and 12 kHz (experimental).
   --vbr              give each frame the lowest bitrate that holds it, coded
                      from the budget of a mean bitrate that a level of
                      quality sets, which frames that need fewer bits leave
-                     unspent
+                     unspent, and which grows for music that needs more
   --quality LEVEL    with --vbr, the level of quality, from 0 to 100,
                      higher for better quality and mostly larger files, on
                      a scale shared with chelys aac --vbr (default 80)
@@ -138,10 +138,11 @@ impl Options {
 }
 
 /// The level of quality `--vbr` codes at unless `--quality` or `--vbr-noise`
-/// says otherwise. At 44.1 kHz, level 80 gives a budget of 2.23 bits per
-/// line in each channel, and over 51 tracks of nine kinds of music averages
-/// 192 kbit/s in stereo and 95 kbit/s in one channel, for the scale's grade
-/// of -0.12 (PEAQ, GstPEAQ 0.6.1, black box).
+/// says otherwise. At 44.1 kHz, level 80 gives a budget of 2.19 bits per
+/// line in each channel in stereo, and 2.15 in one channel, and over 51
+/// tracks of nine kinds of music averages 192 kbit/s in stereo and
+/// 95 kbit/s in one channel, for the scale's grade of -0.12 (PEAQ, GstPEAQ
+/// 0.6.1, black box).
 ///
 /// It was chosen when level 80 allowed each band 2.2 dB more noise than the
 /// psychoacoustic model does, and averaged 211 kbit/s in stereo, close to
