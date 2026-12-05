@@ -29,6 +29,13 @@ pub const DELAY: usize = DOWNSAMPLER_DELAY + 2 * crate::DELAY + DECODER_DELAY;
 /// output, at the SBR tool's sampling frequency: its analysis bank's
 /// window, the low band's delay by `tHFGen - tHFAdj` subband samples, and
 /// its synthesis bank's window (4.6.18.5, Figure 4.47).
+///
+/// Settled by decoding with ffmpeg and FAAD2 (black box): the output of
+/// both lags the input by [`DELAY`], 3587 samples, at each SBR sampling
+/// frequency, in mono and stereo, for input that starts on an even sample
+/// and on an odd one; `ffmpeg_decodes_sbr_at_twice_the_core_rate_in_time`
+/// and `faad_decodes_sbr_at_twice_the_core_rate_in_time` in
+/// `chelys-conformance`'s `aac_sbr`.
 pub const DECODER_DELAY: usize = 962;
 
 /// Encodes a stream of AAC-LC with SBR from PCM as it arrives, a frame for

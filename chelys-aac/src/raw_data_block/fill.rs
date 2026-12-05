@@ -120,6 +120,12 @@ impl SbrFill {
     /// cannot be split between elements, takes Table 26's, which Table
     /// 4.13 of ISO/IEC 14496-3 repeats: `cnt = 15 + esc_count - 1`, rather
     /// than its clause 4.5.2.1.5.3's `15 + esc_count`.
+    ///
+    /// Settled by decoding with ffmpeg and FAAD2 (black box): both decode
+    /// streams whose payloads take `esc_count` without complaint, and the
+    /// band SBR reconstructs from them at the original's energies;
+    /// `ffmpeg_and_faad_read_the_escaped_length_of_sbr_payloads` in
+    /// `chelys-conformance`'s `aac_sbr`.
     pub fn write(&self, w: &mut BitWriter) {
         let cnt = self.cnt();
         w.write(ID_FIL, 3);

@@ -44,6 +44,15 @@ pub const FRAME_SUBBAND_SAMPLES: usize = RATE * TIME_SLOTS;
 /// at input sample `64 * j - 256.5`. So the decoder's subband sample
 /// `i - 6` of frame `n` is the encoder's `32 * n + i - 47`.
 ///
+/// Settled by decoding with ffmpeg and FAAD2 (black box): in signals of
+/// bursts 50 ms long, the energies of the band SBR reconstructs follow the
+/// original's from one block of 2048 samples to the next, spread by less
+/// than 2 dB about their mean difference, where envelopes a frame off
+/// would spread them by the bursts' 19 dB;
+/// `ffmpeg_decodes_sbr_at_twice_the_core_rate_in_time` and
+/// `faad_decodes_sbr_at_twice_the_core_rate_in_time` in
+/// `chelys-conformance`'s `aac_sbr`.
+///
 /// [`DELAY`]: crate::DELAY
 /// [`DOWNSAMPLER_DELAY`]: super::qmf::DOWNSAMPLER_DELAY
 pub const FRAME_OFFSET: i64 = -47;
@@ -325,6 +334,12 @@ impl ChannelState {
 /// gives samples at a full scale of 32768 (see `filterbank::PCM_SCALE`):
 /// the encoder's analysis bank's energies at that scale are its own (see
 /// `qmf`'s `the_analysis_is_in_the_scale_of_the_decoders`).
+///
+/// Settled by decoding with ffmpeg and FAAD2 (black box): the band SBR
+/// reconstructs comes out at the original's energies, within 2.5 dB on
+/// average; `ffmpeg_decodes_sbr_at_twice_the_core_rate_in_time` and
+/// `faad_decodes_sbr_at_twice_the_core_rate_in_time` in
+/// `chelys-conformance`'s `aac_sbr`.
 fn decoder_scale(e: f64) -> f64 {
     e * crate::filterbank::PCM_SCALE * crate::filterbank::PCM_SCALE
 }
