@@ -64,13 +64,13 @@ Propose any new input path outside the library, and ask before adding it.
 The exceptions are `chelys-mp4` and `chelys-ogg`. `chelys-mp4` may also accept
 packets already encoded by any encoder, of the codecs whose MP4 mapping it
 implements: their bytes and durations, and the codec's configuration, as the
-caller gives them. Of AAC, it accepts AAC-LC only, as the AAC entry limits
-chelys to. `chelys-ogg` may also accept Opus packets already encoded by any
-encoder, with the stream's identification header, as the caller gives them.
-Neither depends on another encoder for these packets, decodes them, or reads
-files or containers; each reads a packet's bytes only where its mapping
-requires. Ask before adding a codec to either. The command-line tool stays
-PCM-only.
+caller gives them. Of AAC, it accepts AAC-LC, alone or with SBR or with SBR
+and PS, as the AAC entry limits chelys to. `chelys-ogg` may also accept Opus
+packets already encoded by any encoder, with the stream's identification
+header, as the caller gives them. Neither depends on another encoder for these
+packets, decodes them, or reads files or containers; each reads a packet's
+bytes only where its mapping requires. Ask before adding a codec to either.
+The command-line tool stays PCM-only.
 
 *User, 2026-11-12.*
 *User, 2026-11-23: the exception for `chelys-mp4` added, when FLAC and Opus
@@ -83,6 +83,9 @@ user.*
 *User, 2026-11-29: `chelys-ogg` added to the exception for Opus, so that Opus
 from another encoder can be put in Ogg streams; the wording was proposed by
 the agent and approved by the user.*
+*User, 2026-12-05: SBR and PS added to the AAC packets `chelys-mp4` accepts,
+when HE-AAC was added; the wording was proposed by the agent and approved by
+the user.*
 
 ## Documenting gaps and readings of the standard
 
@@ -212,25 +215,34 @@ the wording was proposed by the agent and approved by the user.*
 chelys's AAC encoder is implemented from ISO/IEC 13818-7:2006 and ISO/IEC
 14496-3:2019, and their official corrigenda, only, under the same clean-room
 rules as the standards named under "Clean room"; they are the sources added
-for AAC. It encodes AAC-LC only.
+for AAC. It encodes AAC-LC, alone, with spectral band replication (SBR,
+"HE-AAC"), or with SBR and parametric stereo (PS, "HE-AAC v2").
 
 - 13818-7 is followed for the AAC-LC bitstream, ADTS and the encoding process.
   Its Annex C, the encoder including its psychoacoustic model, is followed as
   written, as the annexes of ISO/IEC 11172-3 are; 14496-3 refers to it for
   these tools.
 - 14496-3 is followed only for what MPEG-4 adds to AAC-LC, such as the
-  `AudioSpecificConfig`.
+  `AudioSpecificConfig`, SBR (4.6.18) and PS (Annex 8.A, with what it refers
+  to in Subpart 8). Its informative encoder descriptions for them, 4.B.18 for
+  SBR and 8.C.6 for PS, are followed as written, as Annex C is. What they
+  leave open, such as the choice of the time/frequency grid, the noise floor,
+  inverse filtering, missing harmonics and the split of the bitrate between
+  AAC-LC and SBR, is chelys's own design, and is marked with `Spec gap:` where
+  it is decided.
 - Other AAC encoders and decoders, for example FDK AAC, libxaac, FAAC, FAAD2
   and the reference software of ISO/IEC 13818-5 and 14496-5, fall under
   "Clean room" as the codecs named there do.
-- Ask before adding any tool outside AAC-LC, or an MPEG-4 tool such as
-  perceptual noise substitution (PNS).
+- Ask before adding any other tool outside AAC-LC, SBR and PS, or an MPEG-4
+  tool such as perceptual noise substitution (PNS).
 
 Where the standards leave something open, black-box decoding with ffmpeg may
 settle it, documented as for the standards.
 
 *User, 2026-11-18, when the standards were given: the wording was proposed by
 the agent and approved by the user.*
+*User, 2026-12-05: SBR and PS added, when HE-AAC was asked about; the wording
+was proposed by the agent and approved by the user.*
 
 ## FAAD2 as a source of evidence for AAC
 
@@ -266,6 +278,26 @@ next to the decoders'.
 
 *User, 2026-11-19, when asked whether chelys's AAC encoder is competitive with
 FFmpeg's: the wording was proposed by the agent and approved by the user.*
+
+## FDK AAC's encoder as a benchmark for HE-AAC
+
+FDK AAC's encoder, through its command-line tool `fdkaac`, may be run as a
+black box to benchmark the quality of chelys's HE-AAC and HE-AAC v2 output.
+It is run at its default settings, apart from the profile (`-p 5` or `-p 29`)
+and the bitrate. Only the PEAQ grades and measures of its decoded output are
+used. They are taken from the same input, at the same profile, bitrate and
+sampling frequency, and through the same decoding and grading as chelys's
+output. No other measurement is taken of its decoded output, and no signal
+derived from that output is given to PEAQ. Its bitstreams are not inspected
+beyond decoding them, and its choices are not copied: its grades show how far
+chelys's tuning has to go, not how to get there. The source code of FDK AAC
+and `fdkaac` stays under "Clean room", as the AAC entry says. Record the
+versions of `fdkaac` and FDK AAC the benchmark was run with in the
+`chelys-conformance` crate's documentation, next to the decoders'.
+
+*User, 2026-12-05, when HE-AAC was added and FFmpeg's native AAC encoder could
+not produce it: the user named `fdkaac`; the wording was written by the
+agent.*
 
 ## MP4
 
