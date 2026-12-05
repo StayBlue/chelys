@@ -148,3 +148,44 @@ fn ffprobe_reads_the_nominal_bitrate_of_a_mean_rate() {
         assert_eq!(ffmpeg::bit_rate_ogg(&stream), expected, "{rate:?}");
     }
 }
+
+/// An input that starts with sound is coded from its start about as well as
+/// after it, at a mean and a constant rate: the first long block, which
+/// holds the onset of the input's start, as it is never short, takes many
+/// times the bits of those after it, but the steering does not learn from
+/// them. A chord with a little noise, at full scale from the first sample,
+/// decodes over its first half second as near the input as over the next
+/// two seconds, within 3 dB.
+#[test]
+fn the_start_of_a_stream_is_coded_as_what_follows() {
+    let (sample_rate, channels) = (44_100, 2);
+    let pcm = passages(sample_rate, channels, 3, 1.0);
+    let half_second = channels * sample_rate as usize / 2;
+    for rate in [
+        Rate::Mean {
+            bits_per_second: 128_000,
+        },
+        Rate::Constant {
+            bits_per_second: 128_000,
+        },
+    ] {
+        let (headers, packets) = encode(&pcm, sample_rate, channels, rate);
+        let decoded = ffmpeg::decode_ogg(&ogg::vorbis(&headers, &packets, 4));
+        assert_eq!(decoded.samples.len(), pcm.len(), "{rate:?}");
+        let error_db = |from: usize, to: usize| {
+            let (a, b) = (&decoded.samples[from..to], &pcm[from..to]);
+            let error: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(&a, &b)| f64::from(a - b).powi(2))
+                .sum();
+            let power: f64 = b.iter().map(|&b| f64::from(b).powi(2)).sum();
+            10.0 * (error / power).log10()
+        };
+        let (start, after) = (
+            error_db(0, half_second),
+            error_db(half_second, 5 * half_second),
+        );
+        assert!(start < after + 3.0, "{rate:?}: {start:.2} {after:.2} dB");
+    }
+}

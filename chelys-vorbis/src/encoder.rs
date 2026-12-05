@@ -546,15 +546,32 @@ impl Encoder {
             pcm.drain(..HOP as usize);
         }
         std::mem::swap(&mut self.current, &mut self.next);
+        // The first long block's bits count toward the rate, but the
+        // steering does not learn from them: half of the block lies before
+        // the input, and it is never short, so an input that starts with
+        // sound starts with an onset in a long block, which takes many
+        // times what the content after it takes. Learnt from, it raised the
+        // offset of the hops after it by 6 dB on a chirp starting at half
+        // of full scale, at a mean rate of 192 kbit/s in stereo: the first
+        // half second decoded at a signal-to-noise ratio of 29 dB, against
+        // 38 not learnt from and 43 to 66 after it. On the first 20 s of
+        // the 51 tracks of the tuning set at 128 kbit/s, the first half
+        // second of 4 was coded more than 3 dB above the offset of the rest,
+        // against none not learnt from.
         match &mut self.steering {
             Steering::Fixed => {}
+            Steering::Mean(steering) if self.hops == 0 => steering.count(self.hop_bytes),
             Steering::Mean(steering) => steering.spend(self.hop_bytes),
             Steering::Constant {
                 steering,
                 buffer,
                 hop_at_0_db,
             } => {
-                steering.spend(*hop_at_0_db, buffer.fullness());
+                if self.hops == 0 {
+                    steering.follow(buffer.fullness());
+                } else {
+                    steering.spend(*hop_at_0_db, buffer.fullness());
+                }
                 *hop_at_0_db = 0.0;
             }
         }

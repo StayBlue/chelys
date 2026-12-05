@@ -109,12 +109,18 @@ impl MeanSteering {
 
     /// Takes a frame of `len` bytes, coded at [`Self::noise_offset_db`].
     pub fn spend(&mut self, len: usize) {
-        let bits = 8.0 * len as f64;
-        let at_0_db = bits * (self.bits_per_db * self.noise_offset_db).exp();
+        let at_0_db = 8.0 * len as f64 * (self.bits_per_db * self.noise_offset_db).exp();
         self.frames += 1.0;
         let memory = MEMORY_FRAMES.min(self.frames + START_MEMORY_FRAMES);
         self.at_0_db += (at_0_db - self.at_0_db) / memory;
-        self.excess += bits - self.mean;
+        self.count(len);
+    }
+
+    /// Takes a frame of `len` bytes whose bits tell little of what the
+    /// content takes: they count toward the mean, as [`Self::spend`]
+    /// counts them, but the steering does not learn from them.
+    pub fn count(&mut self, len: usize) {
+        self.excess += 8.0 * len as f64 - self.mean;
         let repayment = REPAYMENT_FRAMES.min(self.frames + START_REPAYMENT_FRAMES);
         let wanted = (self.mean - self.excess / repayment).max(self.mean / 4.0);
         let offset = (self.at_0_db / wanted).ln() / self.bits_per_db;
@@ -208,6 +214,28 @@ mod tests {
             let inverse = nominal_noise_offset_db(&nominal, bits);
             assert!((inverse - offset).abs() < 1e-9, "{offset}");
         }
+    }
+
+    /// A frame counted but not learnt from moves the offset only by what
+    /// it takes beyond the mean, to be given back, and much less than the
+    /// same frame spent: a frame of ten times the mean's bits raises the
+    /// offset of the next by under 3 dB, against over 10 spent.
+    #[test]
+    fn a_frame_counted_is_not_learnt_from() {
+        let steering = MeanSteering::new(128_000, 44_100, 1024, -6.0, 0.09);
+        let len = (10.0 * steering.mean / 8.0) as usize;
+        let (mut counted, mut spent) = (steering.clone(), steering.clone());
+        counted.count(len);
+        spent.spend(len);
+        assert_eq!(counted.at_0_db, steering.at_0_db);
+        let raised = |s: &MeanSteering| s.noise_offset_db() - steering.noise_offset_db();
+        assert!(
+            (0.0..3.0).contains(&raised(&counted)),
+            "{}",
+            raised(&counted)
+        );
+        assert!(raised(&spent) > 10.0, "{}", raised(&spent));
+        assert_eq!(counted.excess, spent.excess);
     }
 
     /// Frames of silence, which take the same few bits at any offset, drive

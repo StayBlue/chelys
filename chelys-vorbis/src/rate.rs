@@ -131,6 +131,14 @@ impl ConstantSteering {
         self.hops += 1.0;
         let memory = MEMORY_HOPS.min(self.hops + START_MEMORY_HOPS);
         self.at_0_db += (at_0_db - self.at_0_db) / memory;
+        self.follow(fullness);
+    }
+
+    /// Takes a hop whose bits tell little of what the content takes, after
+    /// which the buffer holds `fullness` of its size: the offset follows
+    /// the buffer, as [`Self::spend`] has it follow, but the steering does
+    /// not learn from the hop's bits.
+    pub(crate) fn follow(&mut self, fullness: f64) {
         let wanted = self.mean * (1.0 + GAIN * (2.0 * fullness - 1.0)).max(0.25);
         let offset = (self.at_0_db / wanted).ln() / BITS_PER_DB;
         self.noise_offset_db = offset.clamp(*OFFSETS_DB.start(), *OFFSETS_DB.end());
@@ -273,6 +281,22 @@ mod tests {
             steering.spend(8.0, 1.0);
         }
         assert_eq!(steering.noise_offset_db(), *OFFSETS_DB.start());
+    }
+
+    /// A hop followed but not learnt from moves the offset only with the
+    /// buffer, as a hop of the rate's bits at the offset would.
+    #[test]
+    fn a_hop_followed_is_not_learnt_from() {
+        let steering = ConstantSteering::new(128_000, 44_100, 2);
+        let at_0_db = steering.mean * (BITS_PER_DB * steering.noise_offset_db()).exp();
+        for fullness in [0.0, 0.3, 0.5, 1.0] {
+            let (mut followed, mut spent) = (steering.clone(), steering.clone());
+            followed.follow(fullness);
+            spent.spend(at_0_db, fullness);
+            assert_eq!(followed.at_0_db, steering.at_0_db);
+            let difference = followed.noise_offset_db() - spent.noise_offset_db();
+            assert!(difference.abs() < 1e-9, "{fullness}");
+        }
     }
 
     /// A block raised to fit is raised by what its bits ask, or by the
