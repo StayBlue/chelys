@@ -74,6 +74,10 @@ mod rate;
 mod raw_data_block;
 mod reservoir;
 mod sampling_frequency;
+// Used by the encoder from the next step on; until then only `internals`
+// reaches it.
+#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
+mod sbr;
 mod scalefactor_bands;
 mod stereo;
 mod stream;
@@ -122,6 +126,7 @@ pub mod internals {
         raw_data_block,
         reservoir,
         sampling_frequency,
+        sbr,
         scalefactor_bands,
         stereo,
         tns,
