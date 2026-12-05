@@ -143,11 +143,9 @@ fn lines_up(input: &[f64], output: &[f32], channels: usize, c: usize, lag: usize
 /// At every level from 0 to 100 in steps of 10, at each sampling frequency
 /// of MPEG-2.5, in one channel and in two, with a Xing/Info tag:
 ///
-/// - ffmpeg and mpg123 decode the stream without complaint.
-/// - mpg123 gives the input exactly, as many samples lined up to the
-///   sample, which it could not were the tag's delays or frame count
-///   wrong; ffmpeg every frame's samples, the input [`DELAY`] late (see
-///   `decoders_read_the_tag_at_every_sampling_frequency`).
+/// - ffmpeg and mpg123 decode the stream without complaint, and give the
+///   input exactly, as many samples lined up to the sample, which they
+///   could not were the tag's delays or frame count wrong.
 /// - The stream is no longer at each level than at the level above, and
 ///   shorter than two levels above. At 8 kHz in one channel, levels 50 and
 ///   60, whose offsets lie 0.6 dB apart, give streams of the same length.
@@ -164,32 +162,28 @@ fn every_level_decodes_at_the_mpeg25_sampling_frequencies() {
                     for level in (0..=100).step_by(10) {
                         let case = format!("{sample_rate} Hz, {channels} channels, level {level}");
                         let config = Config::new(sample_rate, mode, quality(level)).info_tag(true);
-                        let (stream, finished) = encode(config, &input);
+                        let (stream, _) = encode(config, &input);
                         let highest = frame_kbps(&stream).into_iter().max().unwrap();
                         if sample_rate == 8_000 {
                             assert!(highest <= 64 * channels as u32, "{case}: {highest} kbit/s");
                         }
-                        let decoded = mpg123::decode_mp3(&stream);
-                        assert_eq!(decoded.diagnostics, "", "mpg123, {case}");
-                        assert_eq!(
-                            decoded.samples.len(),
-                            input[0].len() * channels,
-                            "mpg123, {case}"
-                        );
-                        let decoded_ffmpeg = ffmpeg::decode_mp3(&stream);
-                        assert_eq!(decoded_ffmpeg.diagnostics, "", "ffmpeg, {case}");
-                        let samples = finished.frames as usize * 576 * channels;
-                        assert_eq!(decoded_ffmpeg.samples.len(), samples, "ffmpeg, {case}");
-                        for (c, input) in input.iter().enumerate() {
-                            assert!(
-                                lines_up(input, &decoded.samples, channels, c, 0),
-                                "mpg123, {case}"
+                        for (name, decode) in [
+                            ("ffmpeg", ffmpeg::decode_mp3 as fn(&[u8]) -> _),
+                            ("mpg123", mpg123::decode_mp3),
+                        ] {
+                            let decoded = decode(&stream);
+                            assert_eq!(decoded.diagnostics, "", "{name}, {case}");
+                            assert_eq!(
+                                decoded.samples.len(),
+                                input[0].len() * channels,
+                                "{name}, {case}"
                             );
-                            let lag = DELAY;
-                            assert!(
-                                lines_up(input, &decoded_ffmpeg.samples, channels, c, lag),
-                                "ffmpeg, {case}"
-                            );
+                            for (c, input) in input.iter().enumerate() {
+                                assert!(
+                                    lines_up(input, &decoded.samples, channels, c, 0),
+                                    "{name}, {case}"
+                                );
+                            }
                         }
                         lens.push(stream.len());
                     }

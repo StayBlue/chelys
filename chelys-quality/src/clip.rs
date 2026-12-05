@@ -25,18 +25,27 @@ impl Clip {
     /// Reads the original's raw PCM, decodes its encoding with ffmpeg, and
     /// drops the first `delay` samples of each channel of the decoding.
     ///
-    /// ffmpeg applies no delay from chelys's Xing/Info tag, so its output
-    /// lags the input by the encoder's delay, with or without the tag (see
-    /// [`DELAY`](chelys::mp3::DELAY)); another encoder's encoding may lag by
-    /// another delay, which [`lag`] finds.
+    /// Without a `delay`, none are dropped where the decoding is as long
+    /// as the original: ffmpeg has trimmed it by the encoding's Xing/Info
+    /// tag, as it does chelys's and LAME's. Otherwise the decoding lags the
+    /// original by chelys's delay ([`chelys::mp3::DELAY`] or
+    /// [`chelys::aac::DELAY`]), which ffmpeg does not trim from chelys's
+    /// MP3 without the tag, nor from AAC in ADTS; another encoder's
+    /// encoding may lag by another delay, which [`lag`] finds.
     pub fn load(
         sample_rate: u32,
         channels: usize,
         original: &str,
         encoded: &str,
-        delay: usize,
+        delay: Option<usize>,
     ) -> Result<Self, String> {
         let (original_samples, decoded) = read(sample_rate, channels, original, encoded)?;
+        let delay = match delay {
+            Some(delay) => delay,
+            None if decoded.len() == original_samples.len() => 0,
+            None if is_aac(encoded) => chelys::aac::DELAY,
+            None => chelys::mp3::DELAY,
+        };
         let start = delay * channels;
         let end = start + original_samples.len();
         let encoded_samples = decoded

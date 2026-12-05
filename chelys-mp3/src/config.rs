@@ -189,6 +189,10 @@ impl Config {
     /// end, which make the decoded output the input exactly for decoders
     /// that apply them.
     ///
+    /// The tag names LAME as its encoder ("LAME3.100"), not chelys, as some
+    /// decoders, such as FFmpeg and the players built on it, trim the
+    /// samples only for the encoders they know.
+    ///
     /// The tag is known only once the stream has ended, so its frame is
     /// given first as a placeholder, a silent frame that decoders play as
     /// such, and [`Finished::info_tag`] gives the frame to write over it:

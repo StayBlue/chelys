@@ -59,9 +59,10 @@ for the commands that use it.
   --from SECONDS    use only the part from this time on (default: the start)
   --to SECONDS      use only the part up to this time (default: the end)
   --delay SAMPLES   the samples per channel by which ffmpeg's decoding of
-                    the encoding lags the original (default: chelys's
-                    1057 for MP3 and 1024 for AAC, which ffmpeg does not
-                    remove)
+                    the encoding lags the original (default: none where
+                    ffmpeg's decoding is as long as the original, having
+                    trimmed it by the encoding's Xing/Info tag, and
+                    otherwise chelys's 1057 for MP3 and 1024 for AAC)
 
 To learn what coding noise sounds like, first take the test with an encoding
 at a low bitrate, such as 32 kbit/s, and raise the bitrate from there.";
@@ -81,7 +82,7 @@ struct Options {
     encoded: String,
     from: Option<f64>,
     to: Option<f64>,
-    delay: usize,
+    delay: Option<usize>,
 }
 
 /// The value after the flag `name`, parsed.
@@ -141,11 +142,6 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     };
     let [original, encoded] = <[String; 2]>::try_from(paths)
         .map_err(|_| "give the original and the encoding, in that order".to_owned())?;
-    let delay = delay.unwrap_or(if clip::is_aac(&encoded) {
-        chelys::aac::DELAY
-    } else {
-        chelys::mp3::DELAY
-    });
     Ok(Options {
         command,
         sample_rate,

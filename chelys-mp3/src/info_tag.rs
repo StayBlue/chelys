@@ -240,7 +240,7 @@ pub fn frame(header: &Header, stream: &Stream) -> Vec<u8> {
 
     // The extension, from 0x9C of the dump, or 100 bytes before without the
     // table.
-    tag.extend_from_slice(&encoder_version());
+    tag.extend_from_slice(&ENCODER);
     // Revision 1, and the "VBR method": constant bitrate, "restricted VBR
     // targetting a given average bitrate (ABR)", or "full VBR method1".
     // Spec reading: a mean rate targets an average bitrate. A variable rate
@@ -323,28 +323,24 @@ fn table_of_contents(tag_len: usize, frame_lens: &[usize], bytes: usize) -> Vec<
         .collect()
 }
 
-/// The encoder's name and version, in the 9 bytes the extension has for
-/// them ("LAME3.90a" in the document's example), cut short or padded with
-/// spaces.
+/// The encoder string, in the 9 bytes the extension has for the encoder's
+/// name and version ("LAME3.90a" in the document's example): "LAME3.100",
+/// LAME's name and one of its versions, and not chelys's own.
 ///
 /// Spec gap: the document leaves the string to the encoder, and says
 /// nothing of a shorter one. (Its heading for the field, "bytes $9A-$A4",
 /// is 11 bytes; its "9 characters" and its dump put it at 0x9C to 0xA4.)
-/// The encoder gives its own name. Decoding with ffmpeg, mpg123 and LAME
-/// (black box) showed that ffmpeg applies the encoder delay and padding
-/// only when the string starts with "LAME" or "Lav", and so not to these
-/// streams, which it decodes with the delay and the padding in, while
-/// mpg123 and LAME apply them whatever the string; the conformance tests
-/// are `ffmpeg_applies_the_delays_for_some_encoders_only` and
-/// `decoders_read_the_tag_at_every_sampling_frequency`.
-fn encoder_version() -> [u8; 9] {
-    let mut version = [b' '; 9];
-    let name = concat!("chelys", env!("CARGO_PKG_VERSION"));
-    for (byte, &b) in version.iter_mut().zip(name.as_bytes()) {
-        *byte = b;
-    }
-    version
-}
+/// Some decoders apply the encoder delay and padding only for the encoders
+/// they know, LAME among them, and decode a stream whose tag names another
+/// with both in: [`DELAY`] samples late, and [`Finished::padding`] long.
+/// The tag names LAME, the encoder whose tag the document describes, so
+/// that they trim chelys's streams too; its fields are those of the
+/// document, as LAME's are, and its encoder delay and padding are given
+/// exactly. A whole version is given, as a decoder that knows LAME could
+/// read one. chelys is not named anywhere in the stream.
+///
+/// [`Finished::padding`]: crate::Finished::padding
+const ENCODER: [u8; 9] = *b"LAME3.100";
 
 /// The encoder delay and the padding at the end, 12 bits each. The padding
 /// is every sample after the input, more than "to complete the last frame"
@@ -440,7 +436,7 @@ mod tests {
         assert_eq!(frame[0x34], (208 * 256 / (208 + 40 * 417)) as u8);
         assert!(frame[0x34..0x98].windows(2).all(|w| w[0] <= w[1]));
         assert_eq!(frame[0x98..0x9C], [0; 4]);
-        assert_eq!(&frame[0x9C..0xA2], b"chelys");
+        assert_eq!(&frame[0x9C..0xA5], b"LAME3.100");
         assert_eq!(frame[0xA5], 0x13);
         assert_eq!(frame[0xB0], 32);
         // 528 and 1000, 12 bits each.
@@ -501,7 +497,7 @@ mod tests {
         assert_eq!(frame[0x2C..0x30], 10u32.to_be_bytes());
         assert_eq!(frame[0x30..0x34], (11 * 168u32).to_be_bytes());
         assert_eq!(frame[0x34..0x38], [0; 4]);
-        assert_eq!(&frame[0x38..0x3E], b"chelys");
+        assert_eq!(&frame[0x38..0x41], b"LAME3.100");
         assert_eq!(frame[0x41], 0x11);
         assert_eq!(frame[0x4C], 56);
         assert_eq!(frame[0x4D..0x50], [0x21, 0x02, 0x58]);
