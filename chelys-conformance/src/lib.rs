@@ -41,9 +41,10 @@
 //! the benchmark, run alike at its default settings apart from the bitrate,
 //! with ffmpeg n9.1, for its grades and for its encoding speed, timed as a
 //! whole process. For Vorbis, the benchmarks are aoTuV beta6.03 (2020),
-//! run through ffmpeg n9.0.2's `libvorbis` encoder with aoTuV's library in
-//! place of libvorbis, and ffmpeg n9.0.2's native Vorbis encoder, each at
-//! its default settings apart from its quality level.
+//! run through ffmpeg's `libvorbis` encoder with aoTuV's library in place
+//! of libvorbis, and ffmpeg's native Vorbis encoder, each at its default
+//! settings apart from its quality level: with ffmpeg n9.0.2 at 96, 128 and
+//! 160 kbit/s, and with ffmpeg n9.1 at 192 kbit/s.
 
 pub mod faad;
 pub mod ffmpeg;
