@@ -102,8 +102,10 @@ pub mod internals {
 /// a decoder the delay less what the decoder adds.
 //
 // Spec gap: the standard does not give the delay. Settled by decoding
-// with mpg123 and LAME (black box): given an encoder delay of this less
-// their own (see `info_tag`), both give the input sample for sample; the
-// conformance test is `decoders_read_the_tag_at_every_sampling_frequency`.
-// ffmpeg's output, untrimmed, lags the input by as much.
+// with ffmpeg, mpg123 and LAME (black box): given an encoder delay of this
+// less their own (see `info_tag`), all three give the input sample for
+// sample; the conformance test is
+// `decoders_read_the_tag_at_every_sampling_frequency`. ffmpeg's output,
+// untrimmed where the tag names an encoder that ffmpeg does not know, lags
+// the input by as much (`ffmpeg_applies_the_delays_for_some_encoders_only`).
 pub const DELAY: usize = 1057;

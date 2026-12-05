@@ -14,10 +14,9 @@
 //! whose side information is shorter. The tag starts after the side
 //! information in every frame here, and its fields keep their places
 //! relative to it. Settled by decoding with ffmpeg, mpg123 and LAME (black
-//! box): all three read the frame count, and mpg123 and LAME the encoder
-//! delay and padding, in frames of one and two channels at every sampling
-//! frequency; the conformance test is
-//! `decoders_read_the_tag_at_every_sampling_frequency`.
+//! box): all three read the frame count, the encoder delay and the padding,
+//! in frames of one and two channels at every sampling frequency; the
+//! conformance test is `decoders_read_the_tag_at_every_sampling_frequency`.
 
 use super::DELAY;
 use super::header::{Bitrate, Emphasis, Header, Mode, SamplingFrequency};
@@ -54,9 +53,9 @@ const TABLE_FLAG: u32 = 0x4;
 /// added at start", so that the frames' samples less the delay and the
 /// padding are "the exact number of samples in original wav", but not
 /// whether the decoder's own delay is among them. Settled by decoding with
-/// mpg123 and LAME (black box): both skip 529 samples more than the delay
-/// the tag gives, and so give the input exactly when it is [`DELAY`] less
-/// 529; the conformance test is
+/// ffmpeg, mpg123 and LAME (black box): all three skip 529 samples more
+/// than the delay the tag gives, and so give the input exactly when it is
+/// [`DELAY`] less 529; the conformance test is
 /// `decoders_read_the_tag_at_every_sampling_frequency`.
 const DECODER_DELAY: usize = 529;
 
@@ -95,10 +94,8 @@ const DECODER_DELAY: usize = 529;
 /// without its table keeps it whole at a higher bitrate too, as the bitrate
 /// may change from frame to frame in Layer III (clause 2.4.2.3 of ISO/IEC
 /// 11172-3). Settled by decoding with ffmpeg, mpg123 and LAME (black box):
-/// mpg123 and LAME give the input exactly, and follow a changed encoder
-/// delay where the extension follows the quality; ffmpeg skips the tag's
-/// frame, gives the duration of the frames after it, and applies the delays
-/// given "LAME" for the encoder there; the conformance test is
+/// all three give the input exactly, and follow a changed encoder delay
+/// where the extension follows the quality; the conformance test is
 /// `decoders_read_the_tag_without_its_table`.
 ///
 /// Spec gap: the document does not mention free format, whose bitrate does
@@ -222,9 +219,9 @@ pub fn frame(header: &Header, stream: &Stream) -> Vec<u8> {
     // Spec reading: the frames after the tag's, and the bytes of the
     // stream with it. The document's dump has the fields big-endian.
     // Settled by decoding with ffmpeg and mpg123 (black box): with the
-    // tag's frame left out of the count, ffmpeg gives the duration of the
-    // frames after it and mpg123 the input's samples exactly; the
-    // conformance test is `decoders_read_the_tag_at_every_sampling_frequency`.
+    // tag's frame left out of the count, both give the input's samples
+    // exactly, and ffprobe its duration; the conformance test is
+    // `decoders_read_the_tag_at_every_sampling_frequency`.
     tag.extend_from_slice(&(frames as u32).to_be_bytes());
     tag.extend_from_slice(&length(bytes).to_be_bytes());
     if with_table {
@@ -301,10 +298,11 @@ fn length(bytes: usize) -> u32 {
 /// Each entry is the byte offset, from the start of the tag's frame, of the
 /// frame after it at which that percent of the frames begins, over the
 /// stream's bytes with the tag's frame. Settled by decoding with ffmpeg
-/// (black box): seeking by the table (its `usetoc` option), ffmpeg lands
-/// within a frame of where it was asked to, and with the offsets counted
-/// from the first frame after the tag's, some 2000 samples early in a short
-/// stream at 8 kHz; the conformance test is `ffmpeg_seeks_by_the_table`.
+/// (black box): seeking by the table (its `usetoc` option) in a short
+/// stream at 8 kHz, ffmpeg starts decoding less than three frames after the
+/// sample it seeks to, the encoder delay after the time asked for, and with
+/// the offsets counted from the first frame after the tag's, as much as 449
+/// samples before it; the conformance test is `ffmpeg_seeks_by_the_table`.
 /// (The document's dump, whose tag's frame is 417 of 12481 bytes, has 0 for
 /// the first entry, where this reading has 8.)
 fn table_of_contents(tag_len: usize, frame_lens: &[usize], bytes: usize) -> Vec<u8> {
@@ -337,7 +335,12 @@ fn table_of_contents(tag_len: usize, frame_lens: &[usize], bytes: usize) -> Vec<
 /// that they trim chelys's streams too; its fields are those of the
 /// document, as LAME's are, and its encoder delay and padding are given
 /// exactly. A whole version is given, as a decoder that knows LAME could
-/// read one. chelys is not named anywhere in the stream.
+/// read one. chelys is not named anywhere in the stream. Settled by
+/// decoding with ffmpeg, mpg123 and LAME (black box): ffmpeg applies the
+/// encoder delay and padding where the string starts with "LAME" or "Lav",
+/// and not where it gives chelys's name, while mpg123 and LAME apply them
+/// whatever the string; the conformance test is
+/// `ffmpeg_applies_the_delays_for_some_encoders_only`.
 ///
 /// [`Finished::padding`]: crate::Finished::padding
 const ENCODER: [u8; 9] = *b"LAME3.100";
