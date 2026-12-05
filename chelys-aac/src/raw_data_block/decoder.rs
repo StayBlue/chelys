@@ -102,11 +102,22 @@ pub struct BlockElement {
     pub second_channel_start: Option<usize>,
 }
 
+/// A `fill_element()` as read: the bytes of its `extension_payload()`s,
+/// `cnt` of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fill {
+    pub payload: Vec<u8>,
+    /// The `id_syn_ele`s read before it.
+    pub after: usize,
+}
+
 /// A `raw_data_block()` of audio channel elements as read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     /// The block's audio channel elements, in order.
     pub elements: Vec<BlockElement>,
+    /// The block's `fill_element()`s, in order.
+    pub fills: Vec<Fill>,
     /// The block's `data_stream_element()`s, in order.
     pub data_streams: Vec<DataStream>,
     /// The `id_syn_ele` of each element in order, `ID_END` last.
@@ -128,6 +139,7 @@ pub fn raw_data_block_of(block: &[u8], fs: SamplingFrequency, mpeg4: bool) -> Bl
     let mut r = BitReader::new(block);
     let mut elements = Vec::new();
     let mut data_streams = Vec::new();
+    let mut fills = Vec::new();
     let mut ids = Vec::new();
     loop {
         let id = r.read(3);
@@ -170,9 +182,11 @@ pub fn raw_data_block_of(block: &[u8], fs: SamplingFrequency, mpeg4: bool) -> Bl
                 if cnt == 15 {
                     cnt += r.read(8) - 1;
                 }
-                for _ in 0..cnt {
-                    r.read(8);
-                }
+                let payload = (0..cnt).map(|_| r.read(8) as u8).collect();
+                fills.push(Fill {
+                    payload,
+                    after: ids.len() - 1,
+                });
             }
             7 => break,
             other => panic!("element {other}"),
@@ -185,6 +199,7 @@ pub fn raw_data_block_of(block: &[u8], fs: SamplingFrequency, mpeg4: bool) -> Bl
     assert!(!elements.is_empty(), "an audio channel element");
     Block {
         elements,
+        fills,
         data_streams,
         ids,
     }

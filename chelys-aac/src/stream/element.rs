@@ -20,7 +20,7 @@ use crate::psychoacoustic::switching::{self, Attacks, BlockSwitching};
 use crate::psychoacoustic::{Analysis, Quiet, QuietThreshold};
 use crate::raw_data_block::element::{CodedElement, LFE_LINES};
 use crate::sampling_frequency::SamplingFrequency;
-use crate::scalefactor_bands::{MAX_BANDS, Transform, first_band_above};
+use crate::scalefactor_bands::{MAX_BANDS, Transform, first_band_above, swb_offsets};
 use crate::stereo::intensity::{self, Intensity};
 use crate::stereo::middle_side::{self, MsMask};
 use crate::stereo::{self, BandCoding};
@@ -306,6 +306,9 @@ pub struct ElementEncoder {
     /// whether in frames of short windows and the start and stop windows
     /// around them too, and the memory it works in.
     tns: bool,
+    /// The first line of a long window not coded, if any (see
+    /// [`limit_lines`](Self::limit_lines)).
+    line_limit: Option<usize>,
     tns_around_attacks: bool,
     /// Whether the loops clip the lines of long windows where that saves
     /// bits (see [`ChannelCoding::spectrum_clipping`]).
@@ -428,6 +431,7 @@ impl ElementEncoder {
             band_bits: [None; MAX_BANDS],
             noise_factor: 1.0,
             tns: true,
+            line_limit: None,
             tns_around_attacks: false,
             spectrum_clipping: loops::SPECTRUM_CLIPPING,
             shaping: Shaping::default(),
@@ -440,6 +444,18 @@ impl ElementEncoder {
 
     pub fn channels(&self) -> usize {
         self.channels.len()
+    }
+
+    /// Codes no line of a long window from `lines` up, nor of a short
+    /// window from `lines / 8` up, unless the element is a low frequency
+    /// enhancement channel, whose own limit is lower: they are set to zero
+    /// before the element is quantized, so that they cost no bits and the
+    /// loops measure no distortion there, as for the AAC core of SBR, whose
+    /// decoder replaces the band above them.
+    pub fn limit_lines(&mut self, lines: usize) {
+        if self.kind != ElementKind::Lfe {
+            self.line_limit = Some(lines);
+        }
     }
 
     pub fn kind(&self) -> ElementKind {
@@ -671,6 +687,15 @@ impl ElementEncoder {
             (channel.filterbank).spectrum(block, windows, &mut prepared.spectrum);
             if self.kind == ElementKind::Lfe {
                 prepared.spectrum[LFE_LINES..].fill(0.0);
+            } else if let Some(lines) = self.line_limit {
+                match windows.sequence.transform() {
+                    Transform::Long => prepared.spectrum[lines..].fill(0.0),
+                    Transform::Short => {
+                        for window in prepared.spectrum.chunks_exact_mut(FRAME_SAMPLES / 8) {
+                            window[lines / 8..].fill(0.0);
+                        }
+                    }
+                }
             }
         }
         self.common_window = match &self.prepared[..] {
@@ -797,10 +822,28 @@ impl ElementEncoder {
     /// is coded in intensity stereo, the filters of both channels end below
     /// its first band in intensity stereo: the left channel sends the
     /// bands above unfiltered, and the right channel takes them so.
+    ///
+    /// Where the element codes no line above a limit (see
+    /// [`limit_lines`](Self::limit_lines)), the filters end below the first
+    /// band that reaches past it, so that they shape no line above it.
     fn temporal_noise_shaping(&mut self, shape: bool) {
         let fs = self.sampling_frequency;
-        let top = self.intensity_from();
+        let intensity_top = self.intensity_from();
+        let line_limit = self.line_limit;
         for (channel, prepared) in self.channels.iter().zip(&mut self.prepared) {
+            let transform = prepared.windows.sequence.transform();
+            let limit_top = line_limit.map(|lines| {
+                let lines = lines * transform.lines() / FRAME_SAMPLES;
+                let offsets = swb_offsets(fs, transform);
+                offsets[1..]
+                    .iter()
+                    .take_while(|&&end| usize::from(end) <= lines)
+                    .count()
+            });
+            let top = match (intensity_top, limit_top) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             prepared.unshaped.copy_from_slice(&*prepared.spectrum);
             prepared.tns = Tns::NONE;
             let mut gains = NoiseGains::NONE;

@@ -74,8 +74,7 @@ mod rate;
 mod raw_data_block;
 mod reservoir;
 mod sampling_frequency;
-// Used by the encoder from the next step on; until then only `internals`
-// reaches it.
+// Only `internals` reaches it until the public API selects HE-AAC.
 #[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod sbr;
 mod scalefactor_bands;

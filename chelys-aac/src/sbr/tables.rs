@@ -761,7 +761,7 @@ pub const F_NOISE_3_0DB: HuffmanTable = F_ENV_3_0DB;
 /// `f_huffman_env_bal_3_0dB`.
 pub const F_NOISE_BAL_3_0DB: HuffmanTable = F_ENV_BAL_3_0DB;
 
-/// Table 4.A.89, "Coefficients c[i] of the QMF bank window", as printed.
+/// Table 4.A.89, "Coefficients c\[i\] of the QMF bank window", as printed.
 //
 // Spec reading: c[639] is printed with one digit fewer than the others,
 // -0.000552528, where c[1], which every other coefficient but those at

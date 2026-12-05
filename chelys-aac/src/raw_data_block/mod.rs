@@ -22,7 +22,7 @@ use chelys_core::__private::bitstream::BitWriter;
 
 use super::channel_configuration::{ChannelConfiguration, ElementKind};
 use element::CodedElement;
-use fill::write_fill;
+use fill::{SbrFill, write_fill};
 
 /// `id_syn_ele` (Table 36), besides those of the audio channel elements
 /// (see [`ElementKind::id_syn_ele`]).
@@ -181,9 +181,26 @@ pub fn min_len(
     elements: &[CodedElement],
     data_bytes: usize,
 ) -> usize {
+    min_len_with_sbr(configuration, elements, &[], data_bytes)
+}
+
+/// [`min_len`], each element followed by the fill element of its SBR
+/// payload in `sbr`, where it has one.
+pub fn min_len_with_sbr(
+    configuration: ChannelConfiguration,
+    elements: &[CodedElement],
+    sbr: &[Option<SbrFill>],
+    data_bytes: usize,
+) -> usize {
     let elements: u32 = elements.iter().map(CodedElement::bits).sum();
-    let bits = overhead_bits(configuration) + elements + data_stream::bits(data_bytes);
+    let bits =
+        overhead_bits(configuration) + elements + sbr_bits(sbr) + data_stream::bits(data_bytes);
     bits.div_ceil(8) as usize
+}
+
+/// The bits of the fill elements of SBR payloads in `sbr`.
+pub fn sbr_bits(sbr: &[Option<SbrFill>]) -> u32 {
+    sbr.iter().flatten().map(SbrFill::bits).sum()
 }
 
 /// A `raw_data_block()` of `elements` and data stream elements of `data`,
@@ -206,9 +223,28 @@ pub fn min_len(
 ///
 /// If the elements are not those `configuration` gives, in its order: a
 /// caller's error.
+#[cfg(any(test, feature = "unstable"))]
 pub fn write(
     configuration: ChannelConfiguration,
     elements: &[CodedElement],
+    data: &[u8],
+    len: usize,
+) -> Block {
+    write_with_sbr(configuration, elements, &[], data, len)
+}
+
+/// [`write`], each element followed by the fill element of its SBR payload
+/// in `sbr`, where it has one (ISO/IEC 14496-3, 4.5.2.8.2.2: "SBR elements
+/// are inserted into the raw_data_block() after the corresponding AAC
+/// elements"); an `sbr` shorter than `elements` gives none to those past
+/// its end.
+///
+/// Spec reading: the fill elements of SBR payloads, which clause 8.1.3.2.1
+/// does not name either, are not protected by `adts_error_check()`.
+pub fn write_with_sbr(
+    configuration: ChannelConfiguration,
+    elements: &[CodedElement],
+    sbr: &[Option<SbrFill>],
     data: &[u8],
     len: usize,
 ) -> Block {
@@ -220,8 +256,14 @@ pub fn write(
     );
     let mut w = BitWriter::new();
     let mut protected = Vec::new();
-    for (element, tag) in elements.iter().zip(element_instance_tags(configuration)) {
+    for (i, (element, tag)) in (elements.iter())
+        .zip(element_instance_tags(configuration))
+        .enumerate()
+    {
         protected.extend(write_element(&mut w, element, tag).into_iter().flatten());
+        if let Some(Some(fill)) = sbr.get(i) {
+            fill.write(&mut w);
+        }
     }
     protected.extend(data_stream::write(&mut w, data));
     // Fill before ID_END to within the bits that byte alignment pads. A
@@ -239,7 +281,7 @@ pub fn write(
     let bytes = w.into_bytes();
     debug_assert_eq!(
         bytes.len(),
-        len.max(min_len(configuration, elements, data.len()))
+        len.max(min_len_with_sbr(configuration, elements, sbr, data.len()))
     );
     Block { bytes, protected }
 }

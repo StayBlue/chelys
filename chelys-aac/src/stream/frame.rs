@@ -11,6 +11,7 @@ use crate::adts;
 use crate::rate::{self, Control, MeanSteering};
 use crate::raw_data_block;
 use crate::raw_data_block::element::CodedElement;
+use crate::raw_data_block::fill::SbrFill;
 use crate::reservoir::BitReservoir;
 
 /// What bounds the length of each frame of a stream.
@@ -445,7 +446,8 @@ pub fn reservoir_floor(max_bits: f64, factor: f64) -> f64 {
     max_bits / 2.0 * (MOST_NEED_FACTOR - factor) / (MOST_NEED_FACTOR - 1.0)
 }
 
-/// Writes the frame of `elements` and data stream elements of `data`,
+/// Writes the frame of `elements`, each followed by its SBR payload in
+/// `sbr` where it has one, and data stream elements of `data`,
 /// spends its bits from the reservoir of `rate`, and gives it to `out`: as
 /// long as they take, or longer, with fill elements, where the reservoir
 /// would otherwise overflow (clause 8.8.2.2). At a variable or mean rate,
@@ -460,12 +462,14 @@ pub fn write<O: FrameSink + ?Sized>(
     config: &StreamConfig,
     rate: &mut FrameRate,
     elements: &[CodedElement],
+    sbr: &[Option<SbrFill>],
     data: &[u8],
     out: &mut O,
 ) {
     let header_len = config.header_len();
     let configuration = config.channel_configuration;
-    let needed = header_len + raw_data_block::min_len(configuration, elements, data.len());
+    let needed =
+        header_len + raw_data_block::min_len_with_sbr(configuration, elements, sbr, data.len());
     let (frame_len, buffer_fullness) = match rate {
         FrameRate::Constant(reservoir) => {
             let (shortest, _) = reservoir.frame_len_range();
@@ -488,7 +492,8 @@ pub fn write<O: FrameSink + ?Sized>(
             (needed, VARIABLE_RATE_FULLNESS)
         }
     };
-    let block = raw_data_block::write(configuration, elements, data, frame_len - header_len);
+    let block =
+        raw_data_block::write_with_sbr(configuration, elements, sbr, data, frame_len - header_len);
     match config.adts_header() {
         Some(header) => {
             let mut w = BitWriter::new();

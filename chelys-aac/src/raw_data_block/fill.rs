@@ -66,11 +66,113 @@ pub fn write_fill(w: &mut BitWriter, bits: usize) -> usize {
     bits - left
 }
 
+/// `extension_type` `EXT_SBR_DATA` (ISO/IEC 14496-3, Table 4.127).
+const EXT_SBR_DATA: u32 = 0b1101;
+
+/// The most bytes of `extension_payload()` a `fill_element()` holds: a
+/// `count` of 15 and an `esc_count` of 255, read as Table 26 reads them.
+const MAX_ESCAPED_BYTES: usize = 15 + 255 - 1;
+
+/// A `fill_element()` of its own for the `sbr_extension_data()` of the
+/// audio channel element before it (ISO/IEC 14496-3, 4.5.2.8.2.2): an
+/// `extension_payload()` of `EXT_SBR_DATA`, which "shall not contain any
+/// other extension_payload" (4.5.2.1.5.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SbrFill {
+    /// The bits of `sbr_extension_data()` up to its `bs_fill_bits`, the
+    /// last byte's unused bits zero.
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl SbrFill {
+    /// The fill element of the `len` bits of `sbr_extension_data()` in
+    /// `bytes`, up to its `bs_fill_bits`.
+    ///
+    /// # Panics
+    ///
+    /// If the payload is longer than a fill element holds: a caller's
+    /// error.
+    pub fn new(bytes: Vec<u8>, len: usize) -> Self {
+        assert_eq!(bytes.len(), len.div_ceil(8), "{len} bits");
+        let fill = Self { bytes, len };
+        assert!(fill.cnt() <= MAX_ESCAPED_BYTES, "{len} bits of SBR data");
+        fill
+    }
+
+    /// `cnt`: the bytes of the `extension_payload()`, its `extension_type`
+    /// and the `bs_fill_bits` that align it among them, as
+    /// `sbr_extension_data()` returns them (Table 4.67).
+    fn cnt(&self) -> usize {
+        (4 + self.len).div_ceil(8)
+    }
+
+    /// The bits of the element, with its `id_syn_ele`.
+    pub fn bits(&self) -> u32 {
+        let esc_count = if self.cnt() >= 15 { 8 } else { 0 };
+        (FILL_HEADER_BITS + esc_count + 8 * self.cnt()) as u32
+    }
+
+    /// Writes the element, with its `id_syn_ele`.
+    ///
+    /// Spec reading: of the two lengths that the standard gives for a
+    /// `count` of 15 (see [`MAX_FILL_BYTES`]), the payload, which here
+    /// cannot be split between elements, takes Table 26's, which Table
+    /// 4.13 of ISO/IEC 14496-3 repeats: `cnt = 15 + esc_count - 1`, rather
+    /// than its clause 4.5.2.1.5.3's `15 + esc_count`.
+    pub fn write(&self, w: &mut BitWriter) {
+        let cnt = self.cnt();
+        w.write(ID_FIL, 3);
+        if cnt >= 15 {
+            w.write(15, 4);
+            w.write((cnt - 14) as u32, 8);
+        } else {
+            w.write(cnt as u32, 4);
+        }
+        w.write(EXT_SBR_DATA, 4);
+        let whole = self.len / 8;
+        for &byte in &self.bytes[..whole] {
+            w.write(u32::from(byte), 8);
+        }
+        let rest = (self.len % 8) as u32;
+        if rest > 0 {
+            w.write(u32::from(self.bytes[whole] >> (8 - rest)), rest);
+        }
+        // bs_fill_bits, to the payload's last byte.
+        let align = (8 * cnt - 4 - self.len) as u32;
+        w.write(0, align);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chelys_core::__private::bitstream::binary_digits;
 
     use super::*;
+
+    #[test]
+    fn an_sbr_payload_fills_its_bytes() {
+        let fill = |len: usize| {
+            // len bits of ones.
+            let mut bytes = vec![0xFF; len.div_ceil(8)];
+            if len % 8 != 0 {
+                bytes[len / 8] = 0xFF << (8 - len % 8);
+            }
+            let fill = SbrFill::new(bytes, len);
+            let mut w = BitWriter::new();
+            fill.write(&mut w);
+            assert_eq!(w.bit_len() as u32, fill.bits());
+            binary_digits(&w.into_bytes())[..fill.bits() as usize].to_owned()
+        };
+        // 4 bits of extension_type and 3 of data: one byte, aligned by 1.
+        assert_eq!(fill(3), ["110", "0001", "1101", "111", "0"].concat());
+        // 14 bytes of payload: count 14.
+        assert_eq!(&fill(108)[..11], ["110", "1110", "1101"].concat());
+        // 15 bytes: count 15 and esc_count 1.
+        let escaped = fill(109);
+        assert_eq!(&escaped[..19], ["110", "1111", "00000001", "1101"].concat());
+        assert_eq!(escaped.len(), 7 + 8 + 8 * 15);
+    }
 
     fn filled(bits: usize) -> String {
         let mut w = BitWriter::new();

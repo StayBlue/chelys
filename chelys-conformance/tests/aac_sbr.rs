@@ -1,0 +1,400 @@
+// Copyright (c) 2026 StayBlue
+// SPDX-License-Identifier: MIT
+
+//! AAC-LC with SBR (ISO/IEC 14496-3, 4.6.18), in ADTS, signalled
+//! implicitly, decoded by ffmpeg and FAAD2 as black boxes: without
+//! complaint, at twice the core's sampling frequency, the input a fixed
+//! delay late, and the band SBR reconstructs at the original's energies,
+//! in time with it.
+
+use std::f64::consts::{PI, TAU};
+
+use chelys_aac::Framing;
+use chelys_aac::internals::channel_configuration::ChannelConfiguration;
+use chelys_aac::internals::rate::Control;
+use chelys_aac::internals::raw_data_block::decoder::{adts_frame, raw_data_block};
+use chelys_aac::internals::sampling_frequency::SamplingFrequency;
+use chelys_aac::internals::sbr::bitstream::Header;
+use chelys_aac::internals::sbr::frequency::{BandParameters, BandTables};
+use chelys_aac::internals::sbr::stream::{DELAY, SbrStreamEncoder};
+use chelys_aac::internals::{FRAME_SAMPLES, StreamConfig};
+use chelys_conformance::{Decoded, faad, ffmpeg};
+
+/// A header whose SBR range starts near `crossover` Hz and reaches as high
+/// as the requirements of 4.6.18.3.6 let it, at `fs_sbr`.
+fn header(fs_sbr: u32, crossover: f64) -> (Header, BandTables) {
+    let subband = f64::from(fs_sbr) / 128.0;
+    let params = |start_freq, stop_freq| BandParameters {
+        start_freq,
+        stop_freq,
+        freq_scale: BandParameters::DEFAULT_FREQ_SCALE,
+        alter_scale: BandParameters::DEFAULT_ALTER_SCALE,
+        xover_band: 0,
+        noise_bands: BandParameters::DEFAULT_NOISE_BANDS,
+    };
+    let start = (0..16)
+        .filter(|&s| BandTables::new(fs_sbr, params(s, 0)).is_ok())
+        .min_by_key(|&s| {
+            let t = BandTables::new(fs_sbr, params(s, 0)).unwrap();
+            ((t.kx() as f64 * subband - crossover).abs()) as u64
+        })
+        .expect("a start");
+    let stop = (0..14)
+        .rev()
+        .find(|&s| BandTables::new(fs_sbr, params(start, s)).is_ok())
+        .expect("a stop");
+    let bands = params(start, stop);
+    (
+        Header::new(bands, false),
+        BandTables::new(fs_sbr, bands).unwrap(),
+    )
+}
+
+fn noise(len: usize, seed: u32) -> Vec<f64> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9) ^ 0x1234_5678;
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(state) / f64::from(u32::MAX) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+/// Two tones, steady noise, and bursts of noise of 50 ms every 200 ms,
+/// starting `shift` samples into the pattern, at `fs`.
+fn signal(fs: u32, seconds: f64, seed: u32, shift: usize) -> Vec<f64> {
+    let fs = f64::from(fs);
+    let len = (fs * seconds) as usize;
+    let white = noise(len, seed);
+    let period = (0.2 * fs) as usize;
+    (0..len)
+        .map(|t| {
+            let s = t as f64 / fs;
+            let burst = if (t + shift) % period < period / 4 {
+                0.25
+            } else {
+                0.0
+            };
+            0.2 * (TAU * 440.0 * s).sin()
+                + 0.05 * (TAU * 2500.0 * s).sin()
+                + (0.03 + burst) * white[t]
+        })
+        .collect()
+}
+
+/// The core's sampling frequency for an SBR tool at `fs`.
+fn core(fs: u32) -> SamplingFrequency {
+    SamplingFrequency::from_hz(fs / 2).expect("a core sampling frequency")
+}
+
+/// A stream in ADTS of `channels` at `fs`, the core at `bits_per_second`.
+fn encode(channels: &[Vec<f64>], fs: u32, bits_per_second: u32, header: Header) -> Vec<u8> {
+    let config = StreamConfig {
+        sampling_frequency: core(fs),
+        channel_configuration: match channels.len() {
+            1 => ChannelConfiguration::Mono,
+            _ => ChannelConfiguration::Stereo,
+        },
+        bits_per_second,
+        control: Control::Constant,
+        framing: Framing::Adts,
+        flags: Default::default(),
+        crc_protected: false,
+        noise_substitution: false,
+    };
+    let mut encoder = SbrStreamEncoder::new(config, header).unwrap();
+    let mut stream = Vec::new();
+    let channels: Vec<&[f64]> = channels.iter().map(Vec::as_slice).collect();
+    encoder.encode(&channels, &mut stream);
+    encoder.finish(&mut stream);
+    stream
+}
+
+/// The stream's `adts_frame()`s, each apart.
+fn frames(stream: &[u8]) -> Vec<&[u8]> {
+    let mut frames = Vec::new();
+    let mut rest = stream;
+    while !rest.is_empty() {
+        let len = adts_frame(rest).aac_frame_length;
+        frames.push(&rest[..len]);
+        rest = &rest[len..];
+    }
+    frames
+}
+
+/// Channel `c` of interleaved `samples` of `channels`.
+fn channel(samples: &[f32], channels: usize, c: usize) -> Vec<f64> {
+    samples
+        .chunks_exact(channels)
+        .map(|s| f64::from(s[c]))
+        .collect()
+}
+
+/// The lag, from 0 to `max`, at which `decoded` best matches `original`.
+fn lag(original: &[f64], decoded: &[f64], max: usize) -> usize {
+    let n = original.len().min(decoded.len().saturating_sub(max));
+    (0..=max)
+        .max_by(|&a, &b| {
+            let c = |lag: usize| -> f64 { (0..n).map(|t| original[t] * decoded[t + lag]).sum() };
+            c(a).total_cmp(&c(b))
+        })
+        .unwrap()
+}
+
+/// An in-place radix-2 FFT of `re` and `im`.
+fn fft(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let angle = -2.0 * PI / len as f64;
+        for start in (0..n).step_by(len) {
+            for k in 0..len / 2 {
+                let (wr, wi) = ((angle * k as f64).cos(), (angle * k as f64).sin());
+                let (a, b) = (start + k, start + k + len / 2);
+                let (xr, xi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
+                re[b] = re[a] - xr;
+                im[b] = im[a] - xi;
+                re[a] += xr;
+                im[a] += xi;
+            }
+        }
+        len *= 2;
+    }
+}
+
+/// The energy in dB of each band of `bands` (in Hz) of each block of 2048
+/// samples of `x` at `fs`, windowed.
+fn band_energies(x: &[f64], fs: u32, bands: &[(f64, f64)]) -> Vec<Vec<f64>> {
+    const N: usize = 2048;
+    let window: Vec<f64> = (0..N)
+        .map(|n| (PI * (n as f64 + 0.5) / N as f64).sin().powi(2))
+        .collect();
+    x.chunks_exact(N)
+        .map(|block| {
+            let mut re: Vec<f64> = block.iter().zip(&window).map(|(x, w)| x * w).collect();
+            let mut im = vec![0.0; N];
+            fft(&mut re, &mut im);
+            bands
+                .iter()
+                .map(|&(lo, hi)| {
+                    let line = |hz: f64| (hz * N as f64 / f64::from(fs)) as usize;
+                    let e: f64 = (line(lo)..line(hi))
+                        .map(|k| re[k] * re[k] + im[k] * im[k])
+                        .sum();
+                    10.0 * (e + 1e-9).log10()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The bands, in Hz, of the SBR range of `bands` at `fs`, split in three
+/// of about equal width, a subband in from each edge.
+fn sbr_bands(bands: &BandTables, fs: u32) -> Vec<(f64, f64)> {
+    let subband = f64::from(fs) / 128.0;
+    let (lo, hi) = (
+        (bands.kx() + 1) as f64 * subband,
+        (bands.kx() + bands.m() - 1) as f64 * subband,
+    );
+    let step = (hi - lo) / 3.0;
+    (0..3)
+        .map(|i| (lo + i as f64 * step, lo + (i + 1) as f64 * step))
+        .collect()
+}
+
+/// Checks a decoded channel against the original: the input [`DELAY`]
+/// late; and, in each band of the SBR range, in the blocks where the
+/// original is within 40 dB of its loudest, the energies at the original's
+/// level within 2.5 dB on average, and following it, the differences
+/// spread by less than 2 dB about that average.
+fn check_channel(original: &[f64], decoded: &[f64], fs: u32, bands: &BandTables, what: &str) {
+    assert_eq!(
+        lag(original, decoded, DELAY + 200),
+        DELAY,
+        "{what}: the delay"
+    );
+    let decoded = &decoded[DELAY..DELAY + original.len()];
+    let edges = sbr_bands(bands, fs);
+    let (o, d) = (
+        band_energies(original, fs, &edges),
+        band_energies(decoded, fs, &edges),
+    );
+    for b in 0..edges.len() {
+        let loudest = o.iter().map(|e| e[b]).fold(f64::MIN, f64::max);
+        let errors: Vec<f64> = (o.iter().zip(&d))
+            .filter(|(o, _)| o[b] > loudest - 40.0)
+            .map(|(o, d)| d[b] - o[b])
+            .collect();
+        let n = errors.len() as f64;
+        let mean = errors.iter().sum::<f64>() / n;
+        let spread = (errors.iter().map(|e| (e - mean).powi(2)).sum::<f64>() / n).sqrt();
+        assert!(
+            mean.abs() < 2.5 && spread < 2.0,
+            "{what}: band {:?} Hz off by {mean:.2} dB on average, spread by {spread:.2} dB",
+            edges[b]
+        );
+    }
+}
+
+/// The cases: each SBR sampling frequency, mono and stereo, with the
+/// core's bitrate.
+fn cases() -> Vec<(u32, usize, u32)> {
+    let mut cases = Vec::new();
+    for fs in [32_000, 44_100, 48_000] {
+        cases.push((fs, 1, 24_000));
+        cases.push((fs, 2, 48_000));
+    }
+    cases
+}
+
+/// A stream and what it was encoded from.
+struct Encoded {
+    fs: u32,
+    input: Vec<Vec<f64>>,
+    bands: BandTables,
+    stream: Vec<u8>,
+}
+
+/// Streams of every case, the input given in full, then one sample later,
+/// so that it starts on an odd sample too.
+fn streams() -> Vec<Encoded> {
+    let mut streams = Vec::new();
+    for (fs, channels, bits) in cases() {
+        let (header, bands) = header(fs, 0.12 * f64::from(fs));
+        for late in [0, 1] {
+            let input: Vec<Vec<f64>> = (0..channels)
+                .map(|c| {
+                    let mut x = vec![0.0; late];
+                    x.extend(signal(fs, 2.0, 1 + c as u32, 2000 * c));
+                    x
+                })
+                .collect();
+            let stream = encode(&input, fs, bits, header);
+            let bands = bands.clone();
+            streams.push(Encoded {
+                fs,
+                input,
+                bands,
+                stream,
+            });
+        }
+    }
+    streams
+}
+
+/// Checks a decoder's output of every stream.
+fn decodes(decode: fn(&[u8]) -> (Decoded, u32, usize), name: &str) {
+    for Encoded {
+        fs,
+        input,
+        bands,
+        stream,
+    } in streams()
+    {
+        let (decoded, rate, channels) = decode(&stream);
+        let what = format!("{name}, {fs} Hz, {} channels", input.len());
+        assert_eq!(decoded.diagnostics, "", "{what}");
+        assert_eq!(rate, fs, "{what}: the sampling frequency");
+        let frames = frames(&stream).len();
+        assert_eq!(
+            decoded.samples.len(),
+            channels * 2 * FRAME_SAMPLES * frames,
+            "{what}"
+        );
+        for (c, original) in input.iter().enumerate() {
+            let decoded = channel(&decoded.samples, channels, c);
+            check_channel(
+                original,
+                &decoded,
+                fs,
+                &bands,
+                &format!("{what}, channel {c}"),
+            );
+        }
+        if input.len() == 1 && channels == 2 {
+            // A mono stream decoded to two channels: the same in both.
+            let (left, right) = (
+                channel(&decoded.samples, 2, 0),
+                channel(&decoded.samples, 2, 1),
+            );
+            assert_eq!(left, right, "{what}");
+        }
+    }
+}
+
+fn ffmpeg_decode(stream: &[u8]) -> (Decoded, u32, usize) {
+    let (info, _) = ffmpeg::probe_aac(stream);
+    (ffmpeg::decode_aac(stream), info.sample_rate, info.channels)
+}
+
+fn faad_decode(stream: &[u8]) -> (Decoded, u32, usize) {
+    let channels = adts_frame(stream).channel_configuration as usize;
+    (
+        faad::decode_aac(stream),
+        faad::sample_rate(stream),
+        channels,
+    )
+}
+
+#[test]
+fn ffmpeg_decodes_sbr_at_twice_the_core_rate_in_time() {
+    decodes(ffmpeg_decode, "ffmpeg");
+}
+
+#[test]
+fn faad_decodes_sbr_at_twice_the_core_rate_in_time() {
+    decodes(faad_decode, "faad");
+}
+
+/// A stereo stream with payloads of 15 bytes or more, whose fill
+/// elements' length takes `esc_count`, decodes as the others do.
+#[test]
+fn ffmpeg_and_faad_read_the_escaped_length_of_sbr_payloads() {
+    let fs = 44_100;
+    let (header, bands) = header(fs, 0.12 * f64::from(fs));
+    // Channels whose bursts differ in time, which coupling does not pay
+    // for.
+    let input = vec![signal(fs, 2.0, 1, 0), signal(fs, 2.0, 2, 4410)];
+    let stream = encode(&input, fs, 64_000, header);
+    let escaped = frames(&stream)
+        .iter()
+        .filter(|frame| {
+            let block = raw_data_block(adts_frame(frame).raw_data_block, core(fs));
+            block.fills[0].payload.len() >= 15
+        })
+        .count();
+    assert!(
+        escaped > 10,
+        "{escaped} frames with payloads of 15 bytes or more"
+    );
+    for (name, decode) in [
+        ("ffmpeg", ffmpeg_decode as fn(&[u8]) -> _),
+        ("faad", faad_decode),
+    ] {
+        let (decoded, _, channels) = decode(&stream);
+        assert_eq!(decoded.diagnostics, "", "{name}");
+        for (c, original) in input.iter().enumerate() {
+            let decoded = channel(&decoded.samples, channels, c);
+            check_channel(
+                original,
+                &decoded,
+                fs,
+                &bands,
+                &format!("{name}, channel {c}"),
+            );
+        }
+    }
+}

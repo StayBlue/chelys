@@ -8,6 +8,8 @@
 mod element;
 mod frame;
 
+use std::collections::VecDeque;
+
 use super::DELAY;
 use super::adts::{self, Flags};
 use super::audio_specific_config::audio_specific_config;
@@ -20,6 +22,7 @@ use super::rate::{self, Control};
 use super::raw_data_block;
 use super::raw_data_block::data_stream::{self, DataStreamQueue};
 use super::raw_data_block::element::CodedElement;
+use super::raw_data_block::fill::SbrFill;
 use super::reservoir::{self, BitReservoir};
 use super::sampling_frequency::SamplingFrequency;
 use super::stereo::intensity;
@@ -571,6 +574,9 @@ pub struct StreamEncoder {
     shortest_short_frame_bits: u32,
     /// The bytes queued for the frames' data streams.
     data: DataStreamQueue,
+    /// The SBR payload of each element of each frame to be coded, queued
+    /// (see [`Self::push_sbr`]).
+    sbr: VecDeque<Vec<Option<SbrFill>>>,
     /// The samples each channel was given.
     samples: u64,
     frames: u64,
@@ -625,6 +631,7 @@ impl StreamEncoder {
             block_switching: true,
             shortest_short_frame_bits: config.shortest_short_frame_bits(),
             data: DataStreamQueue::default(),
+            sbr: VecDeque::new(),
             samples: 0,
             frames: 0,
             mean_need: frame::MeanNeed::default(),
@@ -652,6 +659,25 @@ impl StreamEncoder {
     /// Queues `bytes` for the data streams of the frames coded from now on.
     pub fn push_data_stream(&mut self, bytes: &[u8]) {
         self.data.push(bytes);
+    }
+
+    /// Queues the SBR payloads of the next frame not yet queued, one for
+    /// each element where it has one, to be written after its element and
+    /// to take bits from the frame's audio, as data streams do. A frame
+    /// coded with none queued has none.
+    pub fn push_sbr(&mut self, payloads: Vec<Option<SbrFill>>) {
+        self.sbr.push_back(payloads);
+    }
+
+    /// The encoder, but coding no line of a long window from `lines` up,
+    /// nor of a short window from `lines / 8` up, in any element but a low
+    /// frequency enhancement channel, as for the AAC core of SBR, whose
+    /// decoder replaces the band above them.
+    pub fn with_line_limit(mut self, lines: usize) -> Self {
+        for element in &mut self.elements {
+            element.limit_lines(lines);
+        }
+        self
     }
 
     /// The bytes queued that no frame has carried yet.
@@ -842,7 +868,8 @@ impl StreamEncoder {
             element.look_ahead(start + FRAME_SAMPLES, self.block_switching);
         }
         let data = self.data.take_next_frame();
-        let data_bits = data_stream::bits(data.len());
+        let sbr = self.sbr.pop_front().unwrap_or_default();
+        let data_bits = data_stream::bits(data.len()) + raw_data_block::sbr_bits(&sbr);
         let afford_short = self.affords_short(data_bits);
         let noise_factor = self.rate.noise_factor();
         for element in &mut self.elements {
@@ -870,7 +897,7 @@ impl StreamEncoder {
                 }
             }
         }
-        frame::write(&self.config, &mut self.rate, &elements, &data, out);
+        frame::write(&self.config, &mut self.rate, &elements, &sbr, &data, out);
         self.frames += 1;
     }
 
