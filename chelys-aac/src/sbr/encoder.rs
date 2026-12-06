@@ -595,6 +595,13 @@ fn estimate(
 /// no envelope `lA` (Table 4.195), after a frame of none, so that the
 /// decoder adds each sinusoid from the frame's start, and noise in every
 /// envelope.
+//
+// Settled by decoding with ffmpeg and FAAD2 (black box): a tone at the
+// middle of a band of 3 subbands or more, sent as a sinusoid, decodes at
+// its level, within 1.5 dB, its band's energy raised by what the boost
+// lacks, and 3.1 dB low unraised;
+// `ffmpeg_and_faad_decode_a_missing_tone_at_its_level` in
+// `chelys-conformance`'s `aac_sbr`.
 fn with_sinusoids(
     mut energies: Vec<Vec<f64>>,
     grid: &Grid,
