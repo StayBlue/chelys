@@ -35,6 +35,8 @@
 //!   raised further with the width of its critical band (see
 //!   [`BAND_EXPONENT`]), and above 11 kHz in long blocks further still
 //!   (see [`TREBLE_HZ`]).
+//! - In long blocks, the noise of a steady peak's partition is held
+//!   further below its largest line (see [`STEADY_PEAK_DB`]).
 //! - Nothing past step 13 is taken: the threshold of each partition is
 //!   shared evenly among its lines, and becomes the noise each line of the
 //!   block's spectrum may take, as noise at the scale of the spectrum
@@ -49,7 +51,9 @@
 
 pub mod partitions;
 
+use std::collections::VecDeque;
 use std::f64::consts::PI;
+use std::ops::Range;
 
 use chelys_core::__private::fft::{Complex, RealFft};
 use chelys_core::__private::psychoacoustic::spreading_function;
@@ -382,6 +386,69 @@ pub fn treble_weight(coupled: bool, scarcity: f64) -> f64 {
     }
 }
 
+/// How far below the energy of its largest line, in dB, the noise of each
+/// line of a steady peak's partition is held in a long block, at a noise
+/// offset of 0 dB, which scales it as it scales the threshold: a partition
+/// of the long FFT whose largest line is the largest of those within
+/// [`STEADY_BARK`] of it, and whose band, the partitions within
+/// [`STEADY_BARK`] of it, has been steady over the last [`STEADY_BLOCKS`]
+/// long blocks (see [`STEADY_DB`]). No line is held below
+/// [`absolute_noise`], and a peak this far below which lies less than that
+/// is left as the model allows it.
+///
+/// chelys's own design, a deliberate departure from the model's threshold,
+/// which lets the noise of a tonal partition lie [`TMN`] below its spread
+/// energy. A steady tone's level does not change, and its noise, heard
+/// within the tone's own critical band as a wavering of its level, is
+/// heard more than the noise of music, whose levels change: on a steady
+/// 1 kHz tone at -6 dBFS in one channel, coded at a noise offset of -5 dB,
+/// the floor about the tone allowed noise some 45 dB below its line, and
+/// the tone decoded at a level that wavered from one block to the next by
+/// 0.11 dB (standard deviation), whose PEAQ (GstPEAQ 0.6.1, black box)
+/// `AvgModDiff2B` was 584 and grade -1.03; held as this holds it, 66 and
+/// -0.19, for 5% more bits.
+///
+/// Graded with PEAQ on 12 synthetic clips of 10 s at 44.1 kHz, of
+/// 16-bit samples, steady and gliding tones, a tone with vibrato, a quiet
+/// tone and chords, 9 in stereo and 3 in one channel, coded at noise
+/// offsets of -8 to 1 dB and interpolated to the size of each at -5 dB,
+/// the clips graded -0.522 on average without it, and -0.286 with it,
+/// -0.317 held 40 dB and -0.356 held 60 dB below (each clip's grade fitted
+/// in a straight line over the logarithm of its size about that size).
+/// With the energy of groups at the rounding noise of 16-bit PCM no longer
+/// kept (see the encoder's `energy::QUIET_GROUP`), -0.159. Music is coded
+/// almost as before: the 51 tracks of the tuning set at 44.1 kHz in stereo,
+/// with both, took 0.01 to 0.02% more bits at quality levels 46, 63 and
+/// 77, and graded -0.859, -0.417 and -0.164, against -0.859, -0.417 and
+/// -0.165; at level 100 and at mean and constant rates of 192 kbit/s,
+/// within 0.0003 of before.
+const STEADY_PEAK_DB: f64 = 50.0;
+
+/// The half-width in Bark of the band about each partition of a long
+/// block among which a steady peak is the largest, and over which its
+/// steadiness is measured (see [`STEADY_PEAK_DB`]).
+const STEADY_BARK: f64 = 0.5;
+
+/// The long blocks before each over which a band's steadiness is measured
+/// (see [`STEADY_DB`]), about 190 ms at 44.1 kHz.
+const STEADY_BLOCKS: usize = 8;
+
+/// The most by which, in dB, the energy of a band (see [`STEADY_BARK`]) may
+/// range over the last [`STEADY_BLOCKS`] long blocks and this one for its
+/// peak to be held fully as [`STEADY_PEAK_DB`] holds it; from it to
+/// [`UNSTEADY_DB`], the peak is held less far below its line, in dB in a
+/// straight line, and not at all from there.
+///
+/// Music is seldom so steady: with this and [`UNSTEADY_DB`] at 0.5 and 1.5
+/// dB over 4 blocks, 15 s of three clips of the tuning set took 1.3 to
+/// 4.4% more bits, and 4.8 to 39% with them at 1 and 3 dB; as they are,
+/// at most 0.004%.
+const STEADY_DB: f64 = 0.3;
+
+/// The range of a band's energy at and above which its peak is not held
+/// (see [`STEADY_DB`]).
+const UNSTEADY_DB: f64 = 1.0;
+
 /// How far, in dB, the threshold in quiet is lowered below the tables'.
 ///
 /// The tables put it relative to an LSB of 16-bit PCM (ISO/IEC 13818-7,
@@ -441,7 +508,7 @@ fn noise_scale(n: usize) -> f64 {
 /// the decoder's scale of the spectrum: that of the rounding of 16-bit PCM,
 /// white noise of power `1 / (12 * 32768^2)`, some 101 dB below full scale,
 /// whose power in each line of the block is `4 / n` times its own.
-fn absolute_noise(n: usize) -> f64 {
+pub fn absolute_noise(n: usize) -> f64 {
     4.0 / n as f64 / (12.0 * 32768.0 * 32768.0)
 }
 
@@ -499,6 +566,8 @@ struct FftTables {
     /// takes (see [`band_weights`]).
     widths: Vec<f64>,
     trebles: Vec<f64>,
+    /// The partitions within [`STEADY_BARK`] of each.
+    bands: Vec<Range<usize>>,
     /// The samples of the FFT, and of its block.
     samples: usize,
 }
@@ -518,10 +587,19 @@ impl FftTables {
             .collect();
         let samples = 2 * fft.lines();
         let (widths, trebles) = band_weights(&partitions, f64::from(sample_rate) / samples as f64);
+        let bands = (partitions.iter())
+            .map(|p| {
+                let within = |q: &Partition| (q.bval - p.bval).abs() <= STEADY_BARK;
+                let start = partitions.iter().position(within).expect("its own");
+                let end = start + partitions[start..].iter().take_while(|q| within(q)).count();
+                start..end
+            })
+            .collect();
         Self {
             quiet: quiet(&partitions, quiet_reference(samples)),
             widths,
             trebles,
+            bands,
             partitions,
             spreading,
             rnorm,
@@ -748,6 +826,11 @@ pub struct Analysis {
     /// The threshold of each partition of the long block, an energy of its
     /// FFT (steps 5 to 11).
     pub long: Vec<f64>,
+    /// The energy of the largest line of the long FFT in each of its
+    /// partitions, and how steady each partition's band has been, from 0
+    /// to 1 (see [`STEADY_DB`]).
+    pub long_peaks: Vec<f64>,
+    pub steadiness: Vec<f64>,
     /// The threshold of each partition of each short block, in their
     /// order.
     pub short: Vec<Vec<f64>>,
@@ -765,6 +848,8 @@ impl Default for Analysis {
     fn default() -> Self {
         Self {
             long: Vec::new(),
+            long_peaks: Vec::new(),
+            steadiness: Vec::new(),
             short: vec![Vec::new(); SHORT_BLOCKS],
             entropy_rise: f64::NEG_INFINITY,
             entropy_step: f64::NEG_INFINITY,
@@ -795,12 +880,41 @@ impl Analysis {
         tables
             .long
             .noise(&self.long, factor, treble_weight, &mut out.long);
+        self.hold_steady_peaks(&tables.long, factor, &mut out.long);
         for (thresholds, noise) in self.short.iter().zip(&mut out.short) {
             tables.short.noise(thresholds, factor, 1.0, noise);
             for (j, noise) in noise.iter_mut().enumerate() {
                 let lines = &out.long[j * SHORT_BLOCKS..(j + 1) * SHORT_BLOCKS];
                 let least = lines.iter().copied().fold(f64::INFINITY, f64::min);
                 *noise = noise.min(least * SHORT_BLOCKS as f64 * SHORT_NOISE_ABOVE_LONG);
+            }
+        }
+    }
+
+    /// Holds the noise `noise` of the lines of each steady peak's partition
+    /// of the long block within [`STEADY_PEAK_DB`] of its largest line, as
+    /// scaled by the allowance's `factor`.
+    fn hold_steady_peaks(&self, tables: &FftTables, factor: f64, noise: &mut [f64]) {
+        let scale = noise_scale(tables.samples);
+        let least = absolute_noise(tables.samples);
+        let (peaks, steadiness) = (&self.long_peaks, &self.steadiness);
+        if steadiness.is_empty() {
+            return;
+        }
+        for (b, p) in tables.partitions.iter().enumerate() {
+            let (peak, steady) = (peaks[b], steadiness[b]);
+            if steady == 0.0 || peaks[tables.bands[b].clone()].iter().any(|&e| e > peak) {
+                continue;
+            }
+            // The peak's line as noise at the scale of the spectrum, at
+            // the allowance.
+            let line = peak * scale * factor;
+            if line * 10f64.powf(-STEADY_PEAK_DB / 10.0) < least {
+                continue;
+            }
+            let held = (line * 10f64.powf(-STEADY_PEAK_DB * steady / 10.0)).max(least);
+            for noise in &mut noise[p.lines.clone()] {
+                *noise = noise.min(held);
             }
         }
     }
@@ -955,6 +1069,12 @@ pub struct Model {
     c: Vec<f64>,
     short_c: Vec<Vec<f64>>,
     short_c_min: Vec<f64>,
+    /// The energy of each partition's band (see [`STEADY_BARK`]) in the
+    /// last long blocks, up to [`STEADY_BLOCKS`] and this one, the earliest
+    /// first.
+    bands: VecDeque<Vec<f64>>,
+    least_band: Vec<f64>,
+    most_band: Vec<f64>,
 }
 
 impl Model {
@@ -978,6 +1098,9 @@ impl Model {
             c: vec![0.0; LINES],
             short_c: vec![vec![0.0; SHORT_LINES + 1]; SHORT_BLOCKS],
             short_c_min: vec![0.0; SHORT_LINES + 1],
+            bands: VecDeque::with_capacity(STEADY_BLOCKS + 1),
+            least_band: Vec::new(),
+            most_band: Vec::new(),
         }
     }
 
@@ -1045,6 +1168,7 @@ impl Model {
         // Steps 5 to 11.
         self.long
             .threshold(&tables.long, &self.energy, &self.c, RPELEV, &mut out.long);
+        self.steady_peaks(&tables.long, out);
 
         // Steps 5 to 12 for each short block.
         let mut entropies = [0.0; SHORT_BLOCKS];
@@ -1085,6 +1209,62 @@ impl Model {
             recent[SHORT_BLOCKS] = entropy;
         }
         self.recent_entropies = Some(recent);
+    }
+
+    /// The largest line of each partition of the long FFT, and the
+    /// steadiness of each partition's band, into `out` (see
+    /// [`STEADY_PEAK_DB`]), from the energies of the long block just
+    /// analyzed.
+    fn steady_peaks(&mut self, tables: &FftTables, out: &mut Analysis) {
+        out.long_peaks.clear();
+        out.long_peaks.extend(tables.partitions.iter().map(|p| {
+            let mut peak = 0.0;
+            for &e in &self.energy[p.lines.clone()] {
+                if e > peak {
+                    peak = e;
+                }
+            }
+            peak
+        }));
+        let mut bands = if self.bands.len() > STEADY_BLOCKS {
+            self.bands.pop_front().expect("a block")
+        } else {
+            Vec::with_capacity(tables.bands.len())
+        };
+        let e = &self.long.e;
+        bands.clear();
+        bands.extend(
+            tables
+                .bands
+                .iter()
+                .map(|band| e[band.clone()].iter().sum::<f64>()),
+        );
+        self.bands.push_back(bands);
+        out.steadiness.clear();
+        if self.bands.len() <= STEADY_BLOCKS {
+            out.steadiness.resize(tables.partitions.len(), 0.0);
+            return;
+        }
+        // The least and the most of each band's energy over the blocks.
+        let (least, most) = (&mut self.least_band, &mut self.most_band);
+        least.clone_from(&self.bands[0]);
+        most.clone_from(&self.bands[0]);
+        for bands in self.bands.iter().skip(1) {
+            for ((l, m), &e) in least.iter_mut().zip(most.iter_mut()).zip(bands) {
+                *l = if e < *l { e } else { *l };
+                *m = if e > *m { e } else { *m };
+            }
+        }
+        out.steadiness
+            .extend(least.iter().zip(most.iter()).map(|(&least, &most)| {
+                // Past UNSTEADY_DB by a margin, whatever the rounding of the
+                // logarithm.
+                if least <= 0.0 || most > least * 1.3 {
+                    return 0.0;
+                }
+                let range_db = 10.0 * (most / least).log10();
+                ((UNSTEADY_DB - range_db) / (UNSTEADY_DB - STEADY_DB)).clamp(0.0, 1.0)
+            }));
     }
 }
 
@@ -1319,6 +1499,40 @@ mod tests {
             tone_db < noise_db - 8.0,
             "{tone_db:.1} against {noise_db:.1} dB"
         );
+    }
+
+    /// The noise of the lines of a steady tone's partition is held
+    /// `STEADY_PEAK_DB` below its line once its band has been steady over
+    /// `STEADY_BLOCKS` blocks, and not before, nor where its level wavers.
+    #[test]
+    fn a_steady_tones_peak_is_held_below_its_line() {
+        let tables = Tables::new(44_100);
+        let line = 46;
+        let f = (line as f64 + 0.25) / BLOCK as f64;
+        let tone = |wavering_db: f64| {
+            move |t: usize| {
+                let t = t as f64;
+                let level = 10f64.powf(wavering_db / 20.0 * (2.0 * PI * 3.0 * t / 44_100.0).sin());
+                0.5 * level * (2.0 * PI * f * t).sin()
+            }
+        };
+        let partitions = &tables.long.partitions;
+        let b = partitions
+            .iter()
+            .position(|p| p.lines.contains(&line))
+            .unwrap();
+        let held = |analysis: &Analysis| {
+            let peak = analysis.long_peaks[b] * noise_scale(BLOCK);
+            let held = peak * 10f64.powf(-STEADY_PEAK_DB / 10.0);
+            noise(analysis).long[partitions[b].lines.clone()]
+                .iter()
+                .all(|&n| n <= held * 1.000_001)
+        };
+        let steady = analyses(44_100, tone(0.0), STEADY_BLOCKS + 3);
+        assert!(!held(&steady[STEADY_BLOCKS - 1]));
+        assert!(held(&steady[STEADY_BLOCKS]));
+        assert!(held(&steady[STEADY_BLOCKS + 2]));
+        assert!(!held(&analyze(44_100, tone(2.0), STEADY_BLOCKS + 3)));
     }
 
     /// Two steady partials closer than a line of the short FFTs, below

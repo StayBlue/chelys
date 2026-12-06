@@ -18,6 +18,8 @@
 //! measured as the difference between the two, but brings back energy
 //! where it was.
 
+use super::psychoacoustic::absolute_noise;
+
 /// The lines of a channel in a group whose energy is kept: as many as a
 /// partition of the residue holds where channels are coded each on its
 /// own. Where a stereo pair is coupled, a partition holds half as many of
@@ -40,6 +42,33 @@ pub const GROUP: usize = super::residue::PARTITION_SIZE;
 /// weighted as the model weighs it, the streams graded -0.534 against
 /// -0.542 with none kept.
 pub const KEPT_SHARE: f64 = 0.5;
+
+/// How many times the rounding noise of 16-bit PCM over its lines a
+/// group's energy is to exceed for [`keep`] to keep it (see the
+/// psychoacoustic model's `absolute_noise`): 4, 6 dB.
+///
+/// The model allows no line less noise than that rounding makes, and where
+/// it would allow less, as away from a tone in quiet, the floor lies at
+/// that noise, and so does the rounding noise of an input of 16-bit
+/// samples: about one line in 12 of such a group rounds to 1, and a group
+/// of 16 none of whose lines does keeps one. Nearly every group of the
+/// input's rounding noise below [`TOP_HZ`] is coded so, each for some 10
+/// bits, a hole at the level of that noise being kept as any other. On
+/// a steady tone or a chord of 16-bit samples, that was most of the
+/// residue's bits: in one channel at a noise offset of -5 dB, 43 of the 64
+/// partitions of a long block of a 1 kHz tone at -6 dBFS held no value but
+/// 0 and +-1. Kept only above this, a stereo chord and a pair of gliding
+/// tones took 27% fewer bits, the tone 9%, and the music of 12 clips of
+/// the tuning set none fewer.
+///
+/// Graded with PEAQ (GstPEAQ 0.6.1, black box) on the synthetic clips of
+/// the psychoacoustic model's `STEADY_PEAK_DB`, interpolated to the same
+/// size of each, the clips graded -0.286 on average with every group
+/// kept, and -0.159 with this, and -0.165 with 2; without the steady peaks
+/// held, -0.522 and -0.195. The tone at -46 dBFS, nearly all of whose
+/// groups lie at that noise, graded alike at the sizes it reached either
+/// way. Music graded alike (see the model's `STEADY_PEAK_DB`).
+pub const QUIET_GROUP: f64 = 4.0;
 
 /// The least line, in steps of the floor, that is coded as 1 rather than 0:
 /// a line lower still would make more noise than its energy.
@@ -168,11 +197,13 @@ pub struct Protected<'a> {
 }
 
 /// Keeps the energy of the first `kept` lines of `residue`, the lines
-/// `spectrum` quantized to the floor `curve`: in each group of [`GROUP`]
-/// lines, while the group decodes with less than [`KEPT_SHARE`] of the
-/// energy of its lines, the largest of its lines coded as 0 against its
-/// step, if it is at least [`LEAST_STEPS`] of a step, is coded as 1, signed
-/// as the line.
+/// `spectrum` of a block of twice as many samples quantized to the floor
+/// `curve`: in each group of [`GROUP`] lines whose energy is more than
+/// [`QUIET_GROUP`] times the rounding noise of 16-bit PCM over its lines,
+/// while the group decodes with less than [`KEPT_SHARE`] of the energy of
+/// its lines, the largest of its lines coded as 0 against its step, if it
+/// is at least [`LEAST_STEPS`] of a step, is coded as 1, signed as the
+/// line.
 ///
 /// A line of the `protected` lines is coded so only where its band, the
 /// protected lines of its partition, stays within the noise it is allowed,
@@ -192,6 +223,7 @@ pub fn keep(
     other: Option<&[i32]>,
 ) {
     let kept = kept.min(residue.len());
+    let quiet = QUIET_GROUP * absolute_noise(2 * residue.len());
     let noise = |k: usize, v: i32| (spectrum[k] - f64::from(curve[k]) * f64::from(v)).powi(2);
     // The noise each partition's protected lines may yet take.
     let protected_lines = protected.lines.min(residue.len());
@@ -205,6 +237,9 @@ pub fn keep(
     for start in (0..kept).step_by(GROUP) {
         let group = start..(start + GROUP).min(kept);
         let energy: f64 = spectrum[group.clone()].iter().map(|x| x * x).sum();
+        if energy <= quiet * group.len() as f64 {
+            continue;
+        }
         let mut decoded: f64 = (group.clone())
             .map(|k| (f64::from(residue[k]) * f64::from(curve[k])).powi(2))
             .sum();
@@ -384,6 +419,28 @@ mod tests {
         assert_eq!(residue[..GROUP], before[..GROUP]);
         assert!(residue[GROUP..2 * GROUP].iter().any(|&v| v != 0));
         assert!(residue[2 * GROUP..].iter().all(|&v| v == 0));
+    }
+
+    /// A group whose energy lies at the rounding noise of 16-bit PCM, where
+    /// the floor lies where the model allows less, is not kept, and one a
+    /// little louder is.
+    #[test]
+    fn a_group_at_the_rounding_noise_of_16_bit_pcm_is_not_kept() {
+        let lines = 1024;
+        let least = absolute_noise(2 * lines);
+        let curve = vec![(12.0 * least).sqrt() as f32; lines];
+        for (gain, kept) in [(0.95, false), (1.05, true)] {
+            // Each line's power `gain` times the most of a group not kept.
+            let level = (gain * QUIET_GROUP * least).sqrt();
+            let spectrum: Vec<f64> = (0..lines)
+                .map(|k| if k % 2 == 0 { level } else { -level })
+                .collect();
+            let mut residue = vec![0; lines];
+            keep(&mut residue, &spectrum, &curve, NONE, lines, None);
+            for group in residue.chunks(GROUP) {
+                assert_eq!(group.iter().any(|&v| v != 0), kept, "{gain}");
+            }
+        }
     }
 
     #[test]

@@ -109,6 +109,38 @@ fn ffmpeg_decodes_a_tone_at_its_level_and_phase() {
     assert!(snr(&pcm, &decoded, middle.start, 1) > 15.0);
 }
 
+/// ffmpeg decodes a steady tone at a steady level: where the model would
+/// allow its noise near enough to make its level waver from one block to
+/// the next, the encoder holds the noise of a steady peak well below it. A
+/// 1 kHz tone at -6 dBFS, of 16-bit samples, coded in one channel at a
+/// noise offset of -5 dB, decodes from its second second on with the level
+/// of each 256 samples within 0.04 dB of the input's, as the standard
+/// deviation of their ratio; held as the model alone would hold it, 0.1 dB.
+#[test]
+fn ffmpeg_decodes_a_steady_tone_at_a_steady_level() {
+    let sample_rate = 44_100;
+    let second = sample_rate as usize;
+    let pcm: Vec<f32> = (0..3 * second)
+        .map(|t| {
+            let x = 0.5 * (TAU * 1000.0 * t as f64 / f64::from(sample_rate)).sin();
+            ((x * 32768.0).round() / 32768.0) as f32
+        })
+        .collect();
+    let rate = Rate::Variable {
+        noise_offset_db: -5.0,
+    };
+    let decoded = round_trip_at(&pcm, sample_rate, 1, rate);
+    let power = |s: &[f32]| s.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+    let ratios_db: Vec<f64> = (second..pcm.len() - second / 2)
+        .step_by(256)
+        .map(|i| 10.0 * (power(&decoded[i..i + 256]) / power(&pcm[i..i + 256])).log10())
+        .collect();
+    let mean = ratios_db.iter().sum::<f64>() / ratios_db.len() as f64;
+    let deviation =
+        (ratios_db.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / ratios_db.len() as f64).sqrt();
+    assert!(deviation < 0.04, "{deviation:.3} dB");
+}
+
 /// ffmpeg decodes each channel, at any sample rate, close to its own
 /// input: a tone of its own in each. ffmpeg gives the channels in its own
 /// order of speakers, not that of clause 4.3.9 above two channels, so each
