@@ -394,7 +394,8 @@ pub fn treble_weight(coupled: bool, scarcity: f64) -> f64 {
 /// [`STEADY_BARK`] of it, has been steady over the last [`STEADY_BLOCKS`]
 /// long blocks (see [`STEADY_DB`]). No line is held below
 /// [`absolute_noise`], and a peak this far below which lies less than that
-/// is left as the model allows it. Short blocks are not held.
+/// at the noise offset [`STEADY_LEAST_OFFSET_DB`] is left as the model
+/// allows it at any offset. Short blocks are not held.
 ///
 /// chelys's own design, a deliberate departure from the model's threshold,
 /// which lets the noise of a tonal partition lie [`TMN`] below its spread
@@ -418,11 +419,27 @@ pub fn treble_weight(coupled: bool, scarcity: f64) -> f64 {
 /// With the energy of groups at the rounding noise of 16-bit PCM no longer
 /// kept (see the encoder's `energy::QUIET_GROUP`), -0.159. Music is coded
 /// almost as before: the 51 tracks of the tuning set at 44.1 kHz in stereo,
-/// with both, took 0.01 to 0.02% more bits at quality levels 46, 63 and
+/// with both, took within 0.01% of the bits at quality levels 46, 63 and
 /// 77, and graded -0.859, -0.417 and -0.164, against -0.859, -0.417 and
 /// -0.165; at level 100 and at mean and constant rates of 192 kbit/s,
-/// within 0.0003 of before.
+/// within 0.0004 of before.
 const STEADY_PEAK_DB: f64 = 50.0;
+
+/// The noise offset, in dB, at which a steady peak is held only if the
+/// level [`STEADY_PEAK_DB`] holds it at lies above [`absolute_noise`], at
+/// every offset alike, so that no line takes less noise at a higher offset:
+/// about that of the highest quality level.
+///
+/// Judged at 0 dB, peaks of quiet steady noise were held at the offsets of
+/// the quality levels, which they had not been: the passages of noise and a
+/// chord 40 dB below full scale of the conformance test of mean rates took
+/// 9% more bits at -7 dB, and the tracks of the tuning set 0.04 to 0.05%
+/// more at levels 46 to 100, for no better grade, and one, or05, 2.4% more
+/// at level 63 and a grade 0.006 lower, and 0.027 lower at a mean rate of
+/// 192 kbit/s. At -10 dB, as it is, those passages took the bits they had,
+/// and the tracks of the tuning set were coded within 0.024% of the bits
+/// and 0.0002 of the grades of before.
+const STEADY_LEAST_OFFSET_DB: f64 = -10.0;
 
 /// The half-width in Bark of the band about each partition of a long
 /// block among which a steady peak is the largest, and over which its
@@ -907,13 +924,14 @@ impl Analysis {
             if steady == 0.0 || peaks[tables.bands[b].clone()].iter().any(|&e| e > peak) {
                 continue;
             }
-            // The peak's line as noise at the scale of the spectrum, at
-            // the allowance.
-            let line = peak * scale * factor;
-            if line * 10f64.powf(-STEADY_PEAK_DB / 10.0) < least {
+            // The peak's line as noise at the scale of the spectrum. Which
+            // peaks are held does not depend on the allowance, so that no
+            // line takes less noise at a higher offset.
+            let line = peak * scale;
+            if line * 10f64.powf((STEADY_LEAST_OFFSET_DB - STEADY_PEAK_DB) / 10.0) < least {
                 continue;
             }
-            let held = (line * 10f64.powf(-STEADY_PEAK_DB * steady / 10.0)).max(least);
+            let held = (line * factor * 10f64.powf(-STEADY_PEAK_DB * steady / 10.0)).max(least);
             for noise in &mut noise[p.lines.clone()] {
                 *noise = noise.min(held);
             }
@@ -1534,6 +1552,33 @@ mod tests {
         assert!(held(&steady[STEADY_BLOCKS]));
         assert!(held(&steady[STEADY_BLOCKS + 2]));
         assert!(!held(&analyze(44_100, tone(2.0), STEADY_BLOCKS + 3)));
+    }
+
+    /// No line of a steady tone, at any level, takes less noise at a
+    /// higher noise offset: which peaks are held does not depend on it.
+    #[test]
+    fn a_steady_peak_takes_no_less_noise_at_a_higher_offset() {
+        let tables = Tables::new(44_100);
+        let f = 46.25 / BLOCK as f64;
+        let (mut low, mut high) = (Noise::default(), Noise::default());
+        for level_db in (40..=100).map(|db| -f64::from(db)) {
+            let amplitude = 10f64.powf(level_db / 20.0);
+            let tone = move |t: usize| amplitude * (2.0 * PI * f * t as f64).sin();
+            let analysis = analyze(44_100, tone, STEADY_BLOCKS + 2);
+            for offset_db in (-60..20).map(|q| f64::from(q) / 4.0) {
+                analysis.noise(&tables, Allowance::new(offset_db, 1.0), &mut low);
+                analysis.noise(&tables, Allowance::new(offset_db + 0.25, 1.0), &mut high);
+                let lines = (low.long.iter().zip(&high.long)).chain(
+                    low.short
+                        .iter()
+                        .zip(&high.short)
+                        .flat_map(|(l, h)| l.iter().zip(h)),
+                );
+                for (l, h) in lines {
+                    assert!(h >= l, "{level_db} dB at {offset_db} dB");
+                }
+            }
+        }
     }
 
     /// The short blocks' noise is not held: it is the same whether the
