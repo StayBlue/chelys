@@ -304,10 +304,23 @@ fn tones(
     from: usize,
     to: usize,
 ) -> (f64, f64) {
-    let kx = bands.kx();
+    let subbands = bands.noise[band]..bands.noise[band + 1];
+    tones_of(channels, bands.kx(), subbands, bw, from, to)
+}
+
+/// The tones of the original and of the generated band, as [`tones`]
+/// gives them, of the subbands `subbands` (from 0, not `kx`).
+fn tones_of(
+    channels: &[ChannelAnalysis],
+    kx: usize,
+    subbands: std::ops::Range<usize>,
+    bw: &[f64],
+    from: usize,
+    to: usize,
+) -> (f64, f64) {
     let (mut original, mut generated) = ((0.0, 0.0), (0.0, 0.0));
     for (channel, &bw) in channels.iter().zip(bw) {
-        for k in bands.noise[band] - kx..bands.noise[band + 1] - kx {
+        for k in subbands.start - kx..subbands.end - kx {
             let (e, r) = channel.original(kx, k, from, to);
             original = (original.0 + e, original.1 + r);
             let (e, r) = prediction_energies(&channel.generated(k, bw, from, to));
@@ -315,6 +328,97 @@ fn tones(
         }
     }
     (tone(original.0, original.1), tone(generated.0, generated.1))
+}
+
+/// The weakest tone, as strong as the noise beside it times the value, of
+/// a band of high resolution of the original that is sent as a sinusoid
+/// to add, and how many times `1 +` that of the generated band `1 +` the
+/// original's must be (see [`missing_tones`]).
+//
+// Graded with PEAQ (black box) on the tuning set of 51 tracks at 44.1 kHz,
+// stereo at 32, 48 and 64 kbit/s and mono at 24 and 32, the sinusoids
+// moved the means by -0.002 to +0.001, every kind of music by 0.006 at
+// most: music rarely has such a tone. Looser limits, (4, 2) and (2, 1.5)
+// for a band that held one, lost up to 0.006; any distance of the tone
+// from the band's middle (see [`MIDDLE_REACH`]) graded as these.
+pub const MISSING_TONE: (f64, f64) = (8.0, 4.0);
+
+/// [`MISSING_TONE`] for a band that the frame before sent a sinusoid in,
+/// lower, so that a tone near the limits is not added and dropped from one
+/// frame to the next.
+pub const HELD_TONE: (f64, f64) = (4.0, 2.0);
+
+/// For each band of high resolution of a channel, whether the original
+/// holds a strong tone over the frame that the band generated with the
+/// chirp factors `bw` misses, so that it is sent as a sinusoid to add;
+/// `held` those the frame before sent.
+///
+/// Spec gap: 4.B.18.5 has the encoder assess "where a strong tonal
+/// component will be missing after the HF generation", in each band of
+/// high resolution, and does not say how. The tones are measured as for
+/// the noise floors (see the module's spec gap), over the band's
+/// subbands; a tone is missing where the original's is at least as strong
+/// as the noise beside it times [`MISSING_TONE`]'s first value and `1 +`
+/// it is its second value times `1 +` the generated band's, or
+/// [`HELD_TONE`]'s where the frame before sent it.
+pub fn missing_tones(
+    channel: &ChannelAnalysis,
+    bw: &[f64],
+    bands: &BandTables,
+    held: &[bool],
+) -> Vec<bool> {
+    let frame = RATE * 16;
+    let kx = bands.kx();
+    let energy: Vec<f64> = (0..bands.m())
+        .map(|k| channel.original(kx, k, 0, frame).0)
+        .collect();
+    (0..bands.n_high())
+        .map(|i| {
+            let (low, high) = (bands.high[i], bands.high[i + 1]);
+            let band = (bands.noise.windows(2))
+                .position(|w| w[0] <= low && low < w[1])
+                .expect("a band of high resolution within a noise band");
+            let (original, generated) = tones_of(
+                std::slice::from_ref(channel),
+                bands.kx(),
+                low..high,
+                &bw[band..=band],
+                0,
+                frame,
+            );
+            let (least, ratio) = if held.get(i) == Some(&true) {
+                HELD_TONE
+            } else {
+                MISSING_TONE
+            };
+            original >= least
+                && 1.0 + original >= ratio * (1.0 + generated)
+                && near_the_middle(&energy, low - kx, high - kx)
+        })
+        .collect()
+}
+
+/// The subbands from the middle of a band of high resolution, where the
+/// decoder adds its sinusoid (4.6.18.7.2), that the original's tone may
+/// lie at to be sent as one.
+const MIDDLE_REACH: usize = 1;
+
+/// Whether the strongest of the subbands `low..high` of `energy` (each
+/// subband's over the frame, from `kx`) is within [`MIDDLE_REACH`] of the
+/// band's middle, and not the edge of a stronger subband outside the
+/// band, whose tone would then be another band's.
+fn near_the_middle(energy: &[f64], low: usize, high: usize) -> bool {
+    let peak = (low..high)
+        .max_by(|&a, &b| energy[a].total_cmp(&energy[b]))
+        .expect("a band of a subband at least");
+    let middle = (low + high) / 2;
+    let beyond = |k: Option<usize>| {
+        k.and_then(|k| energy.get(k))
+            .is_some_and(|&e| e > energy[peak])
+    };
+    peak.abs_diff(middle) <= MIDDLE_REACH
+        && !(peak == low && beyond(low.checked_sub(1)))
+        && !(peak == high - 1 && beyond(Some(high)))
 }
 
 /// The levels of inverse filtering of the noise bands of `channels`, sent
@@ -495,5 +599,46 @@ mod tests {
         let (modes, q) = estimate(&tonal, &tonal, &t);
         assert!(modes.iter().all(|&m| m == 0), "{modes:?}");
         assert!(q.iter().all(|&q| q < 0.1), "{q:?}");
+    }
+
+    /// The bands of high resolution in which a frame whose subbands below
+    /// `kx` are `low` and above it `high` has a tone the patch lacks.
+    fn missing(low: &[f64], high: &[f64], t: &BandTables) -> Vec<bool> {
+        let (low, mut x) = (analyze(low), analyze(high));
+        for (row, low) in x.iter_mut().zip(&low) {
+            row[..t.kx()].copy_from_slice(&low[..t.kx()]);
+        }
+        let frame = &x[20..20 + WINDOW];
+        let channel = ChannelAnalysis::new(frame, t);
+        let state = InverseFiltering::default();
+        let modes = inverse_filtering(std::slice::from_ref(&channel), &[&state], t);
+        missing_tones(&channel, &state.chirps(&modes), t, &[])
+    }
+
+    /// Noise with a tone at the centre of subband `k`.
+    fn noise_and_tone(len: usize, k: usize) -> Vec<f64> {
+        let white = noise(len, 8);
+        (0..len)
+            .map(|n| (TAU * (k as f64 + 0.5) / 128.0 * n as f64).sin() + white[n])
+            .collect()
+    }
+
+    /// A tone at the middle of a band of high resolution, over noise
+    /// patched up from noise, is missing there and only there; noise alone
+    /// misses none; a tone at the edge of a band, two subbands from its
+    /// middle, is not sent, in it or in the band below, which it leaks
+    /// into.
+    #[test]
+    fn a_tone_at_a_bands_middle_that_the_patch_lacks_is_missing() {
+        let t = tables();
+        let len = 64 * 64;
+        let low = noise(len, 7);
+        let band = t.high.iter().position(|&k| k == 39).unwrap();
+        assert_eq!(t.high[band + 1], 43);
+        let flags = missing(&low, &noise_and_tone(len, 41), &t);
+        let expected: Vec<bool> = (0..t.n_high()).map(|i| i == band).collect();
+        assert_eq!(flags, expected);
+        assert!(!missing(&low, &noise(len, 8), &t).contains(&true));
+        assert!(!missing(&low, &noise_and_tone(len, 39), &t).contains(&true));
     }
 }

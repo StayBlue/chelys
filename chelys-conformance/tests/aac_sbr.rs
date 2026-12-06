@@ -492,3 +492,64 @@ fn ffmpeg_and_faad_decode_a_pair_in_steps_of_3_db() {
         }
     }
 }
+
+/// The power spectrum of `x` from sample `from`, of 65536 samples,
+/// windowed.
+fn spectrum(x: &[f64], from: usize) -> Vec<f64> {
+    const N: usize = 1 << 16;
+    let mut re: Vec<f64> = (0..N)
+        .map(|n| x[from + n] * (PI * (n as f64 + 0.5) / N as f64).sin().powi(2))
+        .collect();
+    let mut im = vec![0.0; N];
+    fft(&mut re, &mut im);
+    (0..N / 2).map(|k| re[k] * re[k] + im[k] * im[k]).collect()
+}
+
+/// A steady tone in the SBR range, at the middle of a band of high
+/// resolution, that the patched low band lacks, is sent as a sinusoid
+/// (4.6.18.7.2): it decodes at the centre of that band's middle subband,
+/// at the original's level, and is the strongest component within two
+/// subbands of it.
+#[test]
+fn ffmpeg_and_faad_decode_a_missing_tone_at_its_level() {
+    let fs = 44_100;
+    let (header, bands) = header(fs, 0.12 * f64::from(fs));
+    let band = (0..bands.n_high())
+        .rev()
+        .find(|&i| bands.high[i + 1] - bands.high[i] >= 3)
+        .expect("a band of 3 subbands or more");
+    let middle = (bands.high[band] + bands.high[band + 1]) / 2;
+    let subband = f64::from(fs) / 128.0;
+    let hz = (middle as f64 + 0.5) * subband;
+    let len = 3 * fs as usize;
+    let quiet = noise(len, 6);
+    let input: Vec<f64> = (0..len)
+        .map(|t| {
+            let s = t as f64 / f64::from(fs);
+            0.2 * (TAU * 1000.0 * s).sin() + 0.1 * (TAU * hz * s).sin() + 0.015 * quiet[t]
+        })
+        .collect();
+    let stream = encode(std::slice::from_ref(&input), fs, 32_000, header);
+    let from = fs as usize / 2;
+    let original = spectrum(&input, from);
+    let line = |hz: f64| (hz * 65536.0 / f64::from(fs)).round() as usize;
+    let near = line(hz - 2.0 * subband)..line(hz + 2.0 * subband);
+    let peak = |s: &[f64]| near.clone().max_by(|&a, &b| s[a].total_cmp(&s[b])).unwrap();
+    for (name, decode) in [
+        ("ffmpeg", ffmpeg_decode as fn(&[u8]) -> _),
+        ("faad", faad_decode),
+    ] {
+        let (decoded, _, channels) = decode(&stream);
+        assert_eq!(decoded.diagnostics, "", "{name}");
+        let decoded = channel(&decoded.samples, channels, 0);
+        let s = spectrum(&decoded, DELAY + from);
+        let at = peak(&s);
+        assert!(
+            at.abs_diff(line(hz)) <= 1,
+            "{name}: the peak at line {at}, not {}",
+            line(hz)
+        );
+        let level = 10.0 * (s[at] / original[peak(&original)]).log10();
+        assert!(level.abs() < 1.5, "{name}: the tone {level:.2} dB off");
+    }
+}

@@ -53,9 +53,14 @@ pub fn coupled_energies(
     grid: &Grid,
     bands: &BandTables,
 ) -> [Vec<Vec<f64>>; 2] {
-    let l = energies(left, grid, bands);
-    let r = energies(right, grid, bands);
-    let mean = (l.iter().zip(&r))
+    couple(&energies(left, grid, bands), &energies(right, grid, bands))
+}
+
+/// The energies of a coupled pair, as [`coupled_energies`] gives them,
+/// from each channel's: the mean, and the ratio of the left's to the
+/// right's.
+pub fn couple(l: &[Vec<f64>], r: &[Vec<f64>]) -> [Vec<Vec<f64>>; 2] {
+    let mean = (l.iter().zip(r))
         .map(|(l, r)| l.iter().zip(r).map(|(l, r)| (l + r) / 2.0).collect())
         .collect();
     // Spec gap: 4.B.18.4 adds an epsilon to both sums of the ratio, so
@@ -63,7 +68,7 @@ pub fn coupled_energies(
     // added here to the means, whose ratio is that of the sums: TINY, far
     // below what quantizes above zero, so that silence in both gives a
     // ratio of 1.
-    let ratio = (l.iter().zip(&r))
+    let ratio = (l.iter().zip(r))
         .map(|(l, r)| {
             (l.iter().zip(r))
                 .map(|(l, r)| (l + TINY) / (r + TINY))

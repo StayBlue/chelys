@@ -14,8 +14,8 @@ use super::bitstream::{
     ChannelData, ElementData, Grid, Header, RATE, TIME_SLOTS, write_extension_data,
 };
 use super::envelope::{
-    self, DeltaCoding, coupled_energies, energies, quantize_balance, quantize_level,
-    quantize_noise, quantize_noise_balance, quantize_noise_level, time_reference,
+    self, DeltaCoding, couple, energies, quantize_balance, quantize_level, quantize_noise,
+    quantize_noise_balance, quantize_noise_level, time_reference,
 };
 use super::frequency::BandTables;
 use super::noise::{self, ChannelAnalysis, InverseFiltering, LEAD, WINDOW};
@@ -77,6 +77,9 @@ struct Channel {
     /// The values of the last noise floor, as a decoder holds them.
     noise: Option<Vec<i32>>,
     filtering: InverseFiltering,
+    /// `bs_add_harmonic` of each band of high resolution, as the frame
+    /// before sent them; none where it sent none.
+    harmonics: Vec<bool>,
 }
 
 impl Channel {
@@ -88,6 +91,7 @@ impl Channel {
             envelope: None,
             noise: None,
             filtering: InverseFiltering::default(),
+            harmonics: Vec::new(),
         }
     }
 }
@@ -398,6 +402,11 @@ fn window(history: &VecDeque<[Complex; 64]>, first: i64, start: i64) -> Vec<[Com
 /// next to it. Each channel's grid is chosen from its own energies, which
 /// another channel's would hide; a coupled pair takes that of the more
 /// envelopes (see [`pair`]).
+//
+// Grids of variable borders, an envelope starting at a transient as `lA`,
+// graded lower than these with PEAQ (black box): on the tuning set, -0.001
+// to -0.008 at each rate, the best of their variants -0.002 at stereo 48
+// kbit/s and -0.000 at mono 24.
 fn choose_grid(x: &[[Complex; 64]], bands: &BandTables) -> Grid {
     let (kx, end) = (bands.kx(), bands.kx() + bands.m());
     let quarter = FRAME_SUBBAND_SAMPLES / 4;
@@ -444,6 +453,7 @@ struct ChannelState {
     envelope: (Vec<i32>, bool),
     noise: Vec<i32>,
     modes: Vec<u8>,
+    harmonics: Vec<bool>,
 }
 
 impl ChannelState {
@@ -451,6 +461,7 @@ impl ChannelState {
         channel.envelope = Some(self.envelope);
         channel.noise = Some(self.noise);
         channel.filtering.update(&self.modes);
+        channel.harmonics = self.harmonics;
     }
 }
 
@@ -481,6 +492,7 @@ fn code_channel(
     env_coding: &DeltaCoding,
     noise_coding: &DeltaCoding,
     modes: Vec<u8>,
+    harmonics: Vec<bool>,
 ) -> (ChannelData, ChannelState) {
     let previous_envelope = (channel.envelope.as_ref())
         .filter(|_| continues)
@@ -499,6 +511,7 @@ fn code_channel(
         envelope: (envelopes[last].clone(), grid.freq_res(last)),
         noise: noise[noise.len() - 1].clone(),
         modes: modes.clone(),
+        harmonics: harmonics.clone(),
     };
     (
         ChannelData {
@@ -507,15 +520,7 @@ fn code_channel(
             invf: modes,
             envelopes: sent_env,
             noise: sent_noise,
-            // Spec reading: 4.B.18.5 has the encoder assess which strong
-            // tonal components of the original's high band the HF
-            // generator will miss, and send them as sinusoids to add
-            // (Table 4.79). This encoder does not assess them yet, and
-            // adds none: a deliberate, temporary departure from 4.B.18.5,
-            // until it is implemented. The payload stays valid; such a
-            // component is reconstructed only as far as the patched low
-            // band and the noise floor give it.
-            add_harmonic: None,
+            add_harmonic: harmonics.contains(&true).then_some(harmonics),
         },
         state,
     )
@@ -538,6 +543,105 @@ fn noise_floors(
     )
 }
 
+/// A channel's energies of the envelopes of `grid`, its noise floors and
+/// its sinusoids to add (none where `flat`), the levels `modes` of inverse
+/// filtering applied: the energies of a band with a sinusoid made what
+/// the decoder needs to give the band the original's (see
+/// [`with_sinusoids`]).
+fn estimate(
+    channel: &Channel,
+    analysis: &ChannelAnalysis,
+    x: &[[Complex; 64]],
+    modes: &[u8],
+    grid: &Grid,
+    bands: &BandTables,
+    flat: bool,
+) -> (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<bool>) {
+    let q = noise_floors(analysis, channel, modes, grid, bands);
+    let harmonics = if flat {
+        Vec::new()
+    } else {
+        let bw = channel.filtering.chirps(modes);
+        noise::missing_tones(analysis, &bw, bands, &channel.harmonics)
+    };
+    let e = with_sinusoids(
+        energies(&x[LEAD..], grid, bands),
+        grid,
+        bands,
+        &harmonics,
+        &q,
+    );
+    (e, q, harmonics)
+}
+
+/// `energies`, of the envelopes of `grid`, with those of each band that
+/// holds a sinusoid of `harmonics` raised where the decoder could not give
+/// the band the original's energy from them, `q` the noise floors.
+///
+/// Spec gap: 4.B.18.5 says that "the level of the tonal component is
+/// implicitly coded by the SBR envelope and the noise floor scalefactors",
+/// and not how. In a band of `N` subbands with `s` sinusoids, envelope
+/// `E` and noise floor `Q`, the decoder gives each sinusoid `E / (1 +
+/// Q)`, each subband of the generated band `E * Q / (1 + Q)`, and each
+/// subband without a sinusoid as much noise (4.6.18.7.4 and 4.6.18.7.5):
+/// short of the band's `N * E`, which its
+/// limiter's boost makes up, by a factor of at most [`MAX_BOOST`]. Where
+/// that is not enough, as in a band of more than 2 subbands with `Q`
+/// small, as a missing tone leaves it, the energy sent is raised by what
+/// the boost lacks. The boost is taken as the band's own, though the
+/// decoder computes it over a limiter band, which may hold other bands.
+///
+/// It takes `grid` as `FIXFIX`, as [`choose_grid`] chooses every grid: of
+/// no envelope `lA` (Table 4.195), after a frame of none, so that the
+/// decoder adds each sinusoid from the frame's start, and noise in every
+/// envelope.
+fn with_sinusoids(
+    mut energies: Vec<Vec<f64>>,
+    grid: &Grid,
+    bands: &BandTables,
+    harmonics: &[bool],
+    q: &[Vec<f64>],
+) -> Vec<Vec<f64>> {
+    if !harmonics.contains(&true) {
+        return energies;
+    }
+    let (te, tq) = (grid.borders(), grid.noise_borders());
+    debug_assert!(matches!(grid, Grid::FixFix { .. }), "{grid:?}");
+    // The subband of each sinusoid, the middle of its band
+    // (4.6.18.7.2).
+    let sinusoids: Vec<usize> = (0..bands.n_high())
+        .filter(|&i| harmonics[i])
+        .map(|i| (bands.high[i] + bands.high[i + 1]) / 2)
+        .collect();
+    for (l, envelope) in energies.iter_mut().enumerate() {
+        let floor = (tq.windows(2))
+            .position(|t| t[0] <= te[l] && te[l] < t[1])
+            .expect("an envelope within a noise floor");
+        let table = bands.envelope(grid.freq_res(l));
+        for (band, e) in table.windows(2).zip(envelope.iter_mut()) {
+            let (kl, kh) = (band[0], band[1]);
+            let s = sinusoids.iter().filter(|&&m| kl <= m && m < kh).count();
+            if s == 0 {
+                continue;
+            }
+            let noise_band = (bands.noise.windows(2))
+                .position(|w| w[0] <= kl && kl < w[1])
+                .expect("an envelope band within a noise band");
+            let q = q[floor][noise_band];
+            let (n, s) = ((kh - kl) as f64, s as f64);
+            // The band's energy as the decoder gives it before its boost,
+            // over the original's.
+            let given = (s + (2.0 * n - s) * q) / (n * (1.0 + q));
+            *e *= (1.0 / (given * MAX_BOOST)).max(1.0);
+        }
+    }
+    energies
+}
+
+/// The most the decoder's limiter raises the energy of a limiter band by
+/// to make up what it lost (`GBoost`, 4.6.18.7.5), 1.584893192 squared.
+const MAX_BOOST: f64 = 1.584_893_192 * 1.584_893_192;
+
 /// The payload of a single channel element, its values flat where
 /// `flat` (see [`ElementEncoder::flat_bits`]).
 fn single(
@@ -549,20 +653,21 @@ fn single(
     flat: bool,
 ) -> (ElementData, ChannelState) {
     let amp_res = header.amp_res && !grid.forces_fine_steps();
-    let envelopes: Vec<Vec<i32>> = (energies(&x[LEAD..], grid, bands).iter())
-        .map(|e| {
-            e.iter()
-                .map(|&e| quantize_level(decoder_scale(e), amp_res))
-                .collect()
-        })
-        .collect();
     let analysis = ChannelAnalysis::new(x, bands);
     let modes = noise::inverse_filtering(
         std::slice::from_ref(&analysis),
         &[&channel.filtering],
         bands,
     );
-    let noise: Vec<Vec<i32>> = (noise_floors(&analysis, channel, &modes, grid, bands).iter())
+    let (e, q, harmonics) = estimate(channel, &analysis, x, &modes, grid, bands, flat);
+    let envelopes: Vec<Vec<i32>> = (e.iter())
+        .map(|e| {
+            e.iter()
+                .map(|&e| quantize_level(decoder_scale(e), amp_res))
+                .collect()
+        })
+        .collect();
+    let noise: Vec<Vec<i32>> = (q.iter())
         .map(|q| q.iter().map(|&q| quantize_noise(q)).collect())
         .collect();
     let (envelopes, noise) = if flat {
@@ -580,6 +685,7 @@ fn single(
         &DeltaCoding::envelope(false, amp_res),
         &DeltaCoding::noise(false),
         modes,
+        harmonics,
     );
     (ElementData::Single(grid.clone(), data), state)
 }
@@ -615,7 +721,9 @@ fn pair(
         };
         let amp_res = header.amp_res && !grid.forces_fine_steps();
         let modes = noise::inverse_filtering(&analyses, &states, bands);
-        let [mean, ratio] = coupled_energies(&left[LEAD..], &right[LEAD..], grid, bands);
+        let (el, ql, hl) = estimate(&channels[0], &analyses[0], left, &modes, grid, bands, flat);
+        let (er, qr, hr) = estimate(&channels[1], &analyses[1], right, &modes, grid, bands, flat);
+        let [mean, ratio] = couple(&el, &er);
         let level: Vec<Vec<i32>> = (mean.iter())
             .map(|e| {
                 e.iter()
@@ -626,11 +734,7 @@ fn pair(
         let balance: Vec<Vec<i32>> = (ratio.iter())
             .map(|e| e.iter().map(|&r| quantize_balance(r, amp_res)).collect())
             .collect();
-        let q = [
-            noise_floors(&analyses[0], &channels[0], &modes, grid, bands),
-            noise_floors(&analyses[1], &channels[1], &modes, grid, bands),
-        ];
-        let noise_level: Vec<Vec<i32>> = (q[0].iter().zip(&q[1]))
+        let noise_level: Vec<Vec<i32>> = (ql.iter().zip(&qr))
             .map(|(l, r)| {
                 l.iter()
                     .zip(r)
@@ -638,7 +742,7 @@ fn pair(
                     .collect()
             })
             .collect();
-        let noise_balance: Vec<Vec<i32>> = (q[0].iter().zip(&q[1]))
+        let noise_balance: Vec<Vec<i32>> = (ql.iter().zip(&qr))
             .map(|(l, r)| {
                 l.iter()
                     .zip(r)
@@ -667,6 +771,7 @@ fn pair(
             &DeltaCoding::envelope(false, amp_res),
             &DeltaCoding::noise(false),
             modes.clone(),
+            hl,
         );
         let (mut c1, s1) = code_channel(
             &channels[1],
@@ -678,6 +783,7 @@ fn pair(
             &DeltaCoding::envelope(true, amp_res),
             &DeltaCoding::noise(true),
             modes,
+            hr,
         );
         // The second channel sends no levels of its own.
         c1.invf = Vec::new();
@@ -687,22 +793,22 @@ fn pair(
         let amp_res = header.amp_res && !grids.iter().any(Grid::forces_fine_steps);
         let mut coded = (analyses.iter().zip(channels).zip([left, right]).zip(&grids)).map(
             |(((analysis, channel), x), grid)| {
-                let envelopes: Vec<Vec<i32>> = (energies(&x[LEAD..], grid, bands).iter())
+                let modes = noise::inverse_filtering(
+                    std::slice::from_ref(analysis),
+                    &[&channel.filtering],
+                    bands,
+                );
+                let (e, q, harmonics) = estimate(channel, analysis, x, &modes, grid, bands, flat);
+                let envelopes: Vec<Vec<i32>> = (e.iter())
                     .map(|e| {
                         e.iter()
                             .map(|&e| quantize_level(decoder_scale(e), amp_res))
                             .collect()
                     })
                     .collect();
-                let modes = noise::inverse_filtering(
-                    std::slice::from_ref(analysis),
-                    &[&channel.filtering],
-                    bands,
-                );
-                let noise: Vec<Vec<i32>> = (noise_floors(analysis, channel, &modes, grid, bands)
-                    .iter())
-                .map(|q| q.iter().map(|&q| quantize_noise(q)).collect())
-                .collect();
+                let noise: Vec<Vec<i32>> = (q.iter())
+                    .map(|q| q.iter().map(|&q| quantize_noise(q)).collect())
+                    .collect();
                 let (envelopes, noise) = if flat {
                     (flatten(envelopes, 1), flatten(noise, 1))
                 } else {
@@ -718,6 +824,7 @@ fn pair(
                     &DeltaCoding::envelope(false, amp_res),
                     &DeltaCoding::noise(false),
                     modes,
+                    harmonics,
                 )
             },
         );
@@ -748,4 +855,55 @@ fn agree_on_amp_res(grids: [Grid; 2], header_amp_res: bool) -> [Grid; 2] {
         g => g,
     };
     [two(g0), two(g1)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sbr::frequency::BandParameters;
+
+    fn tables() -> BandTables {
+        BandTables::new(
+            44_100,
+            BandParameters {
+                start_freq: 5,
+                stop_freq: 9,
+                freq_scale: BandParameters::DEFAULT_FREQ_SCALE,
+                alter_scale: BandParameters::DEFAULT_ALTER_SCALE,
+                xover_band: 0,
+                noise_bands: BandParameters::DEFAULT_NOISE_BANDS,
+            },
+        )
+        .unwrap()
+    }
+
+    /// A band of high resolution with a sinusoid keeps its energy where
+    /// the decoder's boost makes up what the sinusoid and the noise floor
+    /// leave short of it, and is raised by what the boost lacks where they
+    /// leave more; bands without one keep theirs.
+    #[test]
+    fn a_band_with_a_sinusoid_is_raised_by_what_the_boost_lacks() {
+        let t = tables();
+        let grid = Grid::FixFix {
+            envelopes: 1,
+            freq_res: true,
+        };
+        let width = |i: usize| (t.high[i + 1] - t.high[i]) as f64;
+        let two = (0..t.n_high()).find(|&i| width(i) == 2.0).unwrap();
+        let four = (0..t.n_high()).find(|&i| width(i) == 4.0).unwrap();
+        let mut harmonics = vec![false; t.n_high()];
+        harmonics[two] = true;
+        harmonics[four] = true;
+        let energies = vec![vec![1.0; t.n_high()]];
+        let raised =
+            |q: f64| with_sinusoids(energies.clone(), &grid, &t, &harmonics, &[vec![q; t.n_q()]]);
+        // Without noise, the sinusoid alone gives 1 / N of the band.
+        let e = raised(0.0);
+        assert_eq!(e[0][two], 1.0);
+        assert!((e[0][four] - 4.0 / MAX_BOOST).abs() < 1e-12);
+        let others: Vec<usize> = (0..t.n_high()).filter(|&i| !harmonics[i]).collect();
+        assert!(others.iter().all(|&i| e[0][i] == 1.0));
+        // With Q = 1, the band of 4 gets (1 + 4 + 3) / 2 of 4: boost enough.
+        assert_eq!(raised(1.0)[0][four], 1.0);
+    }
 }

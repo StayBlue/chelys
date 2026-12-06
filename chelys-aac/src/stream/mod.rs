@@ -62,6 +62,20 @@ pub const FRAME_SAMPLES: usize = 1024;
 /// untested.
 pub const INTENSITY_BITS_PER_SAMPLE: f64 = 0.75;
 
+/// [`INTENSITY_BITS_PER_SAMPLE`] of the AAC core of SBR, whose bits, at the
+/// rates of SBR, are spread over a band of at most half its sampling
+/// frequency, below the subbands that SBR rebuilds.
+///
+/// Spec gap: as for [`INTENSITY_BITS_PER_SAMPLE`]. Graded with SBR (PEAQ,
+/// black box, the limiter off, perceptual noise substitution on), intensity
+/// stereo gained 0.060 and 0.074 in stereo at 48 and 64 kbit/s, 1.09 and
+/// 1.45 bits a sample, on the tuning set of 51 tracks at 44.1 kHz, every
+/// track at 48 kbit/s and 48 at 64, and 0.058 and 0.102 on the 25 held-out
+/// tracks, where [`INTENSITY_BITS_PER_SAMPLE`] would leave it out. The
+/// limit is set at that of [`SBR_NOISE_BITS_PER_SAMPLE`], untested at
+/// higher rates.
+pub const SBR_INTENSITY_BITS_PER_SAMPLE: f64 = 1.5;
+
 /// The most bits for each sample of each channel at which channels are
 /// coded by perceptual noise substitution, where the stream codes them so
 /// (see [`noise_substitution::noise_like`]).
@@ -118,6 +132,12 @@ pub const SBR_NOISE_BITS_PER_SAMPLE: f64 = 1.5;
 /// The most bits for each sample of each channel at which the model takes
 /// the threshold in quiet as printed; above, it takes it as noise has it
 /// (see [`StreamConfig::quiet_threshold`]).
+//
+// Also for the AAC core of SBR: graded as for
+// [`SBR_INTENSITY_BITS_PER_SAMPLE`] on the tuning set, reading the threshold
+// as printed up to 1.5 bits a sample lost 0.031 to 0.125 at stereo 48 and
+// 64 and mono 24 and 32 kbit/s, and reading it as noise has it at stereo
+// 32 kbit/s, 0.73 bits a sample, lost 0.012.
 pub const PRINTED_QUIET_BITS_PER_SAMPLE: f64 = 0.8;
 
 /// What the stream is: what its headers say, its rate and its framing.
@@ -327,7 +347,8 @@ impl StreamConfig {
     /// The lower border frequency above which a pair is coded in intensity
     /// stereo, if it is: Annex C's (see [`intensity::BORDER_HZ`]), where
     /// the stream has at most [`INTENSITY_BITS_PER_SAMPLE`] bits for each
-    /// sample of each channel of the NCC.
+    /// sample of each channel of the NCC, or [`SBR_INTENSITY_BITS_PER_SAMPLE`]
+    /// where it is the AAC core of SBR.
     ///
     /// At a variable or mean rate, the border falls from half the sampling
     /// frequency to Annex C's as the noise offset rises over
@@ -349,8 +370,11 @@ impl StreamConfig {
     /// and -3.084 without, 44 of 51 tracks better with it.
     pub fn intensity_border(&self) -> Option<f64> {
         let Some(noise_offset_db) = self.variable_offset_db() else {
-            return (self.bits_per_sample() <= INTENSITY_BITS_PER_SAMPLE)
-                .then_some(intensity::BORDER_HZ);
+            let limit = match self.sbr_core {
+                true => SBR_INTENSITY_BITS_PER_SAMPLE,
+                false => INTENSITY_BITS_PER_SAMPLE,
+            };
+            return (self.bits_per_sample() <= limit).then_some(intensity::BORDER_HZ);
         };
         let (low, high) = rate::INTENSITY_DB.into_inner();
         let top = f64::from(self.sampling_frequency.hz()) / 2.0;
