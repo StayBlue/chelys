@@ -1,13 +1,12 @@
 // Copyright (c) 2026 StayBlue
 // SPDX-License-Identifier: MIT
 
-//! `chelys aac`: AAC in the Low Complexity profile, in ADTS or in an MP4
-//! file.
+//! `chelys aac`: AAC-LC, HE-AAC or HE-AAC v2, in ADTS or in an MP4 file.
 
 use std::io::Write;
 
 use chelys::aac::quality::MAX_LEVEL;
-use chelys::aac::{Config, ConfigError, Encoder, Framing, Rate};
+use chelys::aac::{Config, ConfigError, Encoder, Framing, Profile, Rate};
 use chelys::mp4;
 use chelys::mp4::FragmentOptions;
 use chelys::mp4::aac::encode::EncodeError;
@@ -16,25 +15,45 @@ use crate::output::Output;
 use crate::{pcm, value};
 
 pub const USAGE: &str = "\
-usage: chelys aac --sample-rate HZ --channels N
+usage: chelys aac [--profile lc] --sample-rate HZ --channels N
                   [--bitrate KBPS [--abr] | --vbr [--quality LEVEL |
                   --vbr-noise DB]]
                   [--noise-substitution]
                   [--crc] [--private-bit] [--original-copy] [--home]
                   < input.f32 > output.aac
-       chelys aac --mp4 [--fragmented] --sample-rate HZ --channels N
-                  [--bitrate KBPS [--abr] | --vbr [--quality LEVEL |
-                  --vbr-noise DB]]
-                  [--noise-substitution]
+       chelys aac --profile he|he-v2 --sample-rate HZ --channels N
+                  [--bitrate KBPS [--abr]] [--no-noise-substitution]
+                  [--crc] [--private-bit] [--original-copy] [--home]
+                  < input.f32 > output.aac
+       chelys aac --mp4 [--fragmented] [--profile lc|he|he-v2]
+                  --sample-rate HZ --channels N
+                  [options of the profile but those of ADTS headers]
                   < input.f32 > output.mp4
 
-Reads interleaved 32-bit little-endian float PCM from stdin and writes AAC in
-the Low Complexity profile (AAC-LC) to stdout, each frame in ADTS: MPEG-2 AAC,
-or MPEG-4 AAC where --noise-substitution is used. With --mp4, it writes an
-MP4 file instead, which tells a player the input's exact length.
+Reads interleaved 32-bit little-endian float PCM from stdin and writes AAC to
+stdout, each frame in ADTS: in the Low Complexity profile (AAC-LC), MPEG-2
+AAC, or MPEG-4 AAC where --noise-substitution is used; or with --profile, in
+MPEG-4's HE-AAC or HE-AAC v2. With --mp4, it writes an MP4 file instead,
+which tells a player the input's exact length.
 
+  --profile PROFILE  the profile (default lc):
+                       lc     AAC-LC, at any bitrate
+                       he     HE-AAC: AAC-LC at half the sample rate, with
+                              spectral band replication (SBR), from which
+                              the decoder rebuilds the upper part of the
+                              spectrum; for low bitrates, where it codes
+                              better than lc: from 32 to 64 in stereo, and
+                              24 and 32 in mono, at 44.1 and 48 kHz
+                       he-v2  HE-AAC v2: HE-AAC of the mono mix of a stereo
+                              input, with parametric stereo, from which the
+                              decoder rebuilds the two channels; for stereo
+                              at the lowest bitrates, where it codes better
+                              than he: 24 and 32 at 44.1 and 48 kHz
+                     he and he-v2 take a constant bitrate, or --abr, and
+                     not --vbr
   --sample-rate HZ   96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
-                     16000, 12000, 11025 or 8000
+                     16000, 12000, 11025 or 8000; with he and he-v2, 48000
+                     to 16000
   --channels N       1, 2, 3, 4, 5, 6 (5.1) or 8 (7.1), interleaved in the
                      order the stream sends them:
                        1  center
@@ -46,7 +65,7 @@ MP4 file instead, which tells a player the input's exact length.
                        8  center, left center, right center, left, right,
                           left surround, right surround, LFE
                      of which the LFE is coded in its lowest 12 of 1024
-                     lines, up to 281 Hz at 48 kHz
+                     lines, up to 281 Hz at 48 kHz; with he-v2, 2
   --bitrate KBPS     the stream's constant bitrate, ADTS headers and any CRC
                      included: a whole number within the range of the
                      sample rate and channels, at 48 kHz 5 to 287 in mono,
@@ -58,11 +77,20 @@ MP4 file instead, which tells a player the input's exact length.
                      with --crc, the lowest is up to 2 higher; with --mp4,
                      which counts the frames alone, the lowest is up to 6
                      lower, and the highest in 7.1 that of 6144 bits a
-                     frame, 2015 at 48 kHz and 1851 at 44.1 kHz (default 128
-                     in mono and stereo, and 64 for each channel but the
-                     LFE in more: 192 in 3 channels, 320 in 5.1, 448 in
-                     7.1; or the highest the sample rate and channels
-                     allow where that is lower)
+                     frame, 2015 at 48 kHz and 1851 at 44.1 kHz; with he,
+                     at 48 kHz 4 to 143 in mono, 5 to 287 in stereo, 15 to
+                     719 in 5.1 and 19 to 863 in 7.1, at 44.1 kHz 4 to 132,
+                     5 to 264, 13 to 661 and 18 to 793, the highest half
+                     that of lc; with he-v2, 6 to 143 at 48 kHz and 5 to
+                     132 at 44.1 kHz, the highest half that of lc in mono;
+                     with either, the lowest up to 2 higher with
+                     --no-noise-substitution or --crc (default 128 in
+                     mono and stereo, and 64 for each channel but the LFE
+                     in more: 192 in 3 channels, 320 in 5.1, 448 in 7.1;
+                     with he, 32 for each channel but the LFE: 32 in mono,
+                     64 in stereo, 160 in 5.1; with he-v2, 32; or the
+                     highest the sample rate and channels allow where that
+                     is lower)
   --abr              steer the stream toward --bitrate as its mean, each
                      frame as long as its content needs: silence leaves it
                      short, and a stream of a few seconds can miss the
@@ -80,13 +108,18 @@ MP4 file instead, which tells a player the input's exact length.
                      if negative: about 206 kbit/s at -6, 143 at 0 and 73
                      at 6 in stereo at 44.1 kHz
   --noise-substitution
-                     code noise-like bands as the energy of noise that the
-                     decoder generates in their place, saving bits for the
-                     others, at up to 1.3 bits a sample of each channel but
-                     the LFE (about 115 in stereo at 44.1 kHz); a tool of
-                     MPEG-4 AAC, which makes the stream MPEG-4 AAC-LC where
-                     it is used, and which a decoder of MPEG-2 AAC alone may
-                     not decode (default: off)
+                     with lc, code noise-like bands as the energy of noise
+                     that the decoder generates in their place, saving bits
+                     for the others, at up to 1.3 bits a sample of each
+                     channel but the LFE (about 115 in stereo at 44.1 kHz);
+                     a tool of MPEG-4 AAC, which makes the stream MPEG-4
+                     AAC-LC where it is used, and which a decoder of MPEG-2
+                     AAC alone may not decode (default: off)
+  --no-noise-substitution
+                     with he and he-v2, which code noise-like bands so at
+                     up to 1.5 bits a sample of each channel of the
+                     AAC-LC they code at half the sample rate, do not
+                     (default: they do)
   --crc              protect each frame's header and the start of its audio
                      with a CRC-16 check word, 16 bits a frame (default:
                      off)
@@ -110,17 +143,20 @@ MP4 file instead, which tells a player the input's exact length.
                      as it is written; but as the input's length is not
                      known until it ends, the file does not give it, and
                      a player plays the near silence after the input too,
-                     fewer than 1024 samples, which --mp4 alone leaves out
+                     fewer than 1024 samples, or 2048 with he and he-v2,
+                     which --mp4 alone leaves out
 
-The decoded output starts with 1024 samples before the input and ends with
-fewer than 1024 after it, near silence to be discarded: ADTS has no field
-that tells a decoder so, where an MP4 file's edit list does.";
+The decoded output starts with 1024 samples before the input, or 3587 with he
+and he-v2, and ends with fewer than 1024 after it, or 2048, near silence to
+be discarded: ADTS has no field that tells a decoder so, where an MP4 file's
+edit list does.";
 
 /// The bitrate without `--bitrate` in mono and stereo, in kbit/s, where the
 /// sample rate allows it: that of `chelys mp3`.
 const DEFAULT_KBPS: u32 = 128;
 
 pub struct Options {
+    profile: Profile,
     sample_rate: u32,
     channels: usize,
     kbps: u32,
@@ -129,7 +165,9 @@ pub struct Options {
     /// With `--vbr`, its rate, a level of quality or a noise offset, in
     /// place of `kbps`.
     vbr: Option<Rate>,
-    noise_substitution: bool,
+    /// Whether `--noise-substitution` or `--no-noise-substitution` asked
+    /// for noise substitution, if either did.
+    noise_substitution: Option<bool>,
     crc: bool,
     private_bit: bool,
     original_copy: bool,
@@ -147,9 +185,14 @@ impl Options {
             None if self.abr => Rate::Mean { bits_per_second },
             None => Rate::Constant { bits_per_second },
         };
-        Config::new(self.sample_rate, self.channels, rate)
-            .framing(framing(self.mp4))
-            .noise_substitution(self.noise_substitution)
+        let config = Config::new(self.sample_rate, self.channels, rate)
+            .profile(self.profile)
+            .framing(framing(self.mp4));
+        let config = match self.noise_substitution {
+            Some(on) => config.noise_substitution(on),
+            None => config,
+        };
+        config
             .crc(self.crc)
             .private_bit(self.private_bit)
             .original_copy(self.original_copy)
@@ -171,7 +214,8 @@ fn config(sample_rate: u32, channels: usize, kbps: u32) -> Config {
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
-    let (mut sample_rate, mut channels, mut bitrate) = (None, None, None);
+    let (mut profile, mut sample_rate, mut channels, mut bitrate) = (None, None, None, None);
+    let mut no_noise_substitution = false;
     let (mut crc, mut private_bit, mut original_copy, mut home) = (false, false, false, false);
     let (mut noise_substitution, mut mp4, mut fragmented) = (false, false, false);
     let (mut abr, mut vbr, mut quality, mut vbr_noise) = (false, false, None, None);
@@ -179,6 +223,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
     while let Some(flag) = args.next() {
         let args = &mut args;
         match flag.as_str() {
+            "--profile" => profile = Some(value::<String>(args, &flag)?),
             "--sample-rate" => sample_rate = Some(value::<u32>(args, &flag)?),
             "--channels" => channels = Some(value::<u32>(args, &flag)?),
             "--bitrate" => bitrate = Some(value::<u32>(args, &flag)?),
@@ -187,6 +232,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--quality" => quality = Some(value::<u32>(args, &flag)?),
             "--vbr-noise" => vbr_noise = Some(value::<f64>(args, &flag)?),
             "--noise-substitution" => noise_substitution = true,
+            "--no-noise-substitution" => no_noise_substitution = true,
             "--crc" => crc = true,
             "--private-bit" => private_bit = true,
             "--original-copy" => original_copy = true,
@@ -198,6 +244,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    let profile = match profile.as_deref() {
+        None | Some("lc") => Profile::Lc,
+        Some("he") => Profile::He,
+        Some("he-v2") => Profile::HeV2,
+        Some(other) => return Err(format!("--profile: not lc, he or he-v2: {other}")),
+    };
     let sample_rate = sample_rate.ok_or("--sample-rate is required")?;
     let channels = match channels.ok_or("--channels is required")? {
         n @ (1..=6 | 8) => n as usize,
@@ -205,6 +257,23 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
     };
     if fragmented && !mp4 {
         return Err("--fragmented needs --mp4".to_owned());
+    }
+    let noise_substitution = match (profile, noise_substitution, no_noise_substitution) {
+        (_, true, true) => {
+            return Err(
+                "--noise-substitution and --no-noise-substitution exclude each other".into(),
+            );
+        }
+        (Profile::Lc, _, true) => {
+            return Err("--no-noise-substitution needs --profile he or he-v2".to_owned());
+        }
+        (Profile::Lc, true, _) => Some(true),
+        (_, true, _) => return Err("--noise-substitution needs --profile lc".to_owned()),
+        (_, _, true) => Some(false),
+        (_, false, false) => None,
+    };
+    if vbr && profile != Profile::Lc {
+        return Err("--vbr needs --profile lc".to_owned());
     }
     if vbr && (bitrate.is_some() || abr) {
         return Err("--bitrate and --abr exclude --vbr".to_owned());
@@ -229,8 +298,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
     } else {
         None
     };
-    let kbps = bitrate.unwrap_or_else(|| default_kbps(sample_rate, channels, crc, mp4));
+    let kbps = bitrate.unwrap_or_else(|| default_kbps(profile, sample_rate, channels, crc, mp4));
     let options = Options {
+        profile,
         sample_rate,
         channels,
         kbps,
@@ -263,18 +333,44 @@ const DEFAULT_QUALITY: u8 = 80;
 /// LFE, where there are more than two.
 const DEFAULT_KBPS_PER_CHANNEL: u32 = 64;
 
-/// [`DEFAULT_KBPS`] in mono and stereo, and [`DEFAULT_KBPS_PER_CHANNEL`]
-/// for each channel but the LFE in more, or the highest whole bitrate the
-/// sample rate and channels allow where that is lower, with the CRC if
-/// `crc`, in an MP4 file if `mp4`.
-fn default_kbps(sample_rate: u32, channels: usize, crc: bool, mp4: bool) -> u32 {
-    let kbps = match channels {
-        1 | 2 => DEFAULT_KBPS,
-        // 5.1 and 7.1, whose last channel is the LFE.
-        6 | 8 => DEFAULT_KBPS_PER_CHANNEL * (channels as u32 - 1),
-        _ => DEFAULT_KBPS_PER_CHANNEL * channels as u32,
+/// The bitrate of [`Profile::He`] without `--bitrate`, in kbit/s, for each
+/// channel but the LFE: 32 in mono, 64 in stereo. Its highest measured,
+/// where it was furthest ahead of AAC-LC.
+//
+// Over 51 tracks of nine kinds of music at 44.1 kHz (PEAQ, GstPEAQ 0.6.1,
+// black box), HE-AAC averaged -1.66 at 64 kbit/s in stereo, where AAC-LC
+// averaged -3.17, and -2.63 at 32 in mono, where AAC-LC averaged -3.37.
+const DEFAULT_HE_KBPS_PER_CHANNEL: u32 = 32;
+
+/// The bitrate of [`Profile::HeV2`] without `--bitrate`, in kbit/s: the
+/// highest at which it was measured ahead of HE-AAC.
+//
+// Over the same tracks at 44.1 and 48 kHz (PEAQ, GstPEAQ 0.6.1, black
+// box), HE-AAC v2 averaged 0.35 to 0.47 above HE-AAC in stereo at 24 and
+// 32 kbit/s.
+const DEFAULT_HE_V2_KBPS: u32 = 32;
+
+/// In [`Profile::Lc`], [`DEFAULT_KBPS`] in mono and stereo, and
+/// [`DEFAULT_KBPS_PER_CHANNEL`] for each channel but the LFE in more; in
+/// [`Profile::He`], [`DEFAULT_HE_KBPS_PER_CHANNEL`] for each channel but
+/// the LFE; in [`Profile::HeV2`], [`DEFAULT_HE_V2_KBPS`]: or the highest
+/// whole bitrate the sample rate and channels allow where that is lower,
+/// with the CRC if `crc`, in an MP4 file if `mp4`.
+fn default_kbps(profile: Profile, sample_rate: u32, channels: usize, crc: bool, mp4: bool) -> u32 {
+    // 5.1 and 7.1, whose last channel is the LFE.
+    let coded = match channels {
+        6 | 8 => channels as u32 - 1,
+        _ => channels as u32,
     };
-    let config = config(sample_rate, channels, kbps).framing(framing(mp4));
+    let kbps = match profile {
+        Profile::He => DEFAULT_HE_KBPS_PER_CHANNEL * coded,
+        Profile::HeV2 => DEFAULT_HE_V2_KBPS,
+        _ if channels <= 2 => DEFAULT_KBPS,
+        _ => DEFAULT_KBPS_PER_CHANNEL * coded,
+    };
+    let config = config(sample_rate, channels, kbps)
+        .profile(profile)
+        .framing(framing(mp4));
     match config.crc(crc).check() {
         Err(ConfigError::UnsupportedBitrate { max, .. }) if max < kbps * 1000 => max / 1000,
         _ => kbps,
@@ -304,6 +400,7 @@ fn describe(error: ConfigError, options: &Options) -> String {
         ConfigError::NoiseOffset { noise_offset_db } => {
             format!("--vbr-noise: not a finite number: {noise_offset_db}")
         }
+        ConfigError::ProfileRate { .. } => "--vbr needs --profile lc".to_owned(),
         ConfigError::AdtsOnly => {
             "--crc, --private-bit, --original-copy and --home set fields of ADTS headers, \
              which --mp4 does not write"
@@ -646,6 +743,178 @@ mod tests {
         assert_eq!(kbps("48000", "8"), 448);
         assert_eq!(kbps("8000", "6"), 239);
         assert_eq!(kbps("8000", "8"), 287);
+    }
+
+    #[test]
+    fn the_profiles() {
+        let profile = |args: &[&str]| {
+            let base = ["--sample-rate", "44100", "--channels", "2"];
+            parse(&[&base[..], args].concat()).unwrap().profile
+        };
+        assert_eq!(profile(&[]), Profile::Lc);
+        assert_eq!(profile(&["--profile", "lc"]), Profile::Lc);
+        assert_eq!(profile(&["--profile", "he"]), Profile::He);
+        assert_eq!(profile(&["--profile", "he-v2"]), Profile::HeV2);
+        let base = ["--sample-rate", "44100", "--channels", "2"];
+        assert_eq!(
+            error(&[&base[..], &["--profile", "HE"]].concat()),
+            "--profile: not lc, he or he-v2: HE"
+        );
+        assert_eq!(error(&["--profile"]), "--profile needs a value");
+    }
+
+    #[test]
+    fn noise_substitution_is_the_encoders_default_unless_asked() {
+        let options = |args: &[&str]| {
+            let base = ["--sample-rate", "44100", "--channels", "2"];
+            parse(&[&base[..], args].concat())
+        };
+        // Unless asked, the encoder's default: off in lc, on in he.
+        let noise_substitution = |args: &[&str]| options(args).unwrap().noise_substitution;
+        assert_eq!(noise_substitution(&[]), None);
+        assert_eq!(noise_substitution(&["--noise-substitution"]), Some(true));
+        for profile in ["he", "he-v2"] {
+            assert_eq!(noise_substitution(&["--profile", profile]), None);
+            assert_eq!(
+                noise_substitution(&["--profile", profile, "--no-noise-substitution"]),
+                Some(false)
+            );
+            assert_eq!(
+                options(&["--profile", profile, "--noise-substitution"])
+                    .err()
+                    .unwrap(),
+                "--noise-substitution needs --profile lc"
+            );
+        }
+        assert_eq!(
+            options(&["--no-noise-substitution"]).err().unwrap(),
+            "--no-noise-substitution needs --profile he or he-v2"
+        );
+        assert_eq!(
+            options(&[
+                "--profile",
+                "he",
+                "--noise-substitution",
+                "--no-noise-substitution"
+            ])
+            .err()
+            .unwrap(),
+            "--noise-substitution and --no-noise-substitution exclude each other"
+        );
+    }
+
+    #[test]
+    fn he_refuses_what_it_does_not_take() {
+        let he = |args: &[&str]| error(&[&["--profile", "he"][..], args].concat());
+        let stereo = ["--sample-rate", "44100", "--channels", "2"];
+        assert_eq!(
+            he(&[&stereo[..], &["--vbr"]].concat()),
+            "--vbr needs --profile lc"
+        );
+        assert_eq!(
+            he(&["--sample-rate", "8000", "--channels", "2"]),
+            "HE-AAC takes sample rates from 16000 to 48000 Hz, not 8000"
+        );
+        assert_eq!(
+            he(&["--sample-rate", "96000", "--channels", "2"]),
+            "HE-AAC takes sample rates from 16000 to 48000 Hz, not 96000"
+        );
+        assert_eq!(
+            error(&[
+                "--profile",
+                "he-v2",
+                "--sample-rate",
+                "44100",
+                "--channels",
+                "1"
+            ]),
+            "HE-AAC v2 takes two channels, not 1"
+        );
+        assert!(parse(&[&["--profile", "he", "--abr"][..], &stereo].concat()).is_ok());
+    }
+
+    /// The ranges the usage gives of he and he-v2, and that the lowest is
+    /// at most 2 higher with --no-noise-substitution or --crc.
+    #[test]
+    fn the_usage_gives_the_ranges_of_he() {
+        let range = |profile: &str, rate: &str, channels: &str, more: &[&str]| {
+            let args = [
+                &[
+                    "--profile",
+                    profile,
+                    "--sample-rate",
+                    rate,
+                    "--channels",
+                    channels,
+                    "--bitrate",
+                    "0",
+                ],
+                more,
+            ];
+            let error = error(&args.concat());
+            let range = error.rsplit("it takes ").next().unwrap().to_owned();
+            let ends: Vec<u32> = range.split(" to ").map(|n| n.parse().unwrap()).collect();
+            (ends[0], ends[1])
+        };
+        for (profile, rate, channels, ends) in [
+            ("he", "48000", "1", (4, 143)),
+            ("he", "48000", "2", (5, 287)),
+            ("he", "48000", "6", (15, 719)),
+            ("he", "48000", "8", (19, 863)),
+            ("he", "44100", "1", (4, 132)),
+            ("he", "44100", "2", (5, 264)),
+            ("he", "44100", "6", (13, 661)),
+            ("he", "44100", "8", (18, 793)),
+            ("he-v2", "48000", "2", (6, 143)),
+            ("he-v2", "44100", "2", (5, 132)),
+        ] {
+            let context = format!("{profile} {rate} {channels}");
+            assert_eq!(range(profile, rate, channels, &[]), ends, "{context}");
+            // Half that of lc, of one channel with he-v2.
+            let core = if profile == "he-v2" { "1" } else { channels };
+            assert_eq!(ends.1, range("lc", rate, core, &[]).1 / 2, "{context}");
+        }
+        for rate in ["48000", "44100", "32000", "24000", "22050", "16000"] {
+            for (profile, channels) in [
+                ("he", "1"),
+                ("he", "2"),
+                ("he", "6"),
+                ("he", "8"),
+                ("he-v2", "2"),
+            ] {
+                let lowest = range(profile, rate, channels, &[]).0;
+                for more in [
+                    &["--no-noise-substitution"][..],
+                    &["--crc"],
+                    &["--crc", "--no-noise-substitution"],
+                ] {
+                    let rise = range(profile, rate, channels, more).0 - lowest;
+                    assert!(rise <= 2, "{profile} {rate} {channels} {more:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_bitrates_of_he() {
+        let kbps = |profile: &str, rate: &str, channels| {
+            let args = [
+                "--profile",
+                profile,
+                "--sample-rate",
+                rate,
+                "--channels",
+                channels,
+            ];
+            parse(&args).unwrap().kbps
+        };
+        assert_eq!(kbps("he", "44100", "1"), 32);
+        assert_eq!(kbps("he", "44100", "2"), 64);
+        assert_eq!(kbps("he", "48000", "6"), 160);
+        assert_eq!(kbps("he", "48000", "8"), 224);
+        assert_eq!(kbps("he-v2", "44100", "2"), 32);
+        assert_eq!(kbps("he-v2", "16000", "2"), 32);
+        assert_eq!(kbps("he", "16000", "8"), 224);
     }
 
     #[test]

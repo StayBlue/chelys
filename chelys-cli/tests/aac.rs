@@ -9,7 +9,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use chelys::aac::{Config, DELAY, Encoder, Rate};
+use chelys::aac::{Config, DELAY, Encoder, Profile, Rate};
 use chelys::mp4::FragmentOptions;
 use chelys::mp4::aac::encode::FragmentedEncoder;
 
@@ -193,6 +193,58 @@ fn the_header_options_are_the_library_s() {
     assert_eq!(adts_header(&output.stdout).protection_absent, 0);
 }
 
+/// `--profile he` and `--profile he-v2` give the ADTS stream and the MP4
+/// file the library writes, at their default bitrates, 64 and 32 kbit/s in
+/// stereo: frames of AAC-LC at half the sample rate, which carry SBR, and
+/// with he-v2, parametric stereo over one channel.
+#[test]
+fn encodes_he_aac_and_he_aac_v2_as_the_library_does() {
+    let pcm = stereo_tone(44_100, 1.3);
+    for (flag, profile, kbps, channel_configuration) in [
+        ("he", Profile::He, 64_000, 2),
+        ("he-v2", Profile::HeV2, 32_000, 1),
+    ] {
+        let config = Config::new(
+            44_100,
+            2,
+            Rate::Constant {
+                bits_per_second: kbps,
+            },
+        )
+        .profile(profile);
+        let args = [
+            "aac",
+            "--profile",
+            flag,
+            "--sample-rate",
+            "44100",
+            "--channels",
+            "2",
+        ];
+        let output = chelys(&args, &le_bytes(&pcm));
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let mut expected = Vec::new();
+        let mut encoder = Encoder::new(config).unwrap();
+        encoder.encode_interleaved(&pcm, &mut expected).unwrap();
+        encoder.finish(&mut expected);
+        assert!(output.stdout == expected, "{flag}: the library's stream");
+        let header = adts_header(&output.stdout);
+        assert_eq!(header.sampling_frequency_index, 7, "{flag}: 22.05 kHz");
+        assert_eq!(
+            header.channel_configuration, channel_configuration,
+            "{flag}"
+        );
+
+        let output = chelys(&[&args[..], &["--mp4"]].concat(), &le_bytes(&pcm));
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let mut encoder = chelys::mp4::aac::encode::Encoder::new(config).unwrap();
+        encoder.encode_interleaved(&pcm).unwrap();
+        let mut expected = Vec::new();
+        encoder.finish(&mut expected).unwrap();
+        assert!(output.stdout == expected, "{flag}: the library's file");
+    }
+}
+
 #[test]
 fn encodes_mono_at_the_default_bitrate() {
     let pcm: Vec<f32> = stereo_tone(8_000, 0.5).into_iter().step_by(2).collect();
@@ -255,7 +307,7 @@ fn prints_its_usage_when_asked() {
     let output = chelys(&["aac", "--help"], &[]);
     assert!(output.status.success());
     let usage = text(&output.stdout);
-    assert!(usage.starts_with("usage: chelys aac --sample-rate HZ --channels N"));
+    assert!(usage.starts_with("usage: chelys aac [--profile lc] --sample-rate HZ --channels N"));
     assert!(usage.contains("--bitrate KBPS"));
 
     let output = chelys(&["--help"], &[]);
