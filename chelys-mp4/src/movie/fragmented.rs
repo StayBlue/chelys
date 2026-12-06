@@ -237,6 +237,14 @@ impl Fragmenter {
     /// last entry, which may be zero" (clause 8.6.1.1): the media still
     /// ends at the input's end.
     ///
+    /// Settled by decoding with ffmpeg and GStreamer (`qtdemux`,
+    /// `avdec_aac`, `audiosegmentclip`; black box): GStreamer 1.28.9
+    /// presents such a file of a declared length as the file written whole
+    /// of the same input, the last segment `qtdemux` marks ending at the
+    /// input's end, and ffmpeg n9.1 decodes every frame's samples from the
+    /// delay on, as of AAC-LC. The conformance test is
+    /// `short_fragmented_he_aac_files_of_a_declared_length_end_with_the_input`.
+    ///
     /// # Panics
     ///
     /// If no frame is held, or `padding` leaves the first held frame no

@@ -569,6 +569,16 @@ impl SbrStreamEncoder {
         // that many samples past it. The stream ends at least that far
         // past the decoded input, so that such a decoder, as well as one
         // that presents every sample from the first, gets all of the input.
+        // Settled by decoding with ffmpeg and FAAD2 (black box): FAAD2
+        // 2.11.4 takes the 962 samples out of its output of an MP4 file:
+        // of a stream that ended less than 962 samples past the input, it
+        // presented as many samples fewer than the input as the stream
+        // fell short by, and none where the edit started within 962
+        // samples of the stream's end; ffmpeg n9.1 presented none of a
+        // file whose edit started in its last frame and lasted no more
+        // samples than it started into it. Ended so, both present every
+        // sample of the input, whatever its length; the conformance test
+        // is `ffmpeg_and_faad_decode_short_he_aac_mp4_files_to_their_length`.
         let frames =
             (self.samples + (DELAY + DECODER_DELAY) as u64).div_ceil(2 * FRAME_SAMPLES as u64);
         // The core codes ceil((core samples + its DELAY) / 1024) frames:

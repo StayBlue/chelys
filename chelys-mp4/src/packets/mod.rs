@@ -271,7 +271,10 @@ impl Track {
         // 1.6.7.2, Table 1.34): such a decoder presents the input's last
         // sample only from a packet that decodes that many samples past
         // it, which may be wholly past the input's end, as chelys's own
-        // HE-AAC's last frame may be.
+        // HE-AAC's last frame may be. Settled by decoding with ffmpeg and
+        // FAAD2 (black box): see `SbrStreamEncoder::finish` in chelys-aac,
+        // and the conformance test
+        // `ffmpeg_and_faad_decode_short_he_aac_mp4_files_to_their_length`.
         let fits = if self.ends_with_padding() {
             last_start < end.saturating_add(self.sbr_delay()) && end <= total
         } else {

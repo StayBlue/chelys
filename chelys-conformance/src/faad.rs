@@ -23,6 +23,12 @@
 //!   `faad_decodes_no_frame_longer_than_4608_bytes`), to which the encoder
 //!   keeps every frame in ADTS, those of 7.1 shorter than the standard
 //!   allows.
+//! - Of an MP4 file written whole, it presents what the edit list selects,
+//!   but of HE-AAC and HE-AAC v2 it takes the 962 samples by which SBR
+//!   delays its output out of it first, as ISO/IEC 14496-3 asks (clause
+//!   1.6.7.2): it presents the frames 962 samples later than ffmpeg and
+//!   GStreamer do, sample for sample of what it decodes of them in ADTS
+//!   (see `ffmpeg_and_faad_decode_short_he_aac_mp4_files_to_their_length`).
 //! - It gives the channels of 5.1 in ffmpeg's order, and those of the other
 //!   channel configurations in the order the stream sends them (see
 //!   `faad_maps_each_channel_of_configurations_3_to_7`).
