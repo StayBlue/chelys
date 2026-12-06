@@ -150,8 +150,11 @@ pub const MOST_EXPONENT: i32 = 60;
 /// (4.6.18.3.5) span.
 pub fn quantize_balance(ratio: f64, amp_res: bool) -> i32 {
     let pan = pan_offset(amp_res);
-    let half = (steps(amp_res) * ratio.log2() / 2.0).round() as i32;
-    (pan + 2 * half).clamp(0, 2 * pan)
+    let limit = f64::from(pan / 2);
+    let half = (steps(amp_res) * ratio.log2() / 2.0)
+        .round()
+        .clamp(-limit, limit) as i32;
+    pan + 2 * half
 }
 
 /// `Q_Q` of a noise floor scalefactor (4.B.18.6):
@@ -410,6 +413,12 @@ mod tests {
         assert_eq!(quantize_balance(4.0, false), 28);
         assert_eq!(quantize_balance(1e-30, false), 0);
         assert_eq!(quantize_balance(1e30, true), 24);
+        // Ratios of a silent channel: limits that the doubling must not
+        // overflow.
+        for (amp_res, most) in [(false, 48), (true, 24)] {
+            assert_eq!(quantize_balance(0.0, amp_res), 0);
+            assert_eq!(quantize_balance(f64::INFINITY, amp_res), most);
+        }
         assert_eq!(quantize_noise_balance(1.0, 1.0), 12);
         assert_eq!(quantize_noise_balance(1.0, 0.0), 24);
     }
