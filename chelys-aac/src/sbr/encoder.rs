@@ -17,7 +17,7 @@ use super::envelope::{
     self, DeltaCoding, couple, energies, quantize_balance, quantize_level, quantize_noise,
     quantize_noise_balance, quantize_noise_level, time_reference,
 };
-use super::frequency::BandTables;
+use super::frequency::{BandParameters, BandTables};
 use super::noise::{self, ChannelAnalysis, InverseFiltering, LEAD, WINDOW};
 use super::qmf::{Analysis, Complex, DownsampledSynthesis};
 use crate::channel_configuration::ElementKind;
@@ -107,6 +107,8 @@ pub struct ElementEncoder {
     analyzed: i64,
     /// Whether the last frame coded a pair with coupling.
     coupled: Option<bool>,
+    /// The band parameters of the last frame's header.
+    bands: Option<BandParameters>,
 }
 
 impl ElementEncoder {
@@ -116,6 +118,7 @@ impl ElementEncoder {
             channels: (0..kind.channels()).map(|_| Channel::new()).collect(),
             analyzed: 0,
             coupled: None,
+            bands: None,
         }
     }
 
@@ -215,6 +218,7 @@ impl ElementEncoder {
                 channel.noise = None;
             }
         }
+        self.take_bands(header.bands);
         let chosen: Vec<Grid> = windows.iter().map(|x| choose_grid(x, bands)).collect();
         let mut plan = self.plan(&windows, chosen, header, bands, send, false);
         if plan.bits() > budget {
@@ -252,6 +256,22 @@ impl ElementEncoder {
             channel.history.drain(..drop as usize);
         }
         Some(SbrFill::new(plan.bytes, plan.len))
+    }
+
+    /// Takes the band parameters of a frame's header, `bands`: where they
+    /// change, the bands of high resolution that held a sinusoid are those
+    /// of other tables, and are forgotten.
+    ///
+    /// The levels of inverse filtering the decoder holds are kept, by noise
+    /// band, as it keeps `bs_invf_mode'` and `bwArray'` whatever the tables,
+    /// zero only before the first frame (4.6.18.6.2).
+    fn take_bands(&mut self, bands: BandParameters) {
+        if self.bands.is_some_and(|last| last != bands) {
+            for channel in &mut self.channels {
+                channel.harmonics.clear();
+            }
+        }
+        self.bands = Some(bands);
     }
 
     /// The payload of the frame of `windows` with `grids`, its values
@@ -945,5 +965,34 @@ mod tests {
             let [_, balance] = coupled_values(&right, &left, amp_res);
             assert!(balance[0].iter().all(|&b| b == 0), "{balance:?}");
         }
+    }
+
+    /// A change of the band tables forgets the sinusoids of the frame
+    /// before, and keeps the levels of inverse filtering; the same tables
+    /// again, as each header repeats them, keep both.
+    #[test]
+    fn a_change_of_bands_forgets_the_sinusoids_before() {
+        let mut encoder = ElementEncoder::new(ElementKind::Single);
+        let bands = BandParameters {
+            start_freq: 5,
+            stop_freq: 9,
+            freq_scale: BandParameters::DEFAULT_FREQ_SCALE,
+            alter_scale: BandParameters::DEFAULT_ALTER_SCALE,
+            xover_band: 0,
+            noise_bands: BandParameters::DEFAULT_NOISE_BANDS,
+        };
+        encoder.take_bands(bands);
+        let channel = &mut encoder.channels[0];
+        channel.harmonics = vec![true; 4];
+        channel.filtering.update(&[3, 2]);
+        let filtering = channel.filtering.clone();
+        encoder.take_bands(bands);
+        assert_eq!(encoder.channels[0].harmonics, vec![true; 4]);
+        encoder.take_bands(BandParameters {
+            start_freq: 6,
+            ..bands
+        });
+        assert!(encoder.channels[0].harmonics.is_empty());
+        assert_eq!(encoder.channels[0].filtering, filtering);
     }
 }
