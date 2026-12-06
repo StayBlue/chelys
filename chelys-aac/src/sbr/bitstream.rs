@@ -21,6 +21,12 @@ pub const TIME_SLOTS: usize = 16;
 /// `RATE`, the QMF subband samples of a time slot (4.6.18.2.5).
 pub const RATE: usize = 2;
 
+/// `ptr_bits` of `bs_pointer` for `le` envelopes (Table 4.74):
+/// `ceil(log2(LE + 1))`.
+fn ptr_bits(le: usize) -> u32 {
+    usize::BITS - le.leading_zeros()
+}
+
 /// The fields of an `sbr_header()` (Table 4.68).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -55,6 +61,14 @@ impl Header {
         }
     }
 
+    /// Whether each field fits the bits `sbr_header()` gives it (Table
+    /// 4.68), those of the frequency band tables among them (see
+    /// [`BandParameters::fit_their_fields`]): `bs_limiter_bands` and
+    /// `bs_limiter_gains` 2.
+    pub fn fits_its_fields(&self) -> bool {
+        self.bands.fit_their_fields() && self.limiter_bands < 4 && self.limiter_gains < 4
+    }
+
     /// Whether the fields of `bs_header_extra_1` differ from their
     /// defaults, so that it is sent.
     fn extra_1(&self) -> bool {
@@ -74,7 +88,13 @@ impl Header {
     }
 
     /// Writes `sbr_header()`.
+    ///
+    /// # Panics
+    ///
+    /// If a field does not [fit its bits](Self::fits_its_fields): a
+    /// caller's error.
     pub fn write(&self, w: &mut BitWriter) {
+        assert!(self.fits_its_fields(), "a header field beyond its bits");
         let b = &self.bands;
         w.write_bool(self.amp_res);
         w.write(u32::from(b.start_freq), 4);
@@ -166,29 +186,82 @@ impl Grid {
         matches!(self, Self::FixFix { envelopes: 1, .. })
     }
 
-    /// `tE`: the borders of the envelopes in time slots, from the frame's
-    /// start, `LE + 1` of them (4.6.18.3.3).
-    pub fn borders(&self) -> Vec<usize> {
-        let n = TIME_SLOTS;
+    /// Whether the grid can be written as it is and gives envelopes and
+    /// noise floors of at least one time slot each: its fields within
+    /// their bits (Table 4.74); `bs_num_env` within 4.6.18.3.6's limit;
+    /// the relative borders those that `bs_rel_bord` codes, 2, 4, 6 or 8;
+    /// a frequency resolution for each envelope; each border of `tE` after
+    /// the one before it; and, where there are two noise floors, the
+    /// middle border of Table 4.193 between the first and the last
+    /// borders.
+    pub fn is_valid(&self) -> bool {
+        let rel_fits = |rel: &[u8]| rel.len() < 4 && rel.iter().all(|r| matches!(r, 2 | 4 | 6 | 8));
         let le = self.envelopes();
-        let (lead, trail, rel_lead, rel_trail): (usize, usize, Vec<usize>, Vec<usize>) = match self
-        {
+        let fields = match self {
+            Self::FixFix { envelopes, .. } => matches!(envelopes, 1 | 2 | 4),
+            Self::FixVar {
+                var_bord,
+                rel,
+                pointer,
+                freq_res,
+            }
+            | Self::VarFix {
+                var_bord,
+                rel,
+                pointer,
+                freq_res,
+            } => {
+                *var_bord < 4
+                    && rel_fits(rel)
+                    && u32::from(*pointer) < 1 << ptr_bits(le)
+                    && freq_res.len() == le
+            }
+            Self::VarVar {
+                var_bord_0,
+                var_bord_1,
+                rel_0,
+                rel_1,
+                pointer,
+                freq_res,
+            } => {
+                *var_bord_0 < 4
+                    && *var_bord_1 < 4
+                    && rel_fits(rel_0)
+                    && rel_fits(rel_1)
+                    && le <= 5
+                    && u32::from(*pointer) < 1 << ptr_bits(le)
+                    && freq_res.len() == le
+            }
+        };
+        if !fields {
+            return false;
+        }
+        let Some(t) = self.signed_borders() else {
+            return false;
+        };
+        if t[0] < 0 || t.windows(2).any(|w| w[0] >= w[1]) {
+            return false;
+        }
+        le == 1 || (1..le as i64).contains(&self.middle_border())
+    }
+
+    /// `tE` in signed time slots, which [`Self::is_valid`] checks: none
+    /// where a sum overflows.
+    fn signed_borders(&self) -> Option<Vec<i64>> {
+        let n = TIME_SLOTS as i64;
+        let le = self.envelopes();
+        let sum = |rel: &[u8]| rel.iter().map(|&r| i64::from(r)).sum::<i64>();
+        let (lead, trail, rel_lead, rel_trail): (i64, i64, Vec<u8>, Vec<u8>) = match self {
             Self::FixFix { envelopes, .. } => {
-                let step = (n as f64 / *envelopes as f64).round() as usize;
+                let step = (n as f64 / *envelopes as f64).round() as u8;
                 (0, n, vec![step; envelopes - 1], Vec::new())
             }
-            Self::FixVar { var_bord, rel, .. } => (
-                0,
-                usize::from(*var_bord) + n,
-                Vec::new(),
-                rel.iter().map(|&r| usize::from(r)).collect(),
-            ),
-            Self::VarFix { var_bord, rel, .. } => (
-                usize::from(*var_bord),
-                n,
-                rel.iter().map(|&r| usize::from(r)).collect(),
-                Vec::new(),
-            ),
+            Self::FixVar { var_bord, rel, .. } => {
+                (0, i64::from(*var_bord) + n, Vec::new(), rel.clone())
+            }
+            Self::VarFix { var_bord, rel, .. } => {
+                (i64::from(*var_bord), n, rel.clone(), Vec::new())
+            }
             Self::VarVar {
                 var_bord_0,
                 var_bord_1,
@@ -196,41 +269,61 @@ impl Grid {
                 rel_1,
                 ..
             } => (
-                usize::from(*var_bord_0),
-                usize::from(*var_bord_1) + n,
-                rel_0.iter().map(|&r| usize::from(r)).collect(),
-                rel_1.iter().map(|&r| usize::from(r)).collect(),
+                i64::from(*var_bord_0),
+                i64::from(*var_bord_1) + n,
+                rel_0.clone(),
+                rel_1.clone(),
             ),
         };
         let n_rel_lead = rel_lead.len();
-        (0..=le)
-            .map(|l| {
-                if l == 0 {
-                    lead
-                } else if l == le {
-                    trail
-                } else if l <= n_rel_lead {
-                    lead + rel_lead[..l].iter().sum::<usize>()
-                } else {
-                    trail - rel_trail[..le - l].iter().sum::<usize>()
-                }
-            })
+        if n_rel_lead + rel_trail.len() + 1 != le {
+            return None;
+        }
+        Some(
+            (0..=le)
+                .map(|l| {
+                    if l == 0 {
+                        lead
+                    } else if l == le {
+                        trail
+                    } else if l <= n_rel_lead {
+                        lead + sum(&rel_lead[..l])
+                    } else {
+                        trail - sum(&rel_trail[..le - l])
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// `tE`: the borders of the envelopes in time slots, from the frame's
+    /// start, `LE + 1` of them (4.6.18.3.3).
+    ///
+    /// # Panics
+    ///
+    /// If the grid is not [valid](Self::is_valid).
+    pub fn borders(&self) -> Vec<usize> {
+        assert!(self.is_valid(), "borders of an invalid grid: {self:?}");
+        (self.signed_borders().expect("valid").into_iter())
+            .map(|t| t as usize)
             .collect()
     }
 
-    /// `middleBorder` (Table 4.193).
-    fn middle_border(&self) -> usize {
-        let le = self.envelopes();
+    /// `middleBorder` (Table 4.193), signed, as a pointer beyond the
+    /// envelopes gives one out of the grid, which [`Self::is_valid`]
+    /// refuses.
+    fn middle_border(&self) -> i64 {
+        let le = self.envelopes() as i64;
         match self {
             Self::FixFix { .. } => le / 2,
             Self::VarFix { pointer, .. } => match pointer {
                 0 => 1,
                 1 => le - 1,
-                p => usize::from(*p) - 1,
+                p => i64::from(*p) - 1,
             },
             Self::FixVar { pointer, .. } | Self::VarVar { pointer, .. } => match pointer {
                 0 | 1 => le - 1,
-                p => le + 1 - usize::from(*p),
+                p => le + 1 - i64::from(*p),
             },
         }
     }
@@ -242,16 +335,19 @@ impl Grid {
         if self.envelopes() == 1 {
             vec![t[0], t[1]]
         } else {
-            vec![t[0], t[self.middle_border()], t[self.envelopes()]]
+            vec![t[0], t[self.middle_border() as usize], t[self.envelopes()]]
         }
     }
 
     /// Writes `sbr_grid()`.
+    ///
+    /// # Panics
+    ///
+    /// If the grid is not [valid](Self::is_valid): a caller's error.
     pub fn write(&self, w: &mut BitWriter) {
-        let ptr_bits = |le: usize| usize::BITS - le.leading_zeros();
+        assert!(self.is_valid(), "an invalid grid: {self:?}");
         let rel = |w: &mut BitWriter, rel: &[u8]| {
             for &r in rel {
-                debug_assert!(matches!(r, 2 | 4 | 6 | 8), "a relative border of {r}");
                 w.write(u32::from(r / 2 - 1), 2);
             }
         };
@@ -261,7 +357,6 @@ impl Grid {
                 freq_res,
             } => {
                 w.write(0, 2);
-                debug_assert!(matches!(envelopes, 1 | 2 | 4));
                 w.write(envelopes.trailing_zeros(), 2);
                 w.write_bool(*freq_res);
             }
@@ -355,6 +450,16 @@ pub enum ElementData {
 /// The Huffman tables of a channel's envelopes and noise floors (Tables
 /// 4.77 and 4.78): of the balance where `balance`, in steps of 3.0 dB
 /// where `amp_res`, and the start value's bits.
+///
+/// Spec reading: the syntax codes a value in frequency with the `f_`
+/// table where `bs_df_env` or `bs_df_noise` is 0, and in time with the
+/// `t_` table where it is 1 (Tables 4.77 and 4.78), while Table 4.A.78
+/// lists each `t_` table beside a flag of 0 and each `f_` table beside a
+/// flag of 1. The syntax is followed, as the decoding of 4.6.18.3.4 is,
+/// in which a flag of 0 codes the first value whole and the rest from
+/// the band below. And where the syntax gives a codeword `1..18` bits,
+/// the tables of 4.A.6.1 are followed, some of whose codewords are 19 and
+/// 20 bits long (see `tables`).
 struct Codebooks {
     t_env: HuffmanTable,
     f_env: HuffmanTable,
@@ -457,13 +562,19 @@ impl ChannelData {
 
 impl ElementData {
     /// `bs_amp_res` as the envelopes are coded with it, after the grids
-    /// (Table 4.74), from the header's `amp_res`.
+    /// (Table 4.74), from the header's `amp_res`: 0 where a grid is a
+    /// `FIXFIX` frame of one envelope.
     ///
-    /// Spec reading: `sbr_grid()` sets `bs_amp_res` to 0 for a `FIXFIX`
-    /// frame of one envelope, after which a pair's `sbr_envelope()`s read
-    /// it. As the syntax has it, the value holds for every envelope of the
-    /// element read after the grid that set it, those of both channels of
-    /// a pair without coupling among them.
+    /// Spec gap: `sbr_channel_pair_element()` takes `bs_amp_res` as an
+    /// argument (Table 4.71), and `sbr_grid(ch)` sets an unindexed
+    /// `bs_amp_res` to 0 for a channel's `FIXFIX` frame of one envelope,
+    /// before the `sbr_envelope()`s of both channels of a pair without
+    /// coupling read it. Whether the value set holds for the element, so
+    /// for both channels, or for the channel whose grid set it, the syntax
+    /// does not settle. The encoder does not rely on either reading: with a
+    /// header of 3.0 dB steps, the grids of a pair without coupling agree
+    /// on whether they set it (see [`Self::amp_res_is_unambiguous`]), so
+    /// that both readings give each channel the same steps.
     pub fn amp_res(&self, header_amp_res: bool) -> bool {
         let grids: &[Grid] = match self {
             Self::Single(grid, _) | Self::Coupled(grid, _) => std::slice::from_ref(grid),
@@ -472,9 +583,31 @@ impl ElementData {
         header_amp_res && !grids.iter().any(Grid::forces_fine_steps)
     }
 
+    /// Whether every reading of `bs_amp_res` gives the envelopes of each
+    /// channel the same steps (see [`Self::amp_res`]): with a header of
+    /// 3.0 dB steps, the grids of a pair without coupling are both, or
+    /// neither, `FIXFIX` frames of one envelope.
+    pub fn amp_res_is_unambiguous(&self, header_amp_res: bool) -> bool {
+        match self {
+            Self::Independent([g0, g1], _) if header_amp_res => {
+                g0.forces_fine_steps() == g1.forces_fine_steps()
+            }
+            _ => true,
+        }
+    }
+
     /// Writes `sbr_data()`, of the envelopes coded in steps of 3.0 dB
     /// where the header's `amp_res` is set.
+    ///
+    /// # Panics
+    ///
+    /// If `bs_amp_res` would not be [unambiguous](Self::amp_res_is_unambiguous),
+    /// or a grid is not [valid](Grid::is_valid): a caller's error.
     pub fn write(&self, w: &mut BitWriter, header_amp_res: bool) {
+        assert!(
+            self.amp_res_is_unambiguous(header_amp_res),
+            "a pair without coupling whose grids disagree on bs_amp_res"
+        );
         let amp_res = self.amp_res(header_amp_res);
         w.write_bool(false); // bs_data_extra
         match self {
@@ -529,20 +662,15 @@ impl ElementData {
         w.write_bool(false); // bs_extended_data
     }
 
-    /// Checks that the data fits the tables of `bands`: no more envelopes
-    /// than 4.6.18.3.6 allows, as many values as the bands of each
-    /// envelope and noise floor, levels for each noise band, flags for
-    /// each band of high resolution.
+    /// Checks that the data fits the tables of `bands`: [valid](Grid::is_valid)
+    /// grids, of no more envelopes than 4.6.18.3.6 allows, as many values
+    /// as the bands of each envelope and noise floor, levels for each
+    /// noise band, flags for each band of high resolution.
     pub fn fits(&self, bands: &BandTables) -> bool {
         let channel_fits = |grid: &Grid, c: &ChannelData, invf: bool| {
             let le = grid.envelopes();
             let lq = grid.noise_floors();
-            let most = if matches!(grid, Grid::VarVar { .. }) {
-                5
-            } else {
-                4
-            };
-            le <= most
+            grid.is_valid()
                 && c.df_env.len() == le
                 && c.envelopes.len() == le
                 && (c.envelopes.iter().enumerate())
@@ -657,5 +785,173 @@ mod tests {
         };
         header.write(&mut w);
         assert_eq!(w.bit_len(), 22);
+    }
+
+    /// Grids whose fields do not fit, or whose envelopes or noise floors
+    /// would be empty, are invalid, and do not fit any tables.
+    #[test]
+    fn invalid_grids_are_refused() {
+        let valid = [
+            Grid::FixFix {
+                envelopes: 2,
+                freq_res: true,
+            },
+            Grid::FixVar {
+                var_bord: 0,
+                rel: vec![4, 8],
+                pointer: 2,
+                freq_res: vec![true; 3],
+            },
+            Grid::VarFix {
+                var_bord: 3,
+                rel: vec![2, 2, 2],
+                pointer: 4,
+                freq_res: vec![false; 4],
+            },
+        ];
+        for grid in &valid {
+            assert!(grid.is_valid(), "{grid:?}");
+        }
+        let invalid = [
+            // Three envelopes are not a FIXFIX frame's.
+            Grid::FixFix {
+                envelopes: 3,
+                freq_res: true,
+            },
+            // To 16 with 8 and 8 before it: the first envelope is empty.
+            Grid::FixVar {
+                var_bord: 0,
+                rel: vec![8, 8],
+                pointer: 0,
+                freq_res: vec![true; 3],
+            },
+            // A border of 3 is not one bs_rel_bord codes.
+            Grid::FixVar {
+                var_bord: 0,
+                rel: vec![3],
+                pointer: 0,
+                freq_res: vec![true; 2],
+            },
+            // bs_var_bord beyond its 2 bits.
+            Grid::VarFix {
+                var_bord: 4,
+                rel: vec![2],
+                pointer: 0,
+                freq_res: vec![true; 2],
+            },
+            // A frequency resolution short.
+            Grid::VarFix {
+                var_bord: 0,
+                rel: vec![2],
+                pointer: 0,
+                freq_res: vec![true],
+            },
+            // middleBorder = LE + 1 - 3 = 0: the first noise floor empty.
+            Grid::FixVar {
+                var_bord: 0,
+                rel: vec![4],
+                pointer: 3,
+                freq_res: vec![true; 2],
+            },
+            // A pointer beyond the envelopes, past the grid.
+            Grid::FixVar {
+                var_bord: 0,
+                rel: vec![2, 2, 2],
+                pointer: 7,
+                freq_res: vec![true; 4],
+            },
+            // A pointer beyond its bits.
+            Grid::VarFix {
+                var_bord: 0,
+                rel: vec![4],
+                pointer: 4,
+                freq_res: vec![true; 2],
+            },
+            // Borders that cross: 3 + 8 + 8 past 16.
+            Grid::VarVar {
+                var_bord_0: 3,
+                var_bord_1: 0,
+                rel_0: vec![8, 8],
+                rel_1: vec![],
+                pointer: 0,
+                freq_res: vec![true; 3],
+            },
+            // Six envelopes, beyond 4.6.18.3.6's five.
+            Grid::VarVar {
+                var_bord_0: 0,
+                var_bord_1: 3,
+                rel_0: vec![2, 2, 2],
+                rel_1: vec![2, 2],
+                pointer: 0,
+                freq_res: vec![true; 6],
+            },
+        ];
+        let tables = BandTables::new(
+            44_100,
+            BandParameters {
+                start_freq: 5,
+                stop_freq: 9,
+                freq_scale: BandParameters::DEFAULT_FREQ_SCALE,
+                alter_scale: BandParameters::DEFAULT_ALTER_SCALE,
+                xover_band: 0,
+                noise_bands: BandParameters::DEFAULT_NOISE_BANDS,
+            },
+        )
+        .unwrap();
+        for grid in invalid {
+            assert!(!grid.is_valid(), "{grid:?}");
+            let le = grid.envelopes();
+            let data = ChannelData {
+                df_env: vec![false; le],
+                df_noise: vec![false; grid.noise_floors()],
+                invf: vec![0; tables.n_q()],
+                envelopes: (0..le)
+                    .map(|l| {
+                        let high = grid.freq_res(l.min(match &grid {
+                            Grid::FixFix { .. } => 0,
+                            Grid::FixVar { freq_res, .. }
+                            | Grid::VarFix { freq_res, .. }
+                            | Grid::VarVar { freq_res, .. } => freq_res.len().saturating_sub(1),
+                        }));
+                        vec![0; tables.envelope(high).len() - 1]
+                    })
+                    .collect(),
+                noise: vec![vec![0; tables.n_q()]; grid.noise_floors()],
+                add_harmonic: None,
+            };
+            assert!(!ElementData::Single(grid, data).fits(&tables));
+        }
+    }
+
+    /// Under a header of 3.0 dB steps, a pair without coupling whose grids
+    /// disagree on setting `bs_amp_res` to 0 is ambiguous, and is not
+    /// written; with grids that agree, or a header of 1.5 dB steps, it is
+    /// not.
+    #[test]
+    fn a_pair_of_grids_that_disagree_on_amp_res_is_ambiguous() {
+        let fixfix = |envelopes| Grid::FixFix {
+            envelopes,
+            freq_res: true,
+        };
+        let channel = ChannelData {
+            df_env: Vec::new(),
+            df_noise: Vec::new(),
+            invf: Vec::new(),
+            envelopes: Vec::new(),
+            noise: Vec::new(),
+            add_harmonic: None,
+        };
+        let pair = |a, b| {
+            ElementData::Independent([fixfix(a), fixfix(b)], [channel.clone(), channel.clone()])
+        };
+        assert!(!pair(1, 4).amp_res_is_unambiguous(true));
+        assert!(!pair(2, 1).amp_res_is_unambiguous(true));
+        assert!(pair(1, 4).amp_res_is_unambiguous(false));
+        assert!(pair(1, 1).amp_res_is_unambiguous(true));
+        assert!(pair(2, 4).amp_res_is_unambiguous(true));
+        assert!(pair(2, 4).amp_res(true));
+        assert!(!pair(1, 1).amp_res(true));
+        let coupled = ElementData::Coupled(fixfix(1), [channel.clone(), channel]);
+        assert!(coupled.amp_res_is_unambiguous(true));
     }
 }

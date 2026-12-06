@@ -398,3 +398,87 @@ fn ffmpeg_and_faad_read_the_escaped_length_of_sbr_payloads() {
         }
     }
 }
+
+/// The energy in dB of `x`.
+fn energy_db(x: &[f64]) -> f64 {
+    10.0 * (x.iter().map(|x| x * x).sum::<f64>() + 1e-12).log10()
+}
+
+/// The end of the input is decoded: inputs whose last sample is the last
+/// of the decoded output's last frame, [`DELAY`] late, and one sample
+/// longer, which takes a frame more, each ending in a burst of a tone
+/// within the core's band, decode with the burst at its level, in place.
+/// A frame lost at the end, or the samples past the last whole block of
+/// the input, would leave silence there.
+#[test]
+fn ffmpeg_and_faad_decode_the_end_of_the_input() {
+    let fs = 44_100;
+    let (header, _) = header(fs, 0.12 * f64::from(fs));
+    let output_frames = 24;
+    let fits = output_frames * 2 * FRAME_SAMPLES - DELAY;
+    let tail = 300;
+    for (len, expected_frames) in [(fits, output_frames), (fits + 1, output_frames + 1)] {
+        let quiet = noise(len, 3);
+        let input: Vec<f64> = (0..len)
+            .map(|t| {
+                if t >= len - tail {
+                    0.3 * (TAU * 1000.0 * t as f64 / f64::from(fs)).sin()
+                } else {
+                    0.01 * quiet[t]
+                }
+            })
+            .collect();
+        let stream = encode(std::slice::from_ref(&input), fs, 24_000, header);
+        assert_eq!(frames(&stream).len(), expected_frames, "{len} samples");
+        let original = energy_db(&input[len - tail..]);
+        for (name, decode) in [
+            ("ffmpeg", ffmpeg_decode as fn(&[u8]) -> _),
+            ("faad", faad_decode),
+        ] {
+            let (decoded, _, channels) = decode(&stream);
+            assert_eq!(decoded.diagnostics, "", "{name}, {len} samples");
+            let decoded = channel(&decoded.samples, channels, 0);
+            assert_eq!(decoded.len(), 2 * FRAME_SAMPLES * expected_frames);
+            let end = &decoded[DELAY + len - tail..DELAY + len];
+            let difference = energy_db(end) - original;
+            assert!(
+                difference.abs() < 1.5,
+                "{name}, {len} samples: the end {difference:.2} dB off"
+            );
+        }
+    }
+}
+
+/// A pair coded with envelopes in steps of 3.0 dB, its channels' grids
+/// made to agree on `bs_amp_res` where one is steady and the other has
+/// bursts, decodes as the others do.
+#[test]
+fn ffmpeg_and_faad_decode_a_pair_in_steps_of_3_db() {
+    let fs = 44_100;
+    let (header, bands) = header(fs, 0.12 * f64::from(fs));
+    let header = Header {
+        amp_res: true,
+        ..header
+    };
+    let len = 2 * fs as usize;
+    let steady: Vec<f64> = noise(len, 4).iter().map(|x| 0.1 * x).collect();
+    let input = vec![steady, signal(fs, 2.0, 5, 0)];
+    let stream = encode(&input, fs, 64_000, header);
+    for (name, decode) in [
+        ("ffmpeg", ffmpeg_decode as fn(&[u8]) -> _),
+        ("faad", faad_decode),
+    ] {
+        let (decoded, _, channels) = decode(&stream);
+        assert_eq!(decoded.diagnostics, "", "{name}");
+        for (c, original) in input.iter().enumerate() {
+            let decoded = channel(&decoded.samples, channels, c);
+            check_channel(
+                original,
+                &decoded,
+                fs,
+                &bands,
+                &format!("{name}, channel {c}"),
+            );
+        }
+    }
+}

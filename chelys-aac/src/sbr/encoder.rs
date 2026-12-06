@@ -119,6 +119,16 @@ impl ElementEncoder {
         self.kind
     }
 
+    /// The most subband samples a channel holds.
+    #[cfg(test)]
+    pub fn held(&self) -> usize {
+        self.channels
+            .iter()
+            .map(|c| c.history.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Analyzes the next [`SUBBAND_SAMPLES`] of each channel in `input`,
     /// and appends to each channel's `core` the 32 samples at half the
     /// sampling frequency that its lower subbands, up to the SBR range's
@@ -165,7 +175,14 @@ impl ElementEncoder {
     }
 
     /// The SBR payload of frame `n`, the next, with `header` where `send`
-    /// is set: none for a low frequency enhancement channel.
+    /// is set, of at most `budget` bits of fill element (see
+    /// [`SbrFill::bits`]): none for a low frequency enhancement channel.
+    ///
+    /// A payload estimated as the signal asks that takes more than
+    /// `budget` is estimated again with one envelope of low resolution,
+    /// and, if that takes more too, made [flat](Self::flat_bits), whose
+    /// bits do not depend on the signal. The caller keeps `budget` at or
+    /// above those bits.
     ///
     /// # Panics
     ///
@@ -176,6 +193,7 @@ impl ElementEncoder {
         header: &Header,
         bands: &BandTables,
         send: bool,
+        budget: u32,
     ) -> Option<SbrFill> {
         assert!(self.ready(n), "frame {n} before its subband samples");
         if self.kind == ElementKind::Lfe {
@@ -193,19 +211,69 @@ impl ElementEncoder {
                 channel.noise = None;
             }
         }
-        let grids: Vec<Grid> = windows.iter().map(|x| choose_grid(x, bands)).collect();
-        let data = match &windows[..] {
+        let chosen: Vec<Grid> = windows.iter().map(|x| choose_grid(x, bands)).collect();
+        let mut plan = self.plan(&windows, chosen, header, bands, send, false);
+        if plan.fill.bits() > budget {
+            plan = self.plan(
+                &windows,
+                one_envelope(windows.len()),
+                header,
+                bands,
+                send,
+                false,
+            );
+        }
+        if plan.fill.bits() > budget {
+            plan = self.plan(
+                &windows,
+                one_envelope(windows.len()),
+                header,
+                bands,
+                send,
+                true,
+            );
+            debug_assert!(plan.fill.bits() <= budget, "a flat payload over its budget");
+        }
+        for (state, channel) in plan.states.into_iter().zip(&mut self.channels) {
+            state.apply(channel);
+        }
+        if plan.coupled.is_some() {
+            self.coupled = plan.coupled;
+        }
+        // Drop the subband samples that no later frame reaches.
+        let keep_from = window_start(n + 1);
+        for channel in &mut self.channels {
+            let first = self.analyzed - channel.history.len() as i64;
+            let drop = (keep_from - first).clamp(0, channel.history.len() as i64);
+            channel.history.drain(..drop as usize);
+        }
+        Some(plan.fill)
+    }
+
+    /// The payload of the frame of `windows` with `grids`, its values
+    /// [flat](Self::flat_bits) where `flat`, and what a decoder holds of
+    /// each channel after it; of a pair, with or without coupling,
+    /// whichever takes fewer bits.
+    fn plan(
+        &self,
+        windows: &[Vec<[Complex; 64]>],
+        grids: Vec<Grid>,
+        header: &Header,
+        bands: &BandTables,
+        send: bool,
+        flat: bool,
+    ) -> Plan {
+        let (data, states, coupled) = match windows {
             [x] => {
-                let (data, state) = single(&self.channels[0], x, &grids[0], header, bands);
-                state.apply(&mut self.channels[0]);
-                data
+                let (data, state) = single(&self.channels[0], x, &grids[0], header, bands, flat);
+                (data, vec![state], None)
             }
             [left, right] => {
                 let mut best: Option<(ElementData, [ChannelState; 2], usize, bool)> = None;
                 for coupled in [false, true] {
                     // Nothing is coded in time across a change of coupling,
-                    // whose values mean other things.
-                    let continues = self.coupled.is_none_or(|c| c == coupled);
+                    // whose values mean other things, nor in a flat payload.
+                    let continues = !flat && self.coupled.is_none_or(|c| c == coupled);
                     let grids = [grids[0].clone(), grids[1].clone()];
                     let (data, states) = pair(
                         &self.channels,
@@ -215,33 +283,80 @@ impl ElementEncoder {
                         bands,
                         coupled,
                         continues,
+                        flat,
                     );
                     let bits = payload_bits(header, send, &data);
                     if best.as_ref().is_none_or(|b| bits < b.2) {
                         best = Some((data, states, bits, coupled));
                     }
                 }
-                let (data, [s0, s1], _, coupled) = best.expect("two candidates");
-                s0.apply(&mut self.channels[0]);
-                s1.apply(&mut self.channels[1]);
-                self.coupled = Some(coupled);
-                data
+                let (data, states, _, coupled) = best.expect("two candidates");
+                (data, Vec::from(states), Some(coupled))
             }
             _ => unreachable!("an element of one or two channels"),
         };
         debug_assert!(data.fits(bands));
-        // Drop the subband samples that no later frame reaches.
-        let keep_from = window_start(n + 1);
-        for channel in &mut self.channels {
-            let first = self.analyzed - channel.history.len() as i64;
-            let drop = (keep_from - first).clamp(0, channel.history.len() as i64);
-            channel.history.drain(..drop as usize);
-        }
+        debug_assert!(data.amp_res_is_unambiguous(header.amp_res));
         let mut w = BitWriter::new();
         write_extension_data(&mut w, send.then_some(header), header.amp_res, &data);
         let len = w.bit_len();
-        Some(SbrFill::new(w.into_bytes(), len))
+        Plan {
+            fill: SbrFill::new(w.into_bytes(), len),
+            states,
+            coupled,
+        }
     }
+
+    /// The bits of fill element of a flat payload of an element of `kind`
+    /// with `header`, where it is sent: of one envelope of low resolution
+    /// and one noise floor, each coded in frequency, its values the same in
+    /// every band, so that each band after the first takes the codeword of
+    /// a difference of 0. They do not depend on the signal: the most
+    /// [`Self::frame`] takes of a budget at least as large.
+    pub fn flat_bits(kind: ElementKind, header: &Header, bands: &BandTables) -> u32 {
+        if kind == ElementKind::Lfe {
+            return 0;
+        }
+        let encoder = Self::new(kind);
+        let silence = vec![vec![[Complex::default(); 64]; WINDOW]; kind.channels()];
+        let grids = one_envelope(kind.channels());
+        (encoder
+            .plan(&silence, grids, header, bands, true, true)
+            .fill)
+            .bits()
+    }
+}
+
+/// A payload as [`ElementEncoder::plan`] makes it.
+struct Plan {
+    fill: SbrFill,
+    states: Vec<ChannelState>,
+    /// Of a pair, whether it is coded with coupling.
+    coupled: Option<bool>,
+}
+
+/// The grids of a frame of one envelope of low resolution, for each of
+/// `channels`.
+fn one_envelope(channels: usize) -> Vec<Grid> {
+    vec![
+        Grid::FixFix {
+            envelopes: 1,
+            freq_res: false,
+        };
+        channels
+    ]
+}
+
+/// `values` made flat: each the mean of its envelope's or noise floor's,
+/// rounded to a multiple of `delta`.
+fn flatten(values: Vec<Vec<i32>>, delta: i32) -> Vec<Vec<i32>> {
+    (values.into_iter())
+        .map(|v| {
+            let mean = f64::from(v.iter().sum::<i32>()) / v.len() as f64;
+            let flat = (mean / f64::from(delta)).round() as i32 * delta;
+            vec![flat; v.len()]
+        })
+        .collect()
 }
 
 /// The encoder's subband sample at which frame `n`'s analysis starts,
@@ -383,6 +498,14 @@ fn code_channel(
             invf: modes,
             envelopes: sent_env,
             noise: sent_noise,
+            // Spec reading: 4.B.18.5 has the encoder assess which strong
+            // tonal components of the original's high band the HF
+            // generator will miss, and send them as sinusoids to add
+            // (Table 4.79). This encoder does not assess them yet, and
+            // adds none: a deliberate, temporary departure from 4.B.18.5,
+            // until it is implemented. The payload stays valid; such a
+            // component is reconstructed only as far as the patched low
+            // band and the noise floor give it.
             add_harmonic: None,
         },
         state,
@@ -406,16 +529,18 @@ fn noise_floors(
     )
 }
 
-/// The payload of a single channel element.
+/// The payload of a single channel element, its values flat where
+/// `flat` (see [`ElementEncoder::flat_bits`]).
 fn single(
     channel: &Channel,
     x: &[[Complex; 64]],
     grid: &Grid,
     header: &Header,
     bands: &BandTables,
+    flat: bool,
 ) -> (ElementData, ChannelState) {
     let amp_res = header.amp_res && !grid.forces_fine_steps();
-    let envelopes = (energies(&x[LEAD..], grid, bands).iter())
+    let envelopes: Vec<Vec<i32>> = (energies(&x[LEAD..], grid, bands).iter())
         .map(|e| {
             e.iter()
                 .map(|&e| quantize_level(decoder_scale(e), amp_res))
@@ -428,12 +553,17 @@ fn single(
         &[&channel.filtering],
         bands,
     );
-    let noise = (noise_floors(&analysis, channel, &modes, grid, bands).iter())
+    let noise: Vec<Vec<i32>> = (noise_floors(&analysis, channel, &modes, grid, bands).iter())
         .map(|q| q.iter().map(|&q| quantize_noise(q)).collect())
         .collect();
+    let (envelopes, noise) = if flat {
+        (flatten(envelopes, 1), flatten(noise, 1))
+    } else {
+        (envelopes, noise)
+    };
     let (data, state) = code_channel(
         channel,
-        true,
+        !flat,
         grid,
         bands,
         envelopes,
@@ -447,7 +577,11 @@ fn single(
 
 /// The payload of a channel pair element, with or without coupling, of
 /// the channels' `grids`: with coupling, that of the more envelopes,
-/// which both channels share.
+/// which both channels share; without, each its own, but that a grid of
+/// one envelope takes two where the other's is not of one and the header
+/// is of 3.0 dB steps (see [`agree_on_amp_res`]). Its values are flat
+/// where `flat` (see [`ElementEncoder::flat_bits`]).
+#[allow(clippy::too_many_arguments)]
 fn pair(
     channels: &[Channel],
     [left, right]: [&[[Complex; 64]]; 2],
@@ -456,6 +590,7 @@ fn pair(
     bands: &BandTables,
     coupled: bool,
     continues: bool,
+    flat: bool,
 ) -> (ElementData, [ChannelState; 2]) {
     let analyses = [
         ChannelAnalysis::new(left, bands),
@@ -472,21 +607,21 @@ fn pair(
         let amp_res = header.amp_res && !grid.forces_fine_steps();
         let modes = noise::inverse_filtering(&analyses, &states, bands);
         let [mean, ratio] = coupled_energies(&left[LEAD..], &right[LEAD..], grid, bands);
-        let level = (mean.iter())
+        let level: Vec<Vec<i32>> = (mean.iter())
             .map(|e| {
                 e.iter()
                     .map(|&e| quantize_level(decoder_scale(e), amp_res))
                     .collect()
             })
             .collect();
-        let balance = (ratio.iter())
+        let balance: Vec<Vec<i32>> = (ratio.iter())
             .map(|e| e.iter().map(|&r| quantize_balance(r, amp_res)).collect())
             .collect();
         let q = [
             noise_floors(&analyses[0], &channels[0], &modes, grid, bands),
             noise_floors(&analyses[1], &channels[1], &modes, grid, bands),
         ];
-        let noise_level = (q[0].iter().zip(&q[1]))
+        let noise_level: Vec<Vec<i32>> = (q[0].iter().zip(&q[1]))
             .map(|(l, r)| {
                 l.iter()
                     .zip(r)
@@ -494,7 +629,7 @@ fn pair(
                     .collect()
             })
             .collect();
-        let noise_balance = (q[0].iter().zip(&q[1]))
+        let noise_balance: Vec<Vec<i32>> = (q[0].iter().zip(&q[1]))
             .map(|(l, r)| {
                 l.iter()
                     .zip(r)
@@ -502,6 +637,17 @@ fn pair(
                     .collect()
             })
             .collect();
+        // The balance's values are even (4.6.18.3.6).
+        let (level, balance, noise_level, noise_balance) = if flat {
+            (
+                flatten(level, 1),
+                flatten(balance, 2),
+                flatten(noise_level, 1),
+                flatten(noise_balance, 2),
+            )
+        } else {
+            (level, balance, noise_level, noise_balance)
+        };
         let (c0, s0) = code_channel(
             &channels[0],
             continues,
@@ -528,10 +674,11 @@ fn pair(
         c1.invf = Vec::new();
         (ElementData::Coupled(grid.clone(), [c0, c1]), [s0, s1])
     } else {
+        let grids = agree_on_amp_res(grids, header.amp_res);
         let amp_res = header.amp_res && !grids.iter().any(Grid::forces_fine_steps);
         let mut coded = (analyses.iter().zip(channels).zip([left, right]).zip(&grids)).map(
             |(((analysis, channel), x), grid)| {
-                let envelopes = (energies(&x[LEAD..], grid, bands).iter())
+                let envelopes: Vec<Vec<i32>> = (energies(&x[LEAD..], grid, bands).iter())
                     .map(|e| {
                         e.iter()
                             .map(|&e| quantize_level(decoder_scale(e), amp_res))
@@ -543,9 +690,15 @@ fn pair(
                     &[&channel.filtering],
                     bands,
                 );
-                let noise = (noise_floors(analysis, channel, &modes, grid, bands).iter())
-                    .map(|q| q.iter().map(|&q| quantize_noise(q)).collect())
-                    .collect();
+                let noise: Vec<Vec<i32>> = (noise_floors(analysis, channel, &modes, grid, bands)
+                    .iter())
+                .map(|q| q.iter().map(|&q| quantize_noise(q)).collect())
+                .collect();
+                let (envelopes, noise) = if flat {
+                    (flatten(envelopes, 1), flatten(noise, 1))
+                } else {
+                    (envelopes, noise)
+                };
                 code_channel(
                     channel,
                     continues,
@@ -563,4 +716,27 @@ fn pair(
         let (c1, s1) = coded.next().expect("right");
         (ElementData::Independent(grids, [c0, c1]), [s0, s1])
     }
+}
+
+/// The grids of a pair without coupling, made to agree on whether they set
+/// `bs_amp_res` to 0 (Table 4.74) where the header's `amp_res` is set:
+/// where one is a `FIXFIX` frame of one envelope and the other is not, it
+/// becomes one of two envelopes of the same resolution, which sets
+/// nothing (see [`ElementData::amp_res`] for the ambiguity this avoids).
+fn agree_on_amp_res(grids: [Grid; 2], header_amp_res: bool) -> [Grid; 2] {
+    let [g0, g1] = grids;
+    if !header_amp_res || g0.forces_fine_steps() == g1.forces_fine_steps() {
+        return [g0, g1];
+    }
+    let two = |g: Grid| match g {
+        Grid::FixFix {
+            envelopes: 1,
+            freq_res,
+        } => Grid::FixFix {
+            envelopes: 2,
+            freq_res,
+        },
+        g => g,
+    };
+    [two(g0), two(g1)]
 }

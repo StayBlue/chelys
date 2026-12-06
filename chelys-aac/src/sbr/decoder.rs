@@ -252,7 +252,15 @@ pub fn data(
         )
     } else {
         let (g0, g1) = (grid(r), grid(r));
-        let amp_res = header_amp_res && !g0.forces_fine_steps() && !g1.forces_fine_steps();
+        // The encoder writes no pair whose grids disagree on bs_amp_res
+        // under a header of 3.0 dB steps, which the syntax leaves
+        // ambiguous (see `ElementData::amp_res`); with grids that agree,
+        // the value is the same for both channels, as read here.
+        assert!(
+            !header_amp_res || g0.forces_fine_steps() == g1.forces_fine_steps(),
+            "a pair without coupling whose grids disagree on bs_amp_res"
+        );
+        let amp_res = header_amp_res && !g0.forces_fine_steps();
         let (df_env0, df_noise0) = dtdf(r, &g0);
         let (df_env1, df_noise1) = dtdf(r, &g1);
         let (invf0, invf1) = (invf(r, bands), invf(r, bands));
@@ -513,7 +521,17 @@ mod tests {
                     ],
                 ),
             ));
-            let other = grids()[(i as usize + 1) % 5].clone();
+            // The other channel's grid agrees with this one's on
+            // bs_amp_res, as the encoder's do under a header of 3.0 dB
+            // steps (see `ElementData::amp_res`).
+            let other = if grid.forces_fine_steps() {
+                Grid::FixFix {
+                    envelopes: 1,
+                    freq_res: false,
+                }
+            } else {
+                grids()[(i as usize) % 4 + 1].clone()
+            };
             cases.push((
                 true,
                 ElementData::Independent(
@@ -525,8 +543,26 @@ mod tests {
                 ),
             ));
         }
-        for (pair, data) in cases {
+        // Grids that disagree, under a header of 1.5 dB steps, where every
+        // reading gives both channels 1.5 dB.
+        let fine = Header {
+            amp_res: false,
+            ..header
+        };
+        let [one, four] = [&grids()[0], &grids()[1]];
+        let mixed = ElementData::Independent(
+            [one.clone(), four.clone()],
+            [
+                channel(one, &bands, 7, false, true),
+                channel(four, &bands, 8, false, true),
+            ],
+        );
+        for (pair, data, header) in (cases.into_iter())
+            .map(|(pair, data)| (pair, data, header))
+            .chain([(true, mixed, fine)])
+        {
             assert!(data.fits(&bands));
+            assert!(data.amp_res_is_unambiguous(header.amp_res));
             for send in [false, true] {
                 let mut w = BitWriter::new();
                 write_extension_data(&mut w, send.then_some(&header), header.amp_res, &data);

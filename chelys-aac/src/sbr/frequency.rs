@@ -29,6 +29,19 @@ impl BandParameters {
     pub const DEFAULT_FREQ_SCALE: u8 = 2;
     pub const DEFAULT_ALTER_SCALE: bool = true;
     pub const DEFAULT_NOISE_BANDS: u8 = 2;
+
+    /// Whether each field fits the bits `sbr_header()` gives it (Table
+    /// 4.68): `bs_start_freq` and `bs_stop_freq` 4, `bs_xover_band` 3,
+    /// `bs_freq_scale` and `bs_noise_bands` 2. The tables are made from
+    /// the fields as a decoder reads them, so a field that does not fit
+    /// would give the encoder tables other than the decoder's.
+    pub fn fit_their_fields(&self) -> bool {
+        self.start_freq < 16
+            && self.stop_freq < 16
+            && self.xover_band < 8
+            && self.freq_scale < 4
+            && self.noise_bands < 4
+    }
 }
 
 /// The frequency band tables of a header, in QMF subbands.
@@ -62,6 +75,9 @@ pub struct Patch {
 /// requirements of 4.6.18.3.6.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BandError {
+    /// A field does not fit its bits in `sbr_header()` (see
+    /// [`BandParameters::fit_their_fields`]).
+    Field,
     /// The master table is only defined for `k2 > k0`.
     Empty,
     /// The SBR range spans more subbands than `k2 - k0` may.
@@ -131,28 +147,31 @@ fn stop_min(fs_sbr: u32) -> i64 {
     nint(hz * 128.0 / f64::from(fs_sbr))
 }
 
-/// `k0` of 4.6.18.3.2.1, from `bs_start_freq`.
+/// `k0` of 4.6.18.3.2.1, from `bs_start_freq`; none for a field beyond
+/// its 4 bits, or an `FsSBR` without offsets.
 pub fn k0(fs_sbr: u32, start_freq: u8) -> Option<usize> {
-    let offset = offsets(fs_sbr)?[usize::from(start_freq & 0xf)];
+    let offset = *offsets(fs_sbr)?.get(usize::from(start_freq))?;
     usize::try_from(start_min(fs_sbr) + offset).ok()
 }
 
-/// `k2` of 4.6.18.3.2.1, from `bs_stop_freq` and `k0`.
-pub fn k2(fs_sbr: u32, stop_freq: u8, k0: usize) -> usize {
+/// `k2` of 4.6.18.3.2.1, from `bs_stop_freq` and `k0`; none for a field
+/// beyond its 4 bits.
+pub fn k2(fs_sbr: u32, stop_freq: u8, k0: usize) -> Option<usize> {
     let k0 = k0 as i64;
     let k2 = match stop_freq {
         14 => 2 * k0,
         15 => 3 * k0,
+        16.. => return None,
         _ => {
             let stop_min = stop_min(fs_sbr);
             let min = stop_min as f64;
             let at = |p: i64| nint(min * (64.0 / min).powf(p as f64 / 13.0));
             let mut stop_dk: Vec<i64> = (0..=12).map(|p| at(p + 1) - at(p)).collect();
             stop_dk.sort_unstable();
-            stop_min + stop_dk[..usize::from(stop_freq & 0xf)].iter().sum::<i64>()
+            stop_min + stop_dk[..usize::from(stop_freq)].iter().sum::<i64>()
         }
     };
-    k2.min(64) as usize
+    Some(k2.min(64) as usize)
 }
 
 /// `fMaster` for `bs_freq_scale` 0 (Figure 4.39).
@@ -271,8 +290,11 @@ impl BandTables {
     /// patches (Figure 4.48); or why the fields give none, or tables that
     /// break the requirements of 4.6.18.3.6.
     pub fn new(fs_sbr: u32, params: BandParameters) -> Result<Self, BandError> {
+        if !params.fit_their_fields() {
+            return Err(BandError::Field);
+        }
         let k0 = k0(fs_sbr, params.start_freq).ok_or(BandError::Empty)?;
-        let k2 = k2(fs_sbr, params.stop_freq, k0);
+        let k2 = k2(fs_sbr, params.stop_freq, k0).ok_or(BandError::Field)?;
         if k2 <= k0 {
             return Err(BandError::Empty);
         }
@@ -281,8 +303,7 @@ impl BandTables {
         }
         let master = match params.freq_scale {
             0 => master_linear(k0, k2, params.alter_scale)?,
-            1..=3 => master_warped(k0, k2, params.freq_scale, params.alter_scale)?,
-            _ => return Err(BandError::Empty),
+            _ => master_warped(k0, k2, params.freq_scale, params.alter_scale)?,
         };
         let n_master = master.len() - 1;
         let xover = usize::from(params.xover_band);
@@ -471,8 +492,61 @@ mod tests {
         // offset of bs_start_freq 5 is 2.
         assert_eq!(k0(44_100, 5), Some(14));
         // stopMin = NINT(8000 * 128 / 44100) = NINT(23.22) = 23.
-        assert_eq!(k2(44_100, 0, 14), 23);
-        assert_eq!(k2(44_100, 14, 14), 28);
-        assert_eq!(k2(44_100, 15, 30), 64);
+        assert_eq!(k2(44_100, 0, 14), Some(23));
+        assert_eq!(k2(44_100, 14, 14), Some(28));
+        assert_eq!(k2(44_100, 15, 30), Some(64));
+    }
+
+    /// Fields beyond their bits in `sbr_header()` give no tables, rather
+    /// than tables of the bits a decoder would read of them.
+    #[test]
+    fn fields_beyond_their_bits_give_no_tables() {
+        assert_eq!(k0(44_100, 16), None);
+        assert_eq!(k2(44_100, 16, 14), None);
+        assert_eq!(k2(44_100, 30, 14), None);
+        let fields = [
+            BandParameters {
+                stop_freq: 30,
+                ..params(5, 9)
+            },
+            BandParameters {
+                start_freq: 21,
+                ..params(5, 9)
+            },
+            // Eight bands of high resolution, but 8 would be written as
+            // 0 in 3 bits, which gives sixteen.
+            BandParameters {
+                freq_scale: 2,
+                xover_band: 8,
+                ..params(5, 9)
+            },
+            BandParameters {
+                freq_scale: 4,
+                ..params(5, 9)
+            },
+            BandParameters {
+                noise_bands: 4,
+                ..params(5, 9)
+            },
+        ];
+        for params in fields {
+            assert_eq!(
+                BandTables::new(44_100, params),
+                Err(BandError::Field),
+                "{params:?}"
+            );
+        }
+        // In range, the crossover is checked against the master table.
+        assert!(BandTables::new(44_100, params(5, 9)).unwrap().master.len() - 1 > 7);
+        assert!(
+            BandTables::new(
+                44_100,
+                BandParameters {
+                    xover_band: 7,
+                    ..params(5, 9)
+                }
+            )
+            .is_ok()
+        );
     }
 }

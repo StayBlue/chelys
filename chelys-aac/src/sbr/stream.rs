@@ -14,6 +14,7 @@ use super::bitstream::Header;
 use super::encoder::{ElementEncoder, SUBBAND_SAMPLES};
 use super::frequency::{BandError, BandTables};
 use super::qmf::DOWNSAMPLER_DELAY;
+use crate::channel_configuration::ElementKind;
 use crate::stream::{FRAME_SAMPLES, FrameSink, StreamConfig, StreamEncoder, StreamEnd};
 
 /// The samples by which a decoder's output lags the encoder's input, at
@@ -38,6 +39,34 @@ pub const DELAY: usize = DOWNSAMPLER_DELAY + 2 * crate::DELAY + DECODER_DELAY;
 /// `chelys-conformance`'s `aac_sbr`.
 pub const DECODER_DELAY: usize = 962;
 
+/// The lowest sampling frequency of SBR, in Hz, twice the core's.
+pub const MIN_SAMPLE_RATE: u32 = 16_000;
+
+/// The highest sampling frequency of SBR, in Hz, twice the core's: that
+/// of the output of a decoder of the HE AAC profile at levels 2 to 4,
+/// which above it gives its output at the core's sampling frequency, with
+/// the downsampled SBR tool (ISO/IEC 14496-3, 1.6.5.3).
+pub const MAX_SAMPLE_RATE: u32 = 48_000;
+
+/// Why an [`SbrStreamEncoder`] cannot be made of a configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    /// The core's configuration is not [valid](StreamConfig::is_valid).
+    Core,
+    /// The SBR tool's sampling frequency, twice the core's, is outside
+    /// [`MIN_SAMPLE_RATE`] to [`MAX_SAMPLE_RATE`].
+    SampleRate,
+    /// A field of the header does not fit its bits in `sbr_header()` (see
+    /// [`Header::fits_its_fields`]).
+    Field,
+    /// The header's fields give no frequency band tables, or tables that
+    /// break the requirements of 4.6.18.3.6.
+    Bands(BandError),
+    /// The bitrate does not bring each frame the bits of the shortest SBR
+    /// payloads, with a header, besides the core's shortest frame.
+    Bitrate,
+}
+
 /// Encodes a stream of AAC-LC with SBR from PCM as it arrives, a frame for
 /// each 2048 samples of each channel.
 pub struct SbrStreamEncoder {
@@ -45,6 +74,9 @@ pub struct SbrStreamEncoder {
     header: Header,
     bands: BandTables,
     elements: Vec<ElementEncoder>,
+    /// The bits of fill element each element's payload may take in a
+    /// frame (see [`Self::new`]).
+    budgets: Vec<u32>,
     /// Each channel's samples not yet analyzed, fewer than
     /// [`SUBBAND_SAMPLES`].
     pending: Vec<Vec<f64>>,
@@ -57,22 +89,59 @@ pub struct SbrStreamEncoder {
     samples: u64,
     /// The samples at half the sampling frequency given to the core.
     core_samples: u64,
+    /// The most samples at half the sampling frequency, and subband
+    /// samples of a channel, held at once.
+    #[cfg(test)]
+    held: (usize, usize),
 }
 
 impl SbrStreamEncoder {
     /// A stream of the AAC core `core`, at half the sampling frequency, and
-    /// SBR with `header`; or why the header's fields give no frequency
-    /// band tables that meet the requirements of 4.6.18.3.6.
+    /// SBR with `header`; or why there can be none.
     ///
-    /// # Panics
-    ///
-    /// If the core's configuration is not
-    /// [valid](StreamConfig::is_valid).
-    pub fn new(core: StreamConfig, header: Header) -> Result<Self, BandError> {
+    /// Spec gap: 4.B.18 leaves the split of a frame's bits between the AAC
+    /// core and SBR to the encoder. Each frame's SBR payloads are estimated
+    /// first, and the core is coded in the bits they leave (see
+    /// `StreamEncoder::encode_frame`). They take at most the bits that
+    /// leave the core's shortest frame, of long windows and silent
+    /// channels, within the bits the rate brings each frame
+    /// ([`StreamConfig::max_sbr_bits`]), so that the core can be coded
+    /// whatever its reservoir holds; shared by the elements in proportion
+    /// to their channels. A payload over its element's share is estimated
+    /// again with one envelope of low resolution, and over it still, made
+    /// flat, of bits that do not depend on the signal (see
+    /// [`ElementEncoder::frame`]); a rate whose shares cannot carry the
+    /// flat payloads with a header is refused.
+    pub fn new(core: StreamConfig, header: Header) -> Result<Self, ConfigError> {
+        if !core.is_valid() {
+            return Err(ConfigError::Core);
+        }
         let fs_sbr = 2 * core.sampling_frequency.hz();
-        let bands = BandTables::new(fs_sbr, header.bands)?;
+        if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&fs_sbr) {
+            return Err(ConfigError::SampleRate);
+        }
+        if !header.fits_its_fields() {
+            return Err(ConfigError::Field);
+        }
+        let bands = BandTables::new(fs_sbr, header.bands).map_err(ConfigError::Bands)?;
         let kinds = core.channel_configuration.elements();
         let channels = core.channel_configuration.channels();
+        let max_sbr_bits = u64::from(core.max_sbr_bits());
+        let sbr_channels: u64 = (kinds.iter())
+            .filter(|&&kind| kind != ElementKind::Lfe)
+            .map(|kind| kind.channels() as u64)
+            .sum();
+        let budgets: Vec<u32> = (kinds.iter())
+            .map(|&kind| match kind {
+                ElementKind::Lfe => 0,
+                _ => (max_sbr_bits * kind.channels() as u64 / sbr_channels) as u32,
+            })
+            .collect();
+        if (kinds.iter().zip(&budgets))
+            .any(|(&kind, &budget)| ElementEncoder::flat_bits(kind, &header, &bands) > budget)
+        {
+            return Err(ConfigError::Bitrate);
+        }
         // The core codes no line above kx's: the decoder replaces the
         // subbands from kx up, each of 32 lines of 1024 (4.6.18.5).
         let core = StreamEncoder::new(core).with_line_limit(32 * bands.kx());
@@ -84,11 +153,14 @@ impl SbrStreamEncoder {
                 .iter()
                 .map(|&kind| ElementEncoder::new(kind))
                 .collect(),
+            budgets,
             pending: vec![Vec::with_capacity(SUBBAND_SAMPLES); channels],
             core_pending: vec![Vec::new(); channels],
             queued: 0,
             samples: 0,
             core_samples: 0,
+            #[cfg(test)]
+            held: (0, 0),
         })
     }
 
@@ -98,7 +170,8 @@ impl SbrStreamEncoder {
     }
 
     /// The sampling frequency of the input and of the decoded output, in
-    /// Hz: twice the core's.
+    /// Hz: twice the core's, at most [`MAX_SAMPLE_RATE`], at which a
+    /// decoder of the HE AAC profile gives its output.
     pub fn sample_rate(&self) -> u32 {
         2 * self.core.sample_rate()
     }
@@ -127,6 +200,12 @@ impl SbrStreamEncoder {
             at += take;
             if self.pending[0].len() == SUBBAND_SAMPLES {
                 self.analyze_pending();
+                // A frame's samples at a time, so that what is held stays
+                // bounded however long `channels` is.
+                if self.core_pending[0].len() >= FRAME_SAMPLES {
+                    self.queue_ready();
+                    self.code(out);
+                }
             }
         }
         self.samples += len as u64;
@@ -147,14 +226,20 @@ impl SbrStreamEncoder {
         for pending in &mut self.pending {
             pending.clear();
         }
+        #[cfg(test)]
+        {
+            let history = self.elements.iter().map(ElementEncoder::held).max();
+            self.held.0 = self.held.0.max(self.core_pending[0].len());
+            self.held.1 = self.held.1.max(history.unwrap_or(0));
+        }
     }
 
     /// Queues the SBR payloads of the frames that can be estimated.
     fn queue_ready(&mut self) {
         while self.elements.iter().all(|e| e.ready(self.queued)) {
             let send = self.queued % super::encoder::HEADER_INTERVAL == 0;
-            let payloads = (self.elements.iter_mut())
-                .map(|e| e.frame(self.queued, &self.header, &self.bands, send))
+            let payloads = (self.elements.iter_mut().zip(&self.budgets))
+                .map(|(e, &budget)| e.frame(self.queued, &self.header, &self.bands, send, budget))
                 .collect();
             self.core.push_sbr(payloads);
             self.queued += 1;
@@ -181,7 +266,8 @@ impl SbrStreamEncoder {
 
     /// Ends the stream: pads the input with silence, so that the decoded
     /// output holds all of it, [`DELAY`] samples late, and gives `out` the
-    /// frames left.
+    /// frames left. The end gives the samples each channel was given at
+    /// the SBR tool's sampling frequency, before the padding.
     pub fn finish<O: FrameSink + ?Sized>(mut self, out: &mut O) -> StreamEnd {
         // Frames enough for the decoded output to hold the input.
         let frames = (self.samples + DELAY as u64).div_ceil(2 * FRAME_SAMPLES as u64);
@@ -212,7 +298,10 @@ impl SbrStreamEncoder {
             }
         }
         self.code(out);
-        self.core.finish(out)
+        StreamEnd {
+            samples: self.samples,
+            ..self.core.finish(out)
+        }
     }
 }
 
@@ -227,7 +316,7 @@ mod tests {
     use crate::rate::Control;
     use crate::raw_data_block::decoder::{adts_frame, raw_data_block};
     use crate::sampling_frequency::SamplingFrequency;
-    use crate::sbr::bitstream::ElementData;
+    use crate::sbr::bitstream::{ChannelData, ElementData, Grid};
     use crate::sbr::decoder::{extension_payload, values};
     use crate::sbr::encoder::HEADER_INTERVAL;
     use crate::sbr::envelope::time_reference;
@@ -275,39 +364,270 @@ mod tests {
             .collect()
     }
 
-    fn encode(channels: &[Vec<f64>], bits_per_second: u32) -> (Vec<Vec<u8>>, BandTables) {
-        let config = StreamConfig {
+    /// The core's configuration of `channels` channels at 22.05 kHz.
+    fn config(channels: usize, bits_per_second: u32, control: Control) -> StreamConfig {
+        StreamConfig {
             sampling_frequency: SamplingFrequency::Hz22050,
-            channel_configuration: match channels.len() {
+            channel_configuration: match channels {
                 1 => ChannelConfiguration::Mono,
                 _ => ChannelConfiguration::Stereo,
             },
             bits_per_second,
-            control: Control::Constant,
+            control,
             framing: Framing::Adts,
             flags: Default::default(),
             crc_protected: false,
             noise_substitution: false,
-        };
-        let mut encoder = SbrStreamEncoder::new(config, header()).unwrap();
-        let bands = encoder.bands().clone();
+        }
+    }
+
+    /// The frames of `channels` given in pieces of `piece` samples, and
+    /// the stream's end.
+    fn encode_with(
+        channels: &[Vec<f64>],
+        config: StreamConfig,
+        header: Header,
+        piece: usize,
+    ) -> (Vec<Vec<u8>>, StreamEnd) {
+        let mut encoder = SbrStreamEncoder::new(config, header).unwrap();
         let mut frames = Vec::new();
         let mut sink = |frame: &[u8]| frames.push(frame.to_vec());
         let channels: Vec<&[f64]> = channels.iter().map(Vec::as_slice).collect();
-        // In pieces of a length that divides no block.
         let len = channels[0].len();
-        for start in (0..len).step_by(1001) {
+        for start in (0..len).step_by(piece.max(1)) {
             let piece: Vec<&[f64]> = channels
                 .iter()
-                .map(|c| &c[start..(start + 1001).min(len)])
+                .map(|c| &c[start..(start + piece).min(len)])
                 .collect();
             encoder.encode(&piece, &mut sink);
         }
         let end = encoder.finish(&mut sink);
         assert_eq!(end.frames as usize, frames.len());
+        assert_eq!(end.samples as usize, len);
         // The decoded output holds the input, DELAY samples late.
         assert!(2 * FRAME_SAMPLES * frames.len() >= len + DELAY);
+        (frames, end)
+    }
+
+    fn encode(channels: &[Vec<f64>], bits_per_second: u32) -> (Vec<Vec<u8>>, BandTables) {
+        let config = config(channels.len(), bits_per_second, Control::Constant);
+        let bands = BandTables::new(44_100, header().bands).unwrap();
+        // In pieces of a length that divides no block.
+        let (frames, _) = encode_with(channels, config, header(), 1001);
         (frames, bands)
+    }
+
+    /// Reads every frame's SBR payloads, checking that they fill their
+    /// fill elements, and gives them.
+    fn payloads(frames: &[Vec<u8>], pair: bool, header: Header) -> Vec<ElementData> {
+        (frames.iter())
+            .map(|frame| {
+                let block =
+                    raw_data_block(adts_frame(frame).raw_data_block, SamplingFrequency::Hz22050);
+                let fill = &block.fills[0];
+                let (read, _, _) = extension_payload(
+                    &fill.payload,
+                    fill.payload.len(),
+                    pair,
+                    44_100,
+                    Some(&header),
+                );
+                read.data
+            })
+            .collect()
+    }
+
+    /// The stream is the same however the input is cut, in pieces of a
+    /// sample, of a length that divides no block, of more than a frame, or
+    /// whole.
+    #[test]
+    fn the_stream_does_not_depend_on_how_the_input_is_cut() {
+        let len = 30_000;
+        let channels = vec![signal(len, 3, 0), signal(len, 4, 5000)];
+        let config = config(2, 48_000, Control::Constant);
+        let (whole, _) = encode_with(&channels, config, header(), len);
+        for piece in [1, 1001, 5000] {
+            let (frames, _) = encode_with(&channels, config, header(), piece);
+            assert!(frames == whole, "in pieces of {piece}");
+        }
+    }
+
+    /// A long input given at once is coded a frame at a time: what is held
+    /// stays within a frame or two, as it does in pieces.
+    #[test]
+    fn a_long_input_is_held_a_frame_at_a_time() {
+        let len = 44_100 * 10;
+        let input = signal(len, 13, 0);
+        let mut encoder =
+            SbrStreamEncoder::new(config(1, 24_000, Control::Constant), header()).unwrap();
+        let mut frames = 0;
+        encoder.encode(&[&input], &mut |_: &[u8]| frames += 1);
+        assert!(frames > 200);
+        let (core, history) = encoder.held;
+        assert!(core <= 2 * FRAME_SAMPLES, "{core} samples for the core");
+        assert!(
+            history <= 2 * super::super::encoder::FRAME_SUBBAND_SAMPLES,
+            "{history} subband samples"
+        );
+    }
+
+    /// The end counts the samples each channel was given at the SBR tool's
+    /// sampling frequency, not the core's, nor the padding: for no input,
+    /// an odd number of samples, and whole frames of the output.
+    #[test]
+    fn the_end_counts_the_samples_given() {
+        for len in [0, 1, 4097, 4096, 2 * FRAME_SAMPLES * 3] {
+            let channels = vec![noise(len, 9)];
+            let (frames, end) = encode_with(
+                &channels,
+                config(1, 24_000, Control::Constant),
+                header(),
+                777,
+            );
+            assert_eq!(end.samples, len as u64);
+            assert_eq!(
+                frames.len() as u64,
+                (len + DELAY).div_ceil(2 * FRAME_SAMPLES) as u64,
+                "{len} samples"
+            );
+        }
+    }
+
+    /// Sampling frequencies of SBR beyond 16 to 48 kHz, header fields
+    /// beyond their bits and cores that cannot be written are refused.
+    #[test]
+    fn configurations_are_checked() {
+        let at = |fs| StreamConfig {
+            sampling_frequency: fs,
+            ..config(1, 24_000, Control::Constant)
+        };
+        for fs in [
+            SamplingFrequency::Hz32000,
+            SamplingFrequency::Hz44100,
+            SamplingFrequency::Hz48000,
+        ] {
+            assert_eq!(
+                SbrStreamEncoder::new(at(fs), header()).err(),
+                Some(ConfigError::SampleRate)
+            );
+        }
+        let crossover = Header::new(
+            BandParameters {
+                xover_band: 8,
+                ..header().bands
+            },
+            false,
+        );
+        let limiter = Header {
+            limiter_gains: 4,
+            ..header()
+        };
+        for header in [crossover, limiter] {
+            assert_eq!(
+                SbrStreamEncoder::new(at(SamplingFrequency::Hz22050), header).err(),
+                Some(ConfigError::Field)
+            );
+        }
+        assert_eq!(
+            SbrStreamEncoder::new(config(1, 100, Control::Constant), header()).err(),
+            Some(ConfigError::Core)
+        );
+    }
+
+    /// At the lowest rate accepted, the stream is coded whatever the
+    /// signal, its payloads falling back to one envelope and to flat
+    /// values; a rate a bit per second lower is refused for its SBR. The
+    /// lowest rate of the core alone (1895 bit/s in mono) is.
+    #[test]
+    fn the_lowest_rate_accepted_codes_every_frame() {
+        let core_min = config(1, 0, Control::Constant).min_bits_per_second();
+        assert_eq!(
+            SbrStreamEncoder::new(config(1, core_min, Control::Constant), header()).err(),
+            Some(ConfigError::Bitrate)
+        );
+        let len = 44_100;
+        for channels in [
+            vec![signal(len, 5, 0)],
+            vec![signal(len, 5, 0), signal(len, 6, 7000)],
+        ] {
+            let n = channels.len();
+            let min = (1..200_000)
+                .find(|&bits| {
+                    SbrStreamEncoder::new(config(n, bits, Control::Constant), header()).is_ok()
+                })
+                .unwrap();
+            assert!(min > config(n, 0, Control::Constant).min_bits_per_second());
+            assert_eq!(
+                SbrStreamEncoder::new(config(n, min - 1, Control::Constant), header()).err(),
+                Some(ConfigError::Bitrate)
+            );
+            for control in [
+                Control::Constant,
+                Control::Mean,
+                Control::Variable {
+                    noise_offset_db: 0.0,
+                },
+            ] {
+                let (frames, _) = encode_with(&channels, config(n, min, control), header(), 4096);
+                let data = payloads(&frames, n == 2, header());
+                let one = |g: &Grid| g.envelopes() == 1 && !g.freq_res(0);
+                assert!(
+                    data.iter().any(|d| match d {
+                        ElementData::Single(g, _) | ElementData::Coupled(g, _) => one(g),
+                        ElementData::Independent(g, _) => g.iter().all(one),
+                    }),
+                    "{n} channels, {control:?}: no payload fell back"
+                );
+                // Flat: coded in frequency, every difference 0.
+                let flat = |c: &ChannelData| {
+                    !c.df_env.iter().chain(&c.df_noise).any(|&df| df)
+                        && (c.envelopes.iter().chain(&c.noise))
+                            .all(|v| v[1..].iter().all(|&d| d == 0))
+                };
+                assert!(
+                    data.iter().any(|d| match d {
+                        ElementData::Single(g, c) => one(g) && flat(c),
+                        ElementData::Coupled(g, c) => one(g) && c.iter().all(flat),
+                        ElementData::Independent(g, c) => g.iter().all(one) && c.iter().all(flat),
+                    }),
+                    "{n} channels, {control:?}: no payload made flat"
+                );
+            }
+        }
+    }
+
+    /// Under a header of 3.0 dB steps, a pair whose channels' grids would
+    /// disagree on setting `bs_amp_res` to 0 is coded with grids that
+    /// agree, and with 3.0 dB steps elsewhere.
+    #[test]
+    fn a_pair_is_coded_with_unambiguous_amp_res() {
+        let len = 44_100 * 2;
+        // A steady channel, of one envelope, and one of bursts, of four.
+        let steady: Vec<f64> = noise(len, 11).iter().map(|x| 0.1 * x).collect();
+        let bursts = signal(len, 12, 0);
+        let header = Header {
+            amp_res: true,
+            ..header()
+        };
+        let (frames, _) = encode_with(
+            &[steady, bursts],
+            config(2, 64_000, Control::Constant),
+            header,
+            4096,
+        );
+        let data = payloads(&frames, true, header);
+        let mut promoted = 0;
+        for d in &data {
+            assert!(d.amp_res_is_unambiguous(true), "{d:?}");
+            if let ElementData::Independent([g0, g1], _) = d {
+                let two = |g: &Grid| matches!(g, Grid::FixFix { envelopes: 2, .. });
+                if (two(g0) && g1.envelopes() == 4) || (two(g1) && g0.envelopes() == 4) {
+                    promoted += 1;
+                }
+            }
+        }
+        assert!(promoted > 0, "no pair of grids made to agree");
+        assert!(data.iter().any(|d| d.amp_res(true)), "no 3.0 dB steps");
     }
 
     /// What a decoder holds of a channel from the frame before: its last

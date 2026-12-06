@@ -157,10 +157,16 @@ impl StreamConfig {
     /// and a low frequency enhancement channel with long windows, its only
     /// ones (see [`CodedElement::lfe`]).
     fn shortest_frame_len(&self, windows: Windows, data_bytes: usize) -> usize {
+        let elements = self.silent_elements(windows);
+        let configuration = self.channel_configuration;
+        self.header_len() + raw_data_block::min_len(configuration, &elements, data_bytes)
+    }
+
+    /// The elements of [`Self::shortest_frame_len`]'s frame.
+    fn silent_elements(&self, windows: Windows) -> Vec<CodedElement> {
         let fs = self.sampling_frequency;
         let channel = CodedChannel::silent(windows, fs);
-        let configuration = self.channel_configuration;
-        let elements: Vec<CodedElement> = (configuration.elements().iter())
+        (self.channel_configuration.elements().iter())
             .map(|kind| match kind {
                 ElementKind::Single => CodedElement::single(channel.clone()),
                 ElementKind::Pair if element::SHARED_ATTACKS => {
@@ -169,8 +175,24 @@ impl StreamConfig {
                 ElementKind::Pair => CodedElement::pair(channel.clone(), channel.clone()),
                 ElementKind::Lfe => CodedElement::lfe(CodedChannel::silent(Windows::LONG_SINE, fs)),
             })
-            .collect();
-        self.header_len() + raw_data_block::min_len(configuration, &elements, data_bytes)
+            .collect()
+    }
+
+    /// The most bits of fill elements of SBR payloads (see
+    /// [`raw_data_block::sbr_bits`]) that each frame can carry: as many as
+    /// keep the shortest frame that carries them, that of long windows,
+    /// within the whole bytes the rate brings each frame, so that the
+    /// reservoir never runs below empty, as for data streams (see
+    /// [`Self::max_data_stream_bytes`]).
+    pub fn max_sbr_bits(&self) -> u32 {
+        let mean = u64::from(self.bits_per_second) * FRAME_SAMPLES as u64
+            / (8 * u64::from(self.sampling_frequency.hz()));
+        let elements = self.silent_elements(Windows::LONG_SINE);
+        let block: u32 = raw_data_block::overhead_bits(self.channel_configuration)
+            + elements.iter().map(CodedElement::bits).sum::<u32>();
+        let room = 8 * mean.saturating_sub(self.header_len() as u64);
+        room.saturating_sub(u64::from(block))
+            .min(u64::from(u32::MAX)) as u32
     }
 
     /// The lowest bitrate that brings each frame the bits of the shortest,
@@ -869,6 +891,11 @@ impl StreamEncoder {
         }
         let data = self.data.take_next_frame();
         let sbr = self.sbr.pop_front().unwrap_or_default();
+        // Spec gap: 4.B.18 leaves the split of a frame's bits between the
+        // AAC core and SBR to the encoder. The SBR payloads, estimated
+        // before the frame and within a budget (see
+        // `sbr::stream::SbrStreamEncoder::new`), take their bits first, as
+        // data streams do, and the core is coded in what they leave.
         let data_bits = data_stream::bits(data.len()) + raw_data_block::sbr_bits(&sbr);
         let afford_short = self.affords_short(data_bits);
         let noise_factor = self.rate.noise_factor();
