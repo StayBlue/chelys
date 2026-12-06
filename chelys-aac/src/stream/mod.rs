@@ -73,7 +73,10 @@ pub const INTENSITY_BITS_PER_SAMPLE: f64 = 0.75;
 /// track at 48 kbit/s and 48 at 64, and 0.058 and 0.102 on the 25 held-out
 /// tracks, where [`INTENSITY_BITS_PER_SAMPLE`] would leave it out. The
 /// limit is set at that of [`SBR_NOISE_BITS_PER_SAMPLE`], untested at
-/// higher rates.
+/// higher rates. It applies at every rate control, as that limit does, at
+/// a variable rate to its nominal rate, rather than the ramp by the noise
+/// offset of [`StreamConfig::intensity_border`], which was tuned without
+/// SBR; graded at constant rates only.
 pub const SBR_INTENSITY_BITS_PER_SAMPLE: f64 = 1.5;
 
 /// The most bits for each sample of each channel at which channels are
@@ -348,13 +351,13 @@ impl StreamConfig {
     /// stereo, if it is: Annex C's (see [`intensity::BORDER_HZ`]), where
     /// the stream has at most [`INTENSITY_BITS_PER_SAMPLE`] bits for each
     /// sample of each channel of the NCC, or [`SBR_INTENSITY_BITS_PER_SAMPLE`]
-    /// where it is the AAC core of SBR.
+    /// where it is the AAC core of SBR, at every rate control.
     ///
-    /// At a variable or mean rate, the border falls from half the sampling
-    /// frequency to Annex C's as the noise offset rises over
-    /// [`rate::INTENSITY_DB`], or at a mean rate the offset of its nominal
-    /// rate, evenly in the logarithm of the frequency, and stays at Annex
-    /// C's above.
+    /// At a variable or mean rate of a stream that is not the core of SBR,
+    /// the border falls from half the sampling frequency to Annex C's as
+    /// the noise offset rises over [`rate::INTENSITY_DB`], or at a mean rate
+    /// the offset of its nominal rate, evenly in the logarithm of the
+    /// frequency, and stays at Annex C's above.
     ///
     /// Spec gap: within their allowance, as at a variable rate, a pair's
     /// bands in intensity stereo can take more bits than coded apart, as
@@ -369,12 +372,12 @@ impl StreamConfig {
     /// box), on the tuning set at 64 kbit/s, the mean was -3.018 with it
     /// and -3.084 without, 44 of 51 tracks better with it.
     pub fn intensity_border(&self) -> Option<f64> {
+        let below = |limit| (self.bits_per_sample() <= limit).then_some(intensity::BORDER_HZ);
+        if self.sbr_core {
+            return below(SBR_INTENSITY_BITS_PER_SAMPLE);
+        }
         let Some(noise_offset_db) = self.variable_offset_db() else {
-            let limit = match self.sbr_core {
-                true => SBR_INTENSITY_BITS_PER_SAMPLE,
-                false => INTENSITY_BITS_PER_SAMPLE,
-            };
-            return (self.bits_per_sample() <= limit).then_some(intensity::BORDER_HZ);
+            return below(INTENSITY_BITS_PER_SAMPLE);
         };
         let (low, high) = rate::INTENSITY_DB.into_inner();
         let top = f64::from(self.sampling_frequency.hz()) / 2.0;
@@ -2194,6 +2197,35 @@ mod tests {
             for frame in &frames {
                 let mut r = BitReader::new(&frame[config.header_len()..]);
                 element(&mut r, config.sampling_frequency);
+            }
+        }
+    }
+
+    /// The core of SBR is coded in intensity stereo by its bits a sample
+    /// at every rate control, as it is coded by perceptual noise
+    /// substitution: at 22.05 kHz in stereo at 48 and 64 kbit/s, 1.09 and
+    /// 1.45 bits a sample, but not at 80, 1.81.
+    #[test]
+    fn the_core_of_sbr_takes_intensity_stereo_by_its_bits_at_every_rate() {
+        for bits_per_second in [48_000, 64_000, 80_000] {
+            let few = bits_per_second < 80_000;
+            for control in [
+                Control::Constant,
+                Control::Mean,
+                Control::Variable {
+                    noise_offset_db: 0.0,
+                },
+            ] {
+                let config = StreamConfig {
+                    sampling_frequency: SamplingFrequency::Hz22050,
+                    control,
+                    sbr_core: true,
+                    noise_substitution: true,
+                    ..config(Framing::Adts, bits_per_second)
+                };
+                let border = few.then_some(intensity::BORDER_HZ);
+                assert_eq!(config.intensity_border(), border, "{control:?}");
+                assert_eq!(config.codes_noise(), few, "{control:?}");
             }
         }
     }
