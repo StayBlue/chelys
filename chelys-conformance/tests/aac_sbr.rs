@@ -16,7 +16,7 @@ use chelys_aac::internals::raw_data_block::decoder::{adts_frame, raw_data_block}
 use chelys_aac::internals::sampling_frequency::SamplingFrequency;
 use chelys_aac::internals::sbr::bitstream::Header;
 use chelys_aac::internals::sbr::frequency::{BandParameters, BandTables};
-use chelys_aac::internals::sbr::stream::{DELAY, SbrStreamEncoder};
+use chelys_aac::internals::sbr::stream::{DELAY, SbrStreamEncoder, default_header};
 use chelys_aac::internals::{FRAME_SAMPLES, StreamConfig};
 use chelys_conformance::{Decoded, faad, ffmpeg};
 
@@ -552,4 +552,104 @@ fn ffmpeg_and_faad_decode_a_missing_tone_at_its_level() {
         let level = 10.0 * (s[at] / original[peak(&original)]).log10();
         assert!(level.abs() < 1.5, "{name}: the tone {level:.2} dB off");
     }
+}
+
+/// The configuration of a core at `bits_per_second` of `channels` at
+/// half `fs`, with perceptual noise substitution where `noise`, and the
+/// header and tables SBR has with it by default.
+fn by_default(
+    fs: u32,
+    channels: usize,
+    bits_per_second: u32,
+    noise: bool,
+) -> (StreamConfig, Header, BandTables) {
+    let config = StreamConfig {
+        sampling_frequency: core(fs),
+        channel_configuration: match channels {
+            1 => ChannelConfiguration::Mono,
+            _ => ChannelConfiguration::Stereo,
+        },
+        bits_per_second,
+        control: Control::Constant,
+        framing: Framing::Adts,
+        flags: Default::default(),
+        crc_protected: false,
+        noise_substitution: noise,
+        sbr_core: false,
+    };
+    let header = default_header(&config).expect("a default header");
+    let bands = BandTables::new(fs, header.bands).unwrap();
+    (config, header, bands)
+}
+
+/// A steady tone just below `kx`, in the core, or just above `k2`, beyond
+/// the SBR range, leaks into the range's edge band, whose middle, where a
+/// sinusoid would be added, lies within a subband of its edge: decoded,
+/// there is nothing at the centre of that middle subband within 20 dB of
+/// the tone (29 dB below it at the least, with what the tone leaks into
+/// the band patched up there), where a sinusoid added would decode some
+/// 8 dB below it.
+#[test]
+fn ffmpeg_and_faad_decode_no_sinusoid_for_a_tone_beside_the_sbr_range() {
+    let cases = [
+        (44_100, 2, 48_000, true),
+        (44_100, 1, 24_000, false),
+        (48_000, 2, 48_000, true),
+        (48_000, 1, 32_000, true),
+    ];
+    let mut edges = 0;
+    for (fs, channels, bits_per_second, noise_substitution) in cases {
+        let (config, header, bands) = by_default(fs, channels, bits_per_second, noise_substitution);
+        let (kx, top) = (bands.kx(), bands.n_high() - 1);
+        let k2 = bands.high[top + 1];
+        let middle = |i: usize| (bands.high[i] + bands.high[i + 1]) / 2;
+        let mut tones = Vec::new();
+        if middle(0) - kx <= 1 {
+            tones.push((kx as f64 - 0.15, middle(0)));
+        }
+        if k2 - 1 - middle(top) <= 1 {
+            tones.push((k2 as f64 + 0.15, middle(top)));
+        }
+        let subband = f64::from(fs) / 128.0;
+        for (at, sinusoid) in tones {
+            edges += 1;
+            let hz = at * subband;
+            let len = 3 * fs as usize;
+            let quiet = noise(len, 7);
+            let input: Vec<f64> = (0..len)
+                .map(|t| 0.3 * (TAU * hz * t as f64 / f64::from(fs)).sin() + 0.005 * quiet[t])
+                .collect();
+            let mut encoder = SbrStreamEncoder::new(config, header).unwrap();
+            let mut stream = Vec::new();
+            encoder.encode(&vec![&input[..]; channels], &mut stream);
+            encoder.finish(&mut stream);
+            let line = |hz: f64| (hz * 65536.0 / f64::from(fs)).round() as usize;
+            // The decoder adds its sinusoid at the centre of the middle
+            // subband; the patched copies of the tone lie elsewhere.
+            let centre = (sinusoid as f64 + 0.5) * subband;
+            let near = line(centre - 4.0)..line(centre + 4.0);
+            let peak =
+                |s: &[f64], lines: std::ops::Range<usize>| lines.map(|k| s[k]).fold(0.0, f64::max);
+            let from = fs as usize / 2;
+            let tone = peak(&spectrum(&input, from), line(hz - 2.0)..line(hz + 2.0));
+            let context = format!("{fs} Hz, {channels} channels, a tone at subband {at}");
+            for (name, decode) in [
+                ("ffmpeg", ffmpeg_decode as fn(&[u8]) -> _),
+                ("faad", faad_decode),
+            ] {
+                let (decoded, _, decoded_channels) = decode(&stream);
+                assert_eq!(decoded.diagnostics, "", "{name}, {context}");
+                for c in 0..channels {
+                    let decoded = channel(&decoded.samples, decoded_channels, c);
+                    let s = spectrum(&decoded, DELAY + from);
+                    let below = 10.0 * (tone / peak(&s, near.clone())).log10();
+                    assert!(
+                        below > 20.0,
+                        "{name}, {context}, channel {c}: the centre of subband {sinusoid} only {below:.1} dB below the tone"
+                    );
+                }
+            }
+        }
+    }
+    assert!(edges >= 4, "{edges} edges");
 }

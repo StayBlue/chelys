@@ -280,6 +280,14 @@ impl<'a> ChannelAnalysis<'a> {
             .collect()
     }
 
+    /// The energy of the original's subband `k` (from 0) from the frame's
+    /// subband sample `from` to `to`, as [`Self::original`] gives it.
+    fn energy(&self, k: usize, from: usize, to: usize) -> f64 {
+        (self.x[from..to + LEAD].iter().skip(2))
+            .map(|row| row[k].norm_sqr())
+            .sum()
+    }
+
     /// The energies of the original's subband `k` of the SBR range from
     /// the frame's subband sample `from` to `to`, and of its prediction's
     /// residual.
@@ -368,10 +376,9 @@ pub fn missing_tones(
     held: &[bool],
 ) -> Vec<bool> {
     let frame = RATE * 16;
-    let kx = bands.kx();
-    let energy: Vec<f64> = (0..bands.m())
-        .map(|k| channel.original(kx, k, 0, frame).0)
-        .collect();
+    // Every subband, those beside the SBR range too: a tone just below kx
+    // or just above k2 leaks into the range's edge bands.
+    let energy: Vec<f64> = (0..64).map(|k| channel.energy(k, 0, frame)).collect();
     (0..bands.n_high())
         .map(|i| {
             let (low, high) = (bands.high[i], bands.high[i + 1]);
@@ -393,7 +400,7 @@ pub fn missing_tones(
             };
             original >= least
                 && 1.0 + original >= ratio * (1.0 + generated)
-                && near_the_middle(&energy, low - kx, high - kx)
+                && near_the_middle(&energy, low, high)
         })
         .collect()
 }
@@ -404,9 +411,10 @@ pub fn missing_tones(
 const MIDDLE_REACH: usize = 1;
 
 /// Whether the strongest of the subbands `low..high` of `energy` (each
-/// subband's over the frame, from `kx`) is within [`MIDDLE_REACH`] of the
+/// subband's over the frame, from 0) is within [`MIDDLE_REACH`] of the
 /// band's middle, and not the edge of a stronger subband outside the
-/// band, whose tone would then be another band's.
+/// band, whose tone would then be another band's, or the core's or beyond
+/// the SBR range.
 fn near_the_middle(energy: &[f64], low: usize, high: usize) -> bool {
     let peak = (low..high)
         .max_by(|&a, &b| energy[a].total_cmp(&energy[b]))
@@ -640,5 +648,60 @@ mod tests {
         assert_eq!(flags, expected);
         assert!(!missing(&low, &noise(len, 8), &t).contains(&true));
         assert!(!missing(&low, &noise_and_tone(len, 39), &t).contains(&true));
+    }
+
+    /// The tables at `fs` with `freq_scale` whose SBR range is `kx..k2`.
+    fn tables_from(fs: u32, freq_scale: u8, kx: usize, k2: usize) -> BandTables {
+        let params = |start_freq, stop_freq| BandParameters {
+            start_freq,
+            stop_freq,
+            freq_scale,
+            alter_scale: BandParameters::DEFAULT_ALTER_SCALE,
+            xover_band: 0,
+            noise_bands: BandParameters::DEFAULT_NOISE_BANDS,
+        };
+        (0..16)
+            .flat_map(|start| (0..14).map(move |stop| params(start, stop)))
+            .filter_map(|p| BandTables::new(fs, p).ok())
+            .find(|t| t.kx() == kx && t.high[t.n_high()] == k2)
+            .expect("such tables")
+    }
+
+    /// A tone `k` subbands up (subband `m` centred at `m + 0.5`), and a
+    /// little noise.
+    fn tone_at(len: usize, k: f64) -> Vec<f64> {
+        let white = noise(len, 9);
+        (0..len)
+            .map(|n| (TAU * k / 128.0 * n as f64).sin() + 0.02 * white[n])
+            .collect()
+    }
+
+    /// A tone just below `kx`, in the core, or just above `k2`, beyond the
+    /// SBR range, leaks into the range's edge band, and is not sent as a
+    /// sinusoid there, where the band is narrow enough for its middle to
+    /// be within reach of its edge, as at the SBR ranges chosen by default.
+    #[test]
+    fn a_tone_beside_the_sbr_range_is_not_missing() {
+        let len = 64 * 64;
+        let cases = [
+            (44_100, 3, 21, 55),
+            (44_100, 2, 17, 47),
+            (48_000, 3, 17, 49),
+        ];
+        let mut edges = 0;
+        for (fs, freq_scale, kx, k2) in cases {
+            let t = tables_from(fs, freq_scale, kx, k2);
+            let middle = |i: usize| (t.high[i] + t.high[i + 1]) / 2;
+            let below = (middle(0) - kx <= MIDDLE_REACH).then_some(kx as f64 - 0.15);
+            let top = t.n_high() - 1;
+            let above = (k2 - 1 - middle(top) <= MIDDLE_REACH).then_some(k2 as f64 + 0.15);
+            for k in below.into_iter().chain(above) {
+                edges += 1;
+                let input = tone_at(len, k);
+                let flags = missing(&input, &input, &t);
+                assert!(!flags.contains(&true), "{fs} Hz, a tone at {k}: {flags:?}");
+            }
+        }
+        assert!(edges >= 4, "{edges} edges");
     }
 }
