@@ -40,7 +40,10 @@
 //! was run with LAME 4.0 (64-bit). For AAC, ffmpeg's native AAC encoder is
 //! the benchmark, run alike at its default settings apart from the bitrate,
 //! with ffmpeg n9.1, for its grades and for its encoding speed, timed as a
-//! whole process. For Vorbis, the benchmarks are aoTuV beta6.03 (2020),
+//! whole process. For HE-AAC and HE-AAC v2, FDK AAC's encoder is the
+//! benchmark, run through `fdkaac` at its default settings apart from the
+//! profile and the bitrate, for its grades: with `fdkaac` 1.0.9 and FDK AAC
+//! 3.0.0. For Vorbis, the benchmarks are aoTuV beta6.03 (2020),
 //! run through ffmpeg's `libvorbis` encoder with aoTuV's library in place
 //! of libvorbis, and ffmpeg's native Vorbis encoder, each at its default
 //! settings apart from its quality level: with ffmpeg n9.0.2 at 96, 128 and
