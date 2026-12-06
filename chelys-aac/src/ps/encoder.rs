@@ -18,6 +18,13 @@ use crate::sbr::qmf::{Analysis, Complex};
 /// of 0 dB and an ICC of 1.
 const EPSILON: f64 = 1e-10;
 
+/// The subband samples over which the downmix's energies are smoothed:
+/// the time constant of their one-pole smoothing (see [`Encoder::push`]).
+const DOWNMIX_SMOOTHING: f64 = 8.0;
+
+/// The most the downmix is raised, 6 dB (see [`Encoder::push`]).
+const DOWNMIX_MOST_GAIN: f64 = 2.0;
+
 /// The parametric stereo encoder of a stream: each channel's analysis bank,
 /// its subband samples kept for the frames still to be estimated, and the
 /// parameters a decoder holds from the frame before.
@@ -34,6 +41,9 @@ pub struct Encoder {
     /// holds them, where the next frame may code its parameters in time
     /// from them.
     last: Option<(Vec<i32>, Vec<i32>)>,
+    /// Each subband's smoothed energies of the pair, `|L|^2 + |R|^2`, and
+    /// of twice the mono signal's, `2 * |(L + R) / 2|^2`.
+    downmix: [[f64; 64]; 2],
 }
 
 impl Encoder {
@@ -54,6 +64,7 @@ impl Encoder {
             history: [VecDeque::new(), VecDeque::new()],
             analyzed: 0,
             last: None,
+            downmix: [[0.0; 64]; 2],
         }
     }
 
@@ -63,16 +74,49 @@ impl Encoder {
     }
 
     /// Analyzes the next 64 samples of the left and right channels, and
-    /// gives the subband sample of the mono signal, `M = (L + R) / 2`
-    /// (8.C.6.1): that of the mono signal's samples, the analysis being
-    /// linear.
+    /// gives the subband sample of the mono signal: of `M = (L + R) / 2`
+    /// (8.C.6.1), the analysis being linear, each subband raised by the
+    /// fourth root of the ratio of the pair's energy to twice the mono
+    /// signal's, each smoothed over [`DOWNMIX_SMOOTHING`] subband samples,
+    /// by at most [`DOWNMIX_MOST_GAIN`].
+    ///
+    /// Spec reading: the mono signal departs from 8.C.6.1's. A decoder
+    /// gives the pair twice the mono signal's energy (8.6.5.6.2, procedure
+    /// Ra), which `(L + R) / 2` has only where the channels are alike: it
+    /// loses up to 3 dB of a pair of independent channels. Raising each
+    /// subband by the square root of the ratio would keep the pair's
+    /// energy; by its fourth root, half of that in dB, the decoder gives
+    /// back half of the loss.
+    //
+    // Graded with PEAQ (black box, the tuning set of 51 tracks, stereo at
+    // 44.1 kHz): the fourth root gained 0.016 at 24 kbit/s and 0.026 at 32,
+    // in the noise measures (AvgModDiff1, RmsNoiseLoud), in every category
+    // on average; the square root gained nothing (-0.003, -0.018), the
+    // louder signal costing the core what it gained them.
     pub fn push(&mut self, left: &[f64; 64], right: &[f64; 64]) -> [Complex; 64] {
         let mut x = [[Complex::default(); 64]; 2];
         self.analyses[0].analyze(left, &mut x[0]);
         self.analyses[1].analyze(right, &mut x[1]);
-        let m = std::array::from_fn(|k| Complex {
-            re: 0.5 * (x[0][k].re + x[1][k].re),
-            im: 0.5 * (x[0][k].im + x[1][k].im),
+        let a = (-1.0 / DOWNMIX_SMOOTHING).exp();
+        let m = std::array::from_fn(|k| {
+            let m = Complex {
+                re: 0.5 * (x[0][k].re + x[1][k].re),
+                im: 0.5 * (x[0][k].im + x[1][k].im),
+            };
+            let [pair, mono] = &mut self.downmix;
+            pair[k] = a * pair[k] + (1.0 - a) * (x[0][k].norm_sqr() + x[1][k].norm_sqr());
+            mono[k] = a * mono[k] + (1.0 - a) * 2.0 * m.norm_sqr();
+            // A ratio of silence over silence, NaN, raises nothing.
+            let ratio = pair[k] / mono[k];
+            let gain = if ratio.is_nan() {
+                1.0
+            } else {
+                ratio.powf(0.25).clamp(1.0, DOWNMIX_MOST_GAIN)
+            };
+            Complex {
+                re: gain * m.re,
+                im: gain * m.im,
+            }
         });
         for (history, x) in self.history.iter_mut().zip(x) {
             history.push_back(x);
