@@ -14,6 +14,7 @@ use super::bitstream::Header;
 use super::encoder::{ElementEncoder, SUBBAND_SAMPLES};
 use super::frequency::{BandError, BandParameters, BandTables};
 use super::qmf::DOWNSAMPLER_DELAY;
+use crate::audio_specific_config;
 use crate::channel_configuration::{ChannelConfiguration, ElementKind};
 use crate::ps::bitstream::Config as PsConfig;
 use crate::ps::encoder::Encoder as PsEncoder;
@@ -304,20 +305,35 @@ impl SbrStreamEncoder {
         config: PsConfig,
         envelopes: usize,
     ) -> Result<Self, ConfigError> {
-        if core.channel_configuration != ChannelConfiguration::Mono
-            || !config.is_baseline()
-            || !matches!(envelopes, 1 | 2 | 4)
-        {
-            return Err(ConfigError::ParametricStereo);
-        }
-        Self::with_ps(core, header, Some(PsEncoder::new(config, envelopes)))
+        Self::with_ps(core, header, Some((config, envelopes)))
     }
 
-    fn with_ps(
+    /// Whether a stream of `core`, `header` and parametric stereo of
+    /// `ps`, if given, can be coded, as [`Self::new`] and
+    /// [`Self::new_parametric_stereo`] check it, without making it.
+    pub fn check(
         core: StreamConfig,
         header: Header,
-        ps: Option<PsEncoder>,
-    ) -> Result<Self, ConfigError> {
+        ps: Option<(PsConfig, usize)>,
+    ) -> Result<(), ConfigError> {
+        Self::checked(core, header, ps).map(|_| ())
+    }
+
+    /// The core's configuration as SBR's, the band tables of `header` and
+    /// each element's budget (see [`Self::new`]), if the stream can be
+    /// coded.
+    fn checked(
+        core: StreamConfig,
+        header: Header,
+        ps: Option<(PsConfig, usize)>,
+    ) -> Result<(StreamConfig, BandTables, Vec<u32>), ConfigError> {
+        if ps.is_some_and(|(config, envelopes)| {
+            core.channel_configuration != ChannelConfiguration::Mono
+                || !config.is_baseline()
+                || !matches!(envelopes, 1 | 2 | 4)
+        }) {
+            return Err(ConfigError::ParametricStereo);
+        }
         let core = StreamConfig {
             sbr_core: true,
             ..core
@@ -334,7 +350,6 @@ impl SbrStreamEncoder {
         }
         let bands = BandTables::new(fs_sbr, header.bands).map_err(ConfigError::Bands)?;
         let kinds = core.channel_configuration.elements();
-        let channels = core.channel_configuration.channels();
         // The shares bind at the lowest rates only: at 44.1 kHz, on 16
         // tracks of the tuning set in stereo at 32 to 64 kbit/s and mono at
         // 24, the payloads took 85 to 236 bits a frame on average and 439
@@ -353,11 +368,22 @@ impl SbrStreamEncoder {
             })
             .collect();
         if (kinds.iter().zip(&budgets)).any(|(&kind, &budget)| {
-            let ps = ps.as_ref().map(PsEncoder::config);
-            ElementEncoder::flat_bits(kind, &header, &bands, ps) > budget
+            ElementEncoder::flat_bits(kind, &header, &bands, ps.map(|(config, _)| config)) > budget
         }) {
             return Err(ConfigError::Bitrate);
         }
+        Ok((core, bands, budgets))
+    }
+
+    fn with_ps(
+        core: StreamConfig,
+        header: Header,
+        ps: Option<(PsConfig, usize)>,
+    ) -> Result<Self, ConfigError> {
+        let (core, bands, budgets) = Self::checked(core, header, ps)?;
+        let kinds = core.channel_configuration.elements();
+        let channels = core.channel_configuration.channels();
+        let ps = ps.map(|(config, envelopes)| PsEncoder::new(config, envelopes));
         // The core codes no line above kx's: the decoder replaces the
         // subbands from kx up, each of 32 lines of 1024 (4.6.18.5).
         let core = StreamEncoder::new(core).with_line_limit(32 * bands.kx());
@@ -384,9 +410,32 @@ impl SbrStreamEncoder {
         })
     }
 
-    /// The frequency band tables of the header.
-    pub fn bands(&self) -> &BandTables {
-        &self.bands
+    /// The `AudioSpecificConfig()` that describes the stream: of SBR, or of
+    /// SBR and parametric stereo, signalled hierarchically, of the core (see
+    /// [`audio_specific_config::hierarchical`]).
+    pub fn audio_specific_config(&self) -> Vec<u8> {
+        let config = self.core.config();
+        audio_specific_config::hierarchical(
+            config.sampling_frequency,
+            config.channel_configuration,
+            self.ps.is_some(),
+        )
+    }
+
+    /// The bits of the decoder's input buffer of the core.
+    pub fn decoder_buffer_bits(&self) -> u32 {
+        self.core.decoder_buffer_bits()
+    }
+
+    /// Queues `bytes` for the core's data streams, of which it carries none:
+    /// they are dropped at the end, as [`StreamEnd`] counts them.
+    pub fn push_data_stream(&mut self, bytes: &[u8]) {
+        self.core.push_data_stream(bytes);
+    }
+
+    /// The bytes queued for data streams.
+    pub fn data_stream_pending(&self) -> usize {
+        self.core.data_stream_pending()
     }
 
     /// The sampling frequency of the input and of the decoded output, in

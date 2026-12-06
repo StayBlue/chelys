@@ -365,6 +365,7 @@ impl BandTables {
         self.high.len() - 1
     }
 
+    #[cfg(test)]
     pub fn n_low(&self) -> usize {
         self.low.len() - 1
     }

@@ -192,12 +192,14 @@ pub fn quantize_noise_level(left: f64, right: f64) -> i32 {
 
 /// The noise floor scalefactor a decoder takes from a quantized `Q_Q`:
 /// `2^(NOISE_FLOOR_OFFSET - Q)` (4.6.18.3.5).
+#[cfg(test)]
 pub fn dequantize_noise(q: i32) -> f64 {
     (NOISE_FLOOR_OFFSET - f64::from(q)).exp2()
 }
 
 /// The envelope energy a decoder takes from a quantized `E_Q`:
 /// `64 * 2^(E / a)` (4.6.18.3.5).
+#[cfg(test)]
 pub fn dequantize_level(e: i32, amp_res: bool) -> f64 {
     64.0 * (f64::from(e) / steps(amp_res)).exp2()
 }

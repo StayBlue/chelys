@@ -10,8 +10,14 @@ use std::fmt;
 use super::adts::Flags;
 use super::calibration;
 use super::channel_configuration::ChannelConfiguration;
+use super::ps::bitstream::Config as PsConfig;
 use super::rate::Control;
 use super::sampling_frequency::SamplingFrequency;
+use super::sbr::bitstream::Header;
+use super::sbr::stream::{
+    MAX_SAMPLE_RATE as SBR_MAX_SAMPLE_RATE, MIN_SAMPLE_RATE as SBR_MIN_SAMPLE_RATE,
+    SbrStreamEncoder, default_header,
+};
 use super::stream::StreamConfig;
 
 /// The sample rates the encoder takes, in Hz: those that have a
@@ -19,6 +25,57 @@ use super::stream::StreamConfig;
 pub const SAMPLE_RATES: [u32; 12] = [
     96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
 ];
+
+/// The profile of the stream, which chooses the tools it is coded with
+/// (ISO/IEC 14496-3, clause 1.5.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Profile {
+    /// AAC-LC: the Low Complexity profile of ISO/IEC 13818-7, at the
+    /// sample rate of the input. The default.
+    #[default]
+    Lc,
+    /// HE-AAC (High Efficiency AAC): AAC-LC at half the sample rate, which
+    /// codes the lower part of the spectrum, and spectral band replication
+    /// (SBR, ISO/IEC 14496-3, clause 4.6.18), which the decoder rebuilds
+    /// the upper part from, at the sample rate of the input. For low
+    /// bitrates, where it codes better than AAC-LC: at 44.1 and 48 kHz, it
+    /// was measured ahead from 32 to 64 kbit/s in stereo, and at 24 and 32
+    /// kbit/s in mono.
+    ///
+    /// It takes the sample rates from 16 to 48 kHz, any number of channels,
+    /// and a constant or mean rate. Perceptual noise substitution is on by
+    /// default (see [`Config::noise_substitution`]).
+    He,
+    /// HE-AAC v2: HE-AAC of one channel, the mix of a stereo input, with
+    /// parametric stereo (PS, ISO/IEC 14496-3, Annex 8.A), from which the
+    /// decoder rebuilds the two channels. For stereo at the lowest
+    /// bitrates, where it codes better than HE-AAC: at 44.1 and 48 kHz, it
+    /// was measured ahead at 24 and 32 kbit/s.
+    ///
+    /// It takes two channels, at the sample rates and rates that
+    /// [`Profile::He`] takes. The parametric stereo is that of the
+    /// baseline (Annex 8.A.4), which every decoder of the HE AAC v2
+    /// profile decodes in full.
+    HeV2,
+}
+
+impl Profile {
+    /// Whether it codes with SBR.
+    fn sbr(self) -> bool {
+        self != Self::Lc
+    }
+}
+
+impl fmt::Display for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Lc => "AAC-LC",
+            Self::He => "HE-AAC",
+            Self::HeV2 => "HE-AAC v2",
+        })
+    }
+}
 
 /// How the frames' lengths are chosen.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,12 +189,38 @@ pub struct Config {
     sample_rate: u32,
     channels: usize,
     rate: Rate,
+    profile: Profile,
     framing: Framing,
     flags: Flags,
     crc: bool,
-    noise_substitution: bool,
+    /// As asked, or the profile's default.
+    noise_substitution: Option<bool>,
     data_stream_bytes_per_frame: usize,
 }
+
+/// A [`Config`] lowered to what codes it: the configuration of the AAC
+/// stream, at half the sample rate under SBR, and of SBR, if coded, with
+/// that of its parametric stereo, if any.
+pub(super) struct Lowered {
+    pub stream: StreamConfig,
+    pub sbr: Option<(Header, Option<(PsConfig, usize)>)>,
+}
+
+/// The parametric stereo of [`Profile::HeV2`]: IID in 20 bands, ICC in 10,
+/// both in one envelope a frame.
+//
+// Graded with PEAQ (black box) against other baseline configurations and
+// 2 and 4 envelopes, on the tuning set at 44.1 and 48 kHz, at 24 and 32
+// kbit/s: 2 envelopes lost 0.05 to 0.1, IID in 20 bands with ICC in 10
+// gained about 0.01 to 0.03 over both in 20 at 24 kbit/s and was level at
+// 32; the fine IID grid gained nothing.
+const PARAMETRIC_STEREO: (PsConfig, usize) = (
+    PsConfig {
+        iid_mode: 1,
+        icc_mode: 0,
+    },
+    1,
+);
 
 impl Config {
     /// A configuration of `channels` channels, in ADTS: 1 (mono), 2
@@ -210,10 +293,11 @@ impl Config {
             sample_rate,
             channels,
             rate,
+            profile: Profile::default(),
             framing: Framing::default(),
             flags: Flags::default(),
             crc: false,
-            noise_substitution: false,
+            noise_substitution: None,
             data_stream_bytes_per_frame: 0,
         }
     }
@@ -221,6 +305,14 @@ impl Config {
     /// How the frames' lengths are chosen.
     pub fn rate(&self) -> Rate {
         self.rate
+    }
+
+    /// Codes the stream in `profile`: AAC-LC, the default, HE-AAC or HE-AAC
+    /// v2. The sample rate is that of the input and of the decoded output
+    /// in every profile; HE-AAC and HE-AAC v2 code AAC-LC at half of it.
+    pub fn profile(mut self, profile: Profile) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// How each frame is given: in ADTS, the default, or raw.
@@ -243,12 +335,15 @@ impl Config {
     /// 14496-3, clause 4.6.13) where bits are few: sends the energy of their
     /// noise in place of their lines, for the decoder to generate noise of
     /// that energy in their place, which saves bits for the bands that need
-    /// them. Off by default.
+    /// them. Off by default for [`Profile::Lc`], on for [`Profile::He`] and
+    /// [`Profile::HeV2`].
     ///
     /// It is used at rates of up to 1.3 bits for each sample of each
     /// channel but the LFE, about 115 kbit/s in stereo at 44.1 kHz, above
     /// which it costs more than it saves; at a variable rate, where the
-    /// rate it is taken as is (see [`Rate::Variable`]).
+    /// rate it is taken as is (see [`Rate::Variable`]). Under HE-AAC and
+    /// HE-AAC v2, up to 1.5 bits for each sample of the AAC-LC they code at
+    /// half the sample rate.
     ///
     /// Perceptual noise substitution is a tool of MPEG-4 AAC, which MPEG-2
     /// AAC does not have: where it is used, each ADTS header says that the
@@ -257,7 +352,7 @@ impl Config {
     /// [`Encoder::audio_specific_config`](super::Encoder::audio_specific_config),
     /// which is MPEG-4's either way.
     pub fn noise_substitution(mut self, on: bool) -> Self {
-        self.noise_substitution = on;
+        self.noise_substitution = Some(on);
         self
     }
 
@@ -325,13 +420,17 @@ impl Config {
         self.lower().map(|_| ())
     }
 
+    pub(super) fn channels(&self) -> usize {
+        self.channels
+    }
+
     pub(super) fn data_stream_bytes(&self) -> usize {
         self.data_stream_bytes_per_frame
     }
 
-    /// The stream's configuration, if it is one the stream can have.
-    pub(super) fn lower(&self) -> Result<StreamConfig, ConfigError> {
-        let sample_rate = self.sample_rate;
+    /// What codes the stream, if it is one that can be coded.
+    pub(super) fn lower(&self) -> Result<Lowered, ConfigError> {
+        let (sample_rate, profile) = (self.sample_rate, self.profile);
         let sampling_frequency = SamplingFrequency::from_hz(sample_rate)
             .ok_or(ConfigError::UnsupportedSampleRate { sample_rate })?;
         let channel_configuration = ChannelConfiguration::from_channels(self.channels).ok_or(
@@ -342,6 +441,31 @@ impl Config {
         if self.framing == Framing::Raw && (self.crc || self.flags != Flags::default()) {
             return Err(ConfigError::AdtsOnly);
         }
+        // The AAC stream: under SBR, at half the sample rate, and of one
+        // channel under parametric stereo.
+        let (sampling_frequency, channel_configuration, ps) = match profile {
+            Profile::Lc => (sampling_frequency, channel_configuration, None),
+            Profile::He | Profile::HeV2 => {
+                if !(SBR_MIN_SAMPLE_RATE..=SBR_MAX_SAMPLE_RATE).contains(&sample_rate) {
+                    return Err(ConfigError::ProfileSampleRate {
+                        profile,
+                        sample_rate,
+                    });
+                }
+                let half = SamplingFrequency::from_hz(sample_rate / 2)
+                    .expect("half of a rate from 16 to 48 kHz");
+                if profile == Profile::He {
+                    (half, channel_configuration, None)
+                } else if self.channels == 2 {
+                    (half, ChannelConfiguration::Mono, Some(PARAMETRIC_STEREO))
+                } else {
+                    return Err(ConfigError::ProfileChannels {
+                        profile,
+                        channels: self.channels,
+                    });
+                }
+            }
+        };
         let mut config = StreamConfig {
             sampling_frequency,
             channel_configuration,
@@ -350,10 +474,13 @@ impl Config {
             framing: self.framing,
             flags: self.flags,
             crc_protected: self.crc,
-            noise_substitution: self.noise_substitution,
-            sbr_core: false,
+            noise_substitution: self.noise_substitution.unwrap_or(profile.sbr()),
+            sbr_core: profile.sbr(),
         };
         let rate = match self.rate {
+            Rate::Variable { .. } | Rate::Quality { .. } if profile.sbr() => {
+                return Err(ConfigError::ProfileRate { profile });
+            }
             Rate::Quality { level } => {
                 if level > crate::quality::MAX_LEVEL {
                     return Err(ConfigError::QualityLevel { level });
@@ -380,22 +507,79 @@ impl Config {
             }
         };
         config.bits_per_second = bits_per_second;
+        let unsupported = |config: &StreamConfig| ConfigError::UnsupportedBitrate {
+            bits_per_second,
+            min: match profile {
+                Profile::Lc => config.min_bits_per_second(),
+                Profile::He | Profile::HeV2 => sbr_min_bits_per_second(config, ps),
+            },
+            max: config.max_bits_per_second(),
+        };
         if !config.is_valid() {
-            return Err(ConfigError::UnsupportedBitrate {
-                bits_per_second,
-                min: config.min_bits_per_second(),
-                max: config.max_bits_per_second(),
-            });
+            return Err(unsupported(&config));
         }
-        let max = config.max_data_stream_bytes();
-        if self.data_stream_bytes_per_frame > max {
-            return Err(ConfigError::DataStreamTooLong {
-                bytes_per_frame: self.data_stream_bytes_per_frame,
-                max,
-            });
-        }
-        Ok(config)
+        let sbr = if profile.sbr() {
+            let header = sbr_header(&config, ps).ok_or_else(|| unsupported(&config))?;
+            // A stream under SBR carries no data streams: its payloads take
+            // the bits they would.
+            if self.data_stream_bytes_per_frame > 0 {
+                return Err(ConfigError::DataStreamTooLong {
+                    bytes_per_frame: self.data_stream_bytes_per_frame,
+                    max: 0,
+                });
+            }
+            Some((header, ps))
+        } else {
+            let max = config.max_data_stream_bytes();
+            if self.data_stream_bytes_per_frame > max {
+                return Err(ConfigError::DataStreamTooLong {
+                    bytes_per_frame: self.data_stream_bytes_per_frame,
+                    max,
+                });
+            }
+            None
+        };
+        Ok(Lowered {
+            stream: config,
+            sbr,
+        })
     }
+}
+
+/// The SBR header of the AAC stream `config` with parametric stereo of
+/// `ps`, if any, if the stream can be coded at its rate.
+fn sbr_header(config: &StreamConfig, ps: Option<(PsConfig, usize)>) -> Option<Header> {
+    let header = default_header(config)?;
+    SbrStreamEncoder::check(*config, header, ps).ok()?;
+    Some(header)
+}
+
+/// The lowest rate at which the AAC stream `config` can be coded with SBR,
+/// and parametric stereo of `ps`, if any: that of the shortest payloads of
+/// SBR besides the shortest frame of the AAC stream; or its highest rate,
+/// if none.
+fn sbr_min_bits_per_second(config: &StreamConfig, ps: Option<(PsConfig, usize)>) -> u32 {
+    let at = |bits_per_second| StreamConfig {
+        bits_per_second,
+        ..*config
+    };
+    let (mut refused, mut accepted) = (
+        config.min_bits_per_second() - 1,
+        config.max_bits_per_second(),
+    );
+    if sbr_header(&at(accepted), ps).is_none() {
+        return accepted;
+    }
+    // The shortest payloads take no fewer bits at a higher rate.
+    while accepted - refused > 1 {
+        let mid = refused + (accepted - refused) / 2;
+        if sbr_header(&at(mid), ps).is_some() {
+            accepted = mid;
+        } else {
+            refused = mid;
+        }
+    }
+    accepted
 }
 
 /// Why a [`Config`] cannot be encoded.
@@ -411,7 +595,10 @@ pub enum ConfigError {
     /// above those of the decoder's input buffer, 6144 a channel, the
     /// low frequency enhancement channel not counted (clauses 8.2.3.1 and
     /// 8.2.3.3), or in ADTS those of a frame of 4608 bytes where they are
-    /// fewer, as in 7.1; less a byte for the bit reservoir.
+    /// fewer, as in 7.1; less a byte for the bit reservoir. Under HE-AAC and
+    /// HE-AAC v2, those of the AAC-LC they code, at half the sample rate,
+    /// and `min` the lowest rate whose frames also carry the shortest data
+    /// of SBR, and of parametric stereo.
     //
     // 4608 bytes is the longest ADTS frame FAAD2 decodes: see the
     // `Spec reading:` at `reservoir::MAX_ADTS_FRAME_LEN`, and its
@@ -425,13 +612,23 @@ pub enum ConfigError {
     /// frames have no ADTS header to carry them.
     AdtsOnly,
     /// More bytes of data streams a frame were asked for than the rate
-    /// brings each frame beyond the shortest, `max`.
+    /// brings each frame beyond the shortest, `max`: 0 under HE-AAC and
+    /// HE-AAC v2, whose frames carry none.
     DataStreamTooLong { bytes_per_frame: usize, max: usize },
     /// The noise offset of [`Rate::Variable`] is not a finite number.
     NoiseOffset { noise_offset_db: f64 },
     /// The level of [`Rate::Quality`] is above
     /// [`MAX_LEVEL`](crate::quality::MAX_LEVEL).
     QualityLevel { level: u8 },
+    /// The sample rate is one that the profile does not take: HE-AAC and
+    /// HE-AAC v2 take those from 16 to 48 kHz.
+    ProfileSampleRate { profile: Profile, sample_rate: u32 },
+    /// The number of channels is one that the profile does not take: HE-AAC
+    /// v2 takes two.
+    ProfileChannels { profile: Profile, channels: usize },
+    /// The rate is one that the profile does not take: HE-AAC and HE-AAC
+    /// v2 take a constant or a mean rate, not a variable one.
+    ProfileRate { profile: Profile },
 }
 
 impl fmt::Display for ConfigError {
@@ -474,6 +671,22 @@ impl fmt::Display for ConfigError {
                 "the level of quality is above {}: {level}",
                 crate::quality::MAX_LEVEL
             ),
+            Self::ProfileSampleRate {
+                profile,
+                sample_rate,
+            } => write!(
+                f,
+                "{profile} takes sample rates from 16000 to 48000 Hz, not {sample_rate}"
+            ),
+            Self::ProfileChannels { profile, channels } => {
+                write!(f, "{profile} takes two channels, not {channels}")
+            }
+            Self::ProfileRate { profile } => {
+                write!(
+                    f,
+                    "{profile} takes a constant or a mean rate, not a variable one"
+                )
+            }
         }
     }
 }
@@ -526,9 +739,10 @@ mod tests {
         let max = config(Framing::Adts)
             .lower()
             .unwrap()
+            .stream
             .max_data_stream_bytes();
         assert_eq!(max, 256 - 7 - 8);
-        let with_crc = config(Framing::Adts).crc(true).lower().unwrap();
+        let with_crc = config(Framing::Adts).crc(true).lower().unwrap().stream;
         assert_eq!(with_crc.max_data_stream_bytes(), 256 - 9 - 8);
         for framing in [Framing::Adts, Framing::Raw] {
             let ok = config(framing).data_stream_bytes_per_frame(max);

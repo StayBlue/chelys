@@ -192,19 +192,7 @@ fn sinusoids(r: &mut BitReader, bands: &BandTables) -> Option<Vec<bool>> {
 }
 
 /// Reads the `sbr_data()` of an element, a pair where `pair` is set, with
-/// the tables and `bs_amp_res` of the header in force.
-pub fn data(
-    r: &mut BitReader,
-    pair: bool,
-    bands: &BandTables,
-    header_amp_res: bool,
-) -> ElementData {
-    let (data, ps) = data_with_ps(r, pair, bands, header_amp_res, None);
-    assert!(ps.is_none(), "no ps_data()");
-    data
-}
-
-/// Reads the `sbr_data()` of an element as [`data`] does, and the
+/// the tables and `bs_amp_res` of the header in force, and the
 /// `ps_data()` its extended data carries, if any, with the PS
 /// configuration `ps_previous` in force where it has no PS header; checks
 /// that the extension is of `EXTENSION_ID_PS` only, its `bs_fill_bits`

@@ -8,10 +8,12 @@ use chelys_core::__private::sample;
 use chelys_core::{NonFiniteSample, Sample};
 
 use super::config::{Config, ConfigError};
-use super::stream::{FRAME_SAMPLES, FrameSink, StreamEncoder};
+use super::sbr::encoder::HEADER_INTERVAL;
+use super::sbr::stream::{DELAY as SBR_DELAY, SbrStreamEncoder};
+use super::stream::{FRAME_SAMPLES, FrameSink, StreamEncoder, StreamEnd};
 
-/// Encodes PCM as MPEG-2 AAC in the Low Complexity profile (ISO/IEC
-/// 13818-7), as it arrives. For what it codes, see the [crate
+/// Encodes PCM as AAC, in the [`Profile`](super::Profile) of its
+/// configuration, as it arrives. For what it codes, see the [crate
 /// documentation](crate).
 ///
 /// Output lags input: a frame is coded once its samples, and any the
@@ -19,7 +21,7 @@ use super::stream::{FRAME_SAMPLES, FrameSink, StreamEncoder};
 /// codes the rest. The input is converted a frame at a time, so a call of
 /// any length needs no more memory than a few frames. The stream does not
 /// depend on how the input is divided between calls. The decoded output
-/// lags the input by [`DELAY`](super::DELAY) samples, and ends with
+/// lags the input by [`delay`](Self::delay) samples, and ends with
 /// [`Finished::padding`] samples past it, all of which are to be
 /// discarded: they code silence, but decode only to near silence, as the
 /// quantization of the input next to them spreads into them.
@@ -40,9 +42,19 @@ use super::stream::{FRAME_SAMPLES, FrameSink, StreamEncoder};
 /// assert_eq!(frames.len(), 5);
 /// ```
 pub struct Encoder {
-    stream: StreamEncoder,
+    stream: Stream,
     /// Each channel's samples of the part of a call being converted.
     pcm: Vec<Vec<f64>>,
+}
+
+/// What codes the stream.
+// An encoder holds one, made once: its size does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Stream {
+    Lc(StreamEncoder),
+    /// AAC-LC at half the sample rate with SBR, and parametric stereo
+    /// where configured.
+    Sbr(SbrStreamEncoder),
 }
 
 /// What [`Encoder::finish`] gives.
@@ -54,10 +66,11 @@ pub struct Finished {
     /// The samples each channel was given.
     pub samples: u64,
     /// The samples that the decoded output of each channel ends with after
-    /// [`DELAY`](super::DELAY) samples and the input, to be discarded as
-    /// those of `DELAY` are: they code the silence that pads the input,
-    /// which decodes to near silence only. The frames' samples, `1024 *
-    /// frames`, are all three together.
+    /// the [delay](Encoder::delay) and the input, to be discarded as those
+    /// of the delay are: they code the silence that pads the input, which
+    /// decodes to near silence only. The frames' samples,
+    /// [`samples_per_frame`](Encoder::samples_per_frame) times `frames`,
+    /// are all three together.
     pub padding: u64,
     /// The bytes of data streams that the last frames had no room for,
     /// dropped.
@@ -70,15 +83,31 @@ impl Encoder {
     /// If the configuration asks for a stream the encoder cannot write, as
     /// [`ConfigError`] lists.
     pub fn new(config: Config) -> Result<Self, ConfigError> {
-        let stream_config = config.lower()?;
-        let channels = stream_config.channel_configuration.channels();
-        let mut stream = StreamEncoder::new(stream_config);
-        if config.data_stream_bytes() > 0 {
-            stream = stream.with_data_stream(config.data_stream_bytes());
-        }
+        let lowered = config.lower()?;
+        let stream = match lowered.sbr {
+            None => {
+                let mut stream = StreamEncoder::new(lowered.stream);
+                if config.data_stream_bytes() > 0 {
+                    stream = stream.with_data_stream(config.data_stream_bytes());
+                }
+                Stream::Lc(stream)
+            }
+            Some((header, ps)) => Stream::Sbr(
+                match ps {
+                    None => SbrStreamEncoder::new(lowered.stream, header),
+                    Some((ps, envelopes)) => SbrStreamEncoder::new_parametric_stereo(
+                        lowered.stream,
+                        header,
+                        ps,
+                        envelopes,
+                    ),
+                }
+                .expect("a configuration checked"),
+            ),
+        };
         Ok(Self {
             stream,
-            pcm: vec![Vec::with_capacity(FRAME_SAMPLES); channels],
+            pcm: vec![Vec::with_capacity(FRAME_SAMPLES); config.channels()],
         })
     }
 
@@ -87,27 +116,81 @@ impl Encoder {
         self.pcm.len()
     }
 
-    /// The samples of each channel a frame codes: 1024.
+    /// The samples of each channel a frame codes: 1024, or 2048 under
+    /// HE-AAC and HE-AAC v2, whose frames code AAC-LC's 1024 at half the
+    /// sample rate.
     pub fn samples_per_frame(&self) -> usize {
-        FRAME_SAMPLES
+        match &self.stream {
+            Stream::Lc(_) => FRAME_SAMPLES,
+            Stream::Sbr(_) => 2 * FRAME_SAMPLES,
+        }
+    }
+
+    /// The samples, at the sample rate, by which a decoder's output lags the
+    /// encoder's input: [`DELAY`](super::DELAY), 1024, in AAC-LC, and 3587
+    /// under HE-AAC and HE-AAC v2, which adds to AAC-LC's frame, at half the
+    /// sample rate, the delays of the filter banks that split the input
+    /// between AAC-LC and SBR and of the decoder's SBR. The stream ends at
+    /// least this far past the input, so that the decoded output holds all
+    /// of it.
+    ///
+    /// The first frames code the silence before the input: the decoded
+    /// output is this many samples, of near silence only and to be
+    /// discarded, then the input, then [`Finished::padding`]. Nothing in a
+    /// stream in ADTS or of raw frames tells a decoder to trim any of them.
+    pub fn delay(&self) -> usize {
+        match &self.stream {
+            Stream::Lc(_) => super::DELAY,
+            Stream::Sbr(_) => SBR_DELAY,
+        }
+    }
+
+    /// The frames that a decoder decodes before a frame for the frame to
+    /// decode correctly, as when it starts from the frame, or seeks to it:
+    /// 1 in AAC-LC, the frame before, whose window the frame's overlaps;
+    /// under HE-AAC and HE-AAC v2, 11, as every 10th frame carries the
+    /// header of SBR, and of parametric stereo, without which a decoder
+    /// decodes AAC-LC alone, and the frame before the one with the header
+    /// is decoded too.
+    pub fn pre_roll(&self) -> usize {
+        match &self.stream {
+            Stream::Lc(_) => 1,
+            Stream::Sbr(_) => HEADER_INTERVAL as usize + 1,
+        }
     }
 
     /// The `AudioSpecificConfig()` of ISO/IEC 14496-3 that describes the
     /// stream to a decoder of its raw frames, as an MPEG-4 file carries it.
+    /// Under HE-AAC and HE-AAC v2, it names SBR, or SBR and parametric
+    /// stereo, as the stream's audio object type, with AAC-LC beneath it,
+    /// and gives the sample rate of the decoded output with that of AAC-LC
+    /// (clause 1.6.5.2, signalling 2.A).
     pub fn audio_specific_config(&self) -> Vec<u8> {
-        self.stream.audio_specific_config()
+        match &self.stream {
+            Stream::Lc(stream) => stream.audio_specific_config(),
+            Stream::Sbr(stream) => stream.audio_specific_config(),
+        }
     }
 
-    /// The sample rate in Hz.
+    /// The sample rate in Hz, of the input and of the decoded output.
     pub fn sample_rate(&self) -> u32 {
-        self.stream.sample_rate()
+        match &self.stream {
+            Stream::Lc(stream) => stream.sample_rate(),
+            Stream::Sbr(stream) => stream.sample_rate(),
+        }
     }
 
     /// The bytes of the decoder's input buffer (clause 8.2.3.1): 768, 6144
     /// bits, for each channel but the low frequency enhancement channel,
-    /// within which the bit reservoir keeps the stream (clause 8.2.3.2).
+    /// within which the bit reservoir keeps the stream (clause 8.2.3.2):
+    /// under HE-AAC and HE-AAC v2, for each channel of the AAC-LC they
+    /// code, one under HE-AAC v2.
     pub fn decoder_buffer_bytes(&self) -> u32 {
-        self.stream.decoder_buffer_bits() / 8
+        let bits = match &self.stream {
+            Stream::Lc(stream) => stream.decoder_buffer_bits(),
+            Stream::Sbr(stream) => stream.decoder_buffer_bits(),
+        };
+        bits / 8
     }
 
     /// Encodes interleaved samples, one of each channel in turn, and gives
@@ -199,7 +282,10 @@ impl Encoder {
 
     fn encode_converted<O: FrameSink + ?Sized>(&mut self, out: &mut O) {
         let channels: Vec<&[f64]> = self.pcm.iter().map(Vec::as_slice).collect();
-        self.stream.encode(&channels, out);
+        match &mut self.stream {
+            Stream::Lc(stream) => stream.encode(&channels, out),
+            Stream::Sbr(stream) => stream.encode(&channels, out),
+        }
     }
 
     /// Queues `bytes` for the data streams of the frames coded from now on,
@@ -207,23 +293,34 @@ impl Encoder {
     ///
     /// [`Config::data_stream_bytes_per_frame`]: super::Config::data_stream_bytes_per_frame
     pub fn push_data_stream(&mut self, bytes: &[u8]) {
-        self.stream.push_data_stream(bytes);
+        match &mut self.stream {
+            Stream::Lc(stream) => stream.push_data_stream(bytes),
+            Stream::Sbr(stream) => stream.push_data_stream(bytes),
+        }
     }
 
     /// The bytes of data streams queued that no frame has carried yet.
     pub fn data_stream_pending(&self) -> usize {
-        self.stream.data_stream_pending()
+        match &self.stream {
+            Stream::Lc(stream) => stream.data_stream_pending(),
+            Stream::Sbr(stream) => stream.data_stream_pending(),
+        }
     }
 
     /// Ends the stream: pads the input with silence to whole frames, at
-    /// least [`DELAY`](super::DELAY) samples past it, so that the decoded
+    /// least [`delay`](Self::delay) samples past it, so that the decoded
     /// output holds all of the input, and gives `out` the frames left.
     pub fn finish<O: FrameSink + ?Sized>(self, out: &mut O) -> Finished {
-        let end = self.stream.finish(out);
+        let samples_per_frame = self.samples_per_frame() as u64;
+        let delay = self.delay() as u64;
+        let end: StreamEnd = match self.stream {
+            Stream::Lc(stream) => stream.finish(out),
+            Stream::Sbr(stream) => stream.finish(out),
+        };
         Finished {
             frames: end.frames,
             samples: end.samples,
-            padding: end.frames * FRAME_SAMPLES as u64 - super::DELAY as u64 - end.samples,
+            padding: end.frames * samples_per_frame - delay - end.samples,
             data_stream_dropped: end.data_stream_dropped,
         }
     }

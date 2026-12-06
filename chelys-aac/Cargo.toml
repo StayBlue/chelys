@@ -1,6 +1,6 @@
 [package]
 name = "chelys-aac"
-description = "An AAC-LC encoder implemented from ISO/IEC 13818-7 and 14496-3."
+description = "An AAC-LC, HE-AAC and HE-AAC v2 encoder implemented from ISO/IEC 13818-7 and 14496-3."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

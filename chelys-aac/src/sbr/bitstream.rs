@@ -122,7 +122,11 @@ impl Header {
 /// The time/frequency grid of a channel's frame (Table 4.74,
 /// 4.6.18.3.3): its class, the borders of its envelopes, and each
 /// envelope's frequency resolution, high where set.
+///
+/// The encoder sends `FIXFIX` only (see `choose_grid`); the variable
+/// grids are written, and read back, in the tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(test, feature = "unstable")), allow(dead_code))]
 pub enum Grid {
     /// `FIXFIX`: 1, 2 or 4 envelopes of equal length, of one resolution.
     FixFix { envelopes: usize, freq_res: bool },
@@ -708,16 +712,10 @@ impl ElementData {
 /// `bs_extension_id`'s 2 bits.
 pub const MAX_PS_BITS: u32 = 8 * (15 + 255) - 2;
 
-/// The bits of the extended data that carries `ps` (Table 4.70): its flag
+/// Writes the extended data that carries `ps` (Table 4.70): its flag
 /// `bs_extended_data`, `bs_extension_size`, and `bs_esc_count` where the
 /// size needs it, then `bs_extension_id` `EXTENSION_ID_PS`, `ps_data()`
 /// and the `bs_fill_bits` that fill its bytes.
-pub fn ps_extension_bits(ps: &PsData) -> u32 {
-    let cnt = (2 + ps.bits()).div_ceil(8);
-    1 + 4 + if cnt >= 15 { 8 } else { 0 } + 8 * cnt
-}
-
-/// Writes the extended data that carries `ps` (see [`ps_extension_bits`]).
 ///
 /// Spec reading: an extension of `cnt` bytes holds a `ps_data()` of
 /// `8 * cnt - 2` bits at most, and of more than `8 * cnt - 10`, so that no
@@ -742,9 +740,6 @@ fn write_ps_extension(w: &mut BitWriter, ps: &PsData) {
         w.write_bool(false); // bs_fill_bits
     }
 }
-
-/// `extension_type` `EXT_SBR_DATA` (Table 4.127).
-pub const EXT_SBR_DATA: u32 = 0b1101;
 
 /// Why [`write_extension_data`] refuses a payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -7,8 +7,8 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use chelys_aac::{
-    Config, ConfigError, DELAY, Encoder, Finished, FrameSink, Framing, NonFiniteSample, Rate,
-    SAMPLE_RATES,
+    Config, ConfigError, DELAY, Encoder, Finished, FrameSink, Framing, NonFiniteSample, Profile,
+    Rate, SAMPLE_RATES,
 };
 
 /// The channel counts the encoder takes.
@@ -467,6 +467,187 @@ fn inputs_at_the_edges_encode_at_every_rate() {
                     encode_whole(config, &interleaved);
                 }
             }
+        }
+    }
+}
+
+/// The sample rates of HE-AAC and HE-AAC v2.
+const SBR_SAMPLE_RATES: [u32; 6] = [48_000, 44_100, 32_000, 24_000, 22_050, 16_000];
+
+fn he(sample_rate: u32, channels: usize, bits_per_second: u32) -> Config {
+    Config::new(sample_rate, channels, constant(bits_per_second)).profile(Profile::He)
+}
+
+fn he_v2(sample_rate: u32, bits_per_second: u32) -> Config {
+    Config::new(sample_rate, 2, constant(bits_per_second)).profile(Profile::HeV2)
+}
+
+#[test]
+fn he_aac_codes_frames_of_twice_the_samples_a_fixed_delay_late() {
+    for (config, sample_rate) in [
+        (he(44_100, 2, 48_000), 44_100),
+        (he(32_000, 1, 24_000), 32_000),
+        (he(48_000, 6, 160_000), 48_000),
+        (he_v2(44_100, 32_000), 44_100),
+    ] {
+        for samples in [0, 1, 2047, 2048, 5000] {
+            let mut encoder = Encoder::new(config).unwrap();
+            assert_eq!(encoder.samples_per_frame(), 2048);
+            assert_eq!(encoder.delay(), 3587);
+            assert_eq!(encoder.sample_rate(), sample_rate);
+            let channels = encoder.channels();
+            let mut frames = 0;
+            let mut out = |_: &[u8]| frames += 1;
+            encoder
+                .encode_interleaved(&pcm(samples, channels), &mut out)
+                .unwrap();
+            let finished = encoder.finish(&mut out);
+            let samples = samples as u64;
+            assert_eq!(finished.samples, samples);
+            assert_eq!(finished.frames, frames);
+            assert_eq!(finished.frames * 2048, 3587 + samples + finished.padding);
+            assert!(finished.padding < 2048, "{config:?}, {samples}");
+        }
+    }
+    let lc = Encoder::new(Config::new(44_100, 2, constant(48_000))).unwrap();
+    assert_eq!((lc.samples_per_frame(), lc.delay()), (1024, DELAY));
+}
+
+#[test]
+fn he_aac_is_refused_where_it_cannot_code() {
+    for sample_rate in [8_000, 11_025, 12_000, 64_000, 88_200, 96_000] {
+        for profile in [Profile::He, Profile::HeV2] {
+            let config = Config::new(sample_rate, 2, constant(32_000)).profile(profile);
+            assert_eq!(
+                config.check(),
+                Err(ConfigError::ProfileSampleRate {
+                    profile,
+                    sample_rate
+                })
+            );
+        }
+    }
+    for channels in [1, 3, 6, 8] {
+        let config = Config::new(44_100, channels, constant(32_000)).profile(Profile::HeV2);
+        assert_eq!(
+            config.check(),
+            Err(ConfigError::ProfileChannels {
+                profile: Profile::HeV2,
+                channels
+            })
+        );
+    }
+    for rate in [
+        Rate::Variable {
+            noise_offset_db: 0.0,
+        },
+        Rate::Quality { level: 50 },
+    ] {
+        for profile in [Profile::He, Profile::HeV2] {
+            let config = Config::new(44_100, 2, rate).profile(profile);
+            assert_eq!(config.check(), Err(ConfigError::ProfileRate { profile }));
+        }
+    }
+    assert_eq!(
+        he(44_100, 2, 48_000).data_stream_bytes_per_frame(1).check(),
+        Err(ConfigError::DataStreamTooLong {
+            bytes_per_frame: 1,
+            max: 0
+        })
+    );
+    assert!(
+        ConfigError::ProfileChannels {
+            profile: Profile::HeV2,
+            channels: 1
+        }
+        .to_string()
+        .contains("HE-AAC v2")
+    );
+}
+
+/// The range of bitrates an error gives is the one taken: its least and
+/// most taken, a bit per second beyond either refused.
+#[test]
+fn he_aac_gives_its_bitrate_range() {
+    for sample_rate in SBR_SAMPLE_RATES {
+        let configs = |bits| {
+            [
+                he(sample_rate, 1, bits),
+                he(sample_rate, 2, bits),
+                he(sample_rate, 6, bits),
+                he_v2(sample_rate, bits),
+                he(sample_rate, 2, bits).noise_substitution(false),
+            ]
+        };
+        for (i, config) in configs(1).into_iter().enumerate() {
+            let Err(ConfigError::UnsupportedBitrate { min, max, .. }) = config.check() else {
+                panic!("{config:?} taken");
+            };
+            let [below, low, high, above] =
+                [min - 1, min, max, max + 1].map(|bits| configs(bits)[i]);
+            assert_eq!(low.check(), Ok(()), "{low:?}");
+            assert_eq!(high.check(), Ok(()), "{high:?}");
+            for refused in [below, above] {
+                assert!(
+                    matches!(refused.check(), Err(ConfigError::UnsupportedBitrate { .. })),
+                    "{refused:?}"
+                );
+            }
+            assert!(Encoder::new(low).is_ok() && Encoder::new(high).is_ok());
+        }
+    }
+}
+
+#[test]
+fn he_aac_noise_substitution_is_on_by_default() {
+    let input = pcm(20_000, 2);
+    let stream = |config: Config| encode_whole(config, &input);
+    let default = stream(he(44_100, 2, 32_000));
+    assert_eq!(
+        default,
+        stream(he(44_100, 2, 32_000).noise_substitution(true))
+    );
+    assert_ne!(
+        default,
+        stream(he(44_100, 2, 32_000).noise_substitution(false))
+    );
+    let lc = Config::new(44_100, 2, constant(32_000));
+    assert_eq!(stream(lc), stream(lc.noise_substitution(false)));
+}
+
+/// The configuration names SBR, or PS, then AAC LC, at half the sample
+/// rate and with the channels of AAC LC, and the sample rate of the output
+/// (ISO/IEC 14496-3, Table 1.19).
+#[test]
+fn the_audio_specific_config_names_sbr_and_ps() {
+    for (index, sample_rate) in SAMPLE_RATES.into_iter().enumerate() {
+        if !SBR_SAMPLE_RATES.contains(&sample_rate) {
+            continue;
+        }
+        let core_index = SAMPLE_RATES
+            .iter()
+            .position(|&r| r == sample_rate / 2)
+            .unwrap();
+        for (config, aot, channel_configuration) in [
+            (he(sample_rate, 1, 24_000), 5, 1),
+            (he(sample_rate, 2, 48_000), 5, 2),
+            (he(sample_rate, 6, 160_000), 5, 6),
+            (he_v2(sample_rate, 24_000), 29, 1),
+        ] {
+            let asc = Encoder::new(config).unwrap().audio_specific_config();
+            assert_eq!(asc.len(), 4);
+            let bits = u32::from_be_bytes([asc[0], asc[1], asc[2], asc[3]]);
+            let field = |from: u32, len: u32| (bits >> (32 - from - len)) & ((1 << len) - 1);
+            assert_eq!(field(0, 5), aot, "audioObjectType");
+            assert_eq!(field(5, 4) as usize, core_index, "samplingFrequencyIndex");
+            assert_eq!(field(9, 4), channel_configuration);
+            assert_eq!(
+                field(13, 4) as usize,
+                index,
+                "extensionSamplingFrequencyIndex"
+            );
+            assert_eq!(field(17, 5), 2, "audioObjectType");
+            assert_eq!(field(22, 10), 0);
         }
     }
 }

@@ -828,6 +828,11 @@ impl StreamEncoder {
         self.shortest_short_frame_bits + data_bits <= self.rate.most_bits()
     }
 
+    /// The stream's configuration.
+    pub fn config(&self) -> &StreamConfig {
+        &self.config
+    }
+
     /// The `AudioSpecificConfig()` of ISO/IEC 14496-3 that describes the
     /// stream.
     pub fn audio_specific_config(&self) -> Vec<u8> {

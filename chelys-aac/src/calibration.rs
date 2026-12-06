@@ -104,7 +104,12 @@ mod tests {
                     .get(index)
                     .copied()
                     .unwrap_or_else(|| (offsets[5] + offsets[6]) / 2.0);
-                let lower = |rate| Config::new(sample_rate, channels, rate).lower().unwrap();
+                let lower = |rate| {
+                    Config::new(sample_rate, channels, rate)
+                        .lower()
+                        .unwrap()
+                        .stream
+                };
                 let mut quality = lower(Rate::Quality { level });
                 let variable = lower(Rate::Variable { noise_offset_db });
                 let context = format!("{sample_rate} Hz, {channels} channels, level {level}");

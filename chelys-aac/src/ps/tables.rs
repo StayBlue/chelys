@@ -344,6 +344,7 @@ pub const IID_GRID_FINE: [f64; 31] = [
 pub const ICC_GRID: [f64; 8] = [1.0, 0.937, 0.84118, 0.60092, 0.36764, 0.0, -0.589, -1.0];
 
 /// `num_env_tab[frame_class][num_env_idx]` (Table 8.29).
+#[cfg(any(test, feature = "unstable"))]
 pub const NUM_ENV: [[usize; 4]; 2] = [[0, 1, 2, 4], [1, 2, 3, 4]];
 
 /// The prototype filter `g0[n]` that splits QMF subband 0 into 8 (Table

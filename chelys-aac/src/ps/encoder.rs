@@ -68,11 +68,6 @@ impl Encoder {
         }
     }
 
-    /// The configuration its headers send.
-    pub fn config(&self) -> Config {
-        self.config
-    }
-
     /// Analyzes the next 64 samples of the left and right channels, and
     /// gives the subband sample of the mono signal: of `M = (L + R) / 2`
     /// (8.C.6.1), the analysis being linear, each subband raised by the

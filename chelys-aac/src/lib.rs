@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: MIT
 
 //! MPEG-2 AAC in the Low Complexity profile, with the configuration that
-//! MPEG-4 gives it, implemented from their specifications. The `chelys`
-//! crate offers it as `chelys::aac`.
+//! MPEG-4 gives it, and MPEG-4's HE-AAC and HE-AAC v2, which add spectral
+//! band replication and parametric stereo to it, implemented from their
+//! specifications. The `chelys` crate offers it as `chelys::aac`.
 //!
 //! Clause and table references refer to ISO/IEC 13818-7:2006, or, where
 //! they name it, to ISO/IEC 14496-3:2019.
 //!
 //! The encoder takes PCM at the twelve sampling frequencies from 8 to
-//! 96 kHz, and codes:
+//! 96 kHz, and codes, in AAC-LC, the default [`Profile`]:
 //!
 //! - each frame's channels in a long window, or in eight short windows
 //!   where the psychoacoustic model of Annex C finds an attack, with start
@@ -42,6 +43,20 @@
 //! Spectrum clipping (clause C.8.2), which Annex C says "may be applied",
 //! is not applied.
 //!
+//! In [`Profile::He`], HE-AAC, from 16 to 48 kHz, it codes the lower part
+//! of the spectrum so in AAC-LC at half the sampling frequency, and the
+//! upper part by spectral band replication (SBR, ISO/IEC 14496-3, clause
+//! 4.6.18): the envelope of its energy, its noise and its missing tones,
+//! from which the decoder rebuilds it from the lower part, as the
+//! informative encoder of Annex 4.B.18 estimates them. In
+//! [`Profile::HeV2`], HE-AAC v2, it codes a stereo input so as the mono
+//! mix of its channels, with parametric stereo (PS, Annex 8.A): the
+//! differences of level and the coherence of the channels in each band,
+//! from which the decoder rebuilds them, as Annex 8.C.6 estimates them.
+//! Both are signalled implicitly in ADTS, whose header gives the AAC-LC
+//! that they extend, and explicitly in the `AudioSpecificConfig()` of raw
+//! frames.
+//!
 //! ```
 //! use chelys_aac::{Config, Encoder, Rate};
 //!
@@ -69,16 +84,12 @@ mod filterbank;
 mod loops;
 mod noise_substitution;
 mod noiseless;
-// Only `internals` reaches it until the public API selects HE-AAC v2.
-#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod ps;
 mod psychoacoustic;
 mod rate;
 mod raw_data_block;
 mod reservoir;
 mod sampling_frequency;
-// Only `internals` reaches it until the public API selects HE-AAC.
-#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod sbr;
 mod scalefactor_bands;
 mod stereo;
@@ -87,7 +98,7 @@ mod tns;
 mod window;
 
 pub use chelys_core::{NonFiniteSample, Sample, quality};
-pub use config::{Config, ConfigError, Framing, Rate, SAMPLE_RATES};
+pub use config::{Config, ConfigError, Framing, Profile, Rate, SAMPLE_RATES};
 pub use encoder::{Encoder, Finished};
 pub use stream::FrameSink;
 
@@ -137,8 +148,8 @@ pub mod internals {
     );
 }
 
-/// The samples by which a decoder's output lags the encoder's input: one
-/// frame's. A frame's window spans the 1024 samples it codes and the 1024
+/// The samples by which a decoder's output of AAC-LC lags the encoder's
+/// input, its [`Encoder::delay`] in [`Profile::Lc`]: one frame's. A frame's window spans the 1024 samples it codes and the 1024
 /// before them (clause C.3.1.1), and a decoder gives out its first half
 /// overlapped and added with the second half of the frame before
 /// (clause 15.3.3): the samples a frame decodes to are those of the block
