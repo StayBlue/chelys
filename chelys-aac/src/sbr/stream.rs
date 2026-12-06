@@ -72,8 +72,9 @@ pub enum ConfigError {
 /// `core` and SBR by default: the frequency band tables whose crossover
 /// and upper end lie nearest those of the span that `SPANS` gives the
 /// stream's rate, with its frequency scale (see `bands_near`), and the
-/// limiter off; or none, where no tables can be made at twice the core's
-/// sampling frequency.
+/// limiter off; or none, where SBR is not coded at twice the core's
+/// sampling frequency, which lies outside [`MIN_SAMPLE_RATE`] to
+/// [`MAX_SAMPLE_RATE`], or no tables can be made there.
 //
 // Spec gap: 4.B.18 leaves the frequency range of SBR, and so the split of
 // the bits between the AAC core and SBR, to the encoder, as it does the
@@ -86,6 +87,9 @@ pub enum ConfigError {
 // (PEAQ's harmonic structure of the error, EHS, 0.745 against 0.543).
 pub fn default_header(core: &StreamConfig) -> Option<Header> {
     let fs_sbr = 2 * core.sampling_frequency.hz();
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&fs_sbr) {
+        return None;
+    }
     let core = StreamConfig {
         sbr_core: true,
         ..*core
@@ -745,6 +749,30 @@ mod tests {
         assert_eq!(span(fs, 2, 48_000, true), (17, 49, 3));
         assert_eq!(span(fs, 1, 32_000, true), (17, 49, 3));
         assert_eq!(span(fs, 2, 64_000, true), (27, 49, 3));
+    }
+
+    /// There is a default header for a core at half a sampling frequency of
+    /// SBR, and none for one at another: an encoder would refuse it.
+    #[test]
+    fn the_default_header_is_given_at_the_sampling_frequencies_of_sbr() {
+        for fs in [
+            8000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 64_000, 88_200,
+            96_000,
+        ] {
+            let config = StreamConfig {
+                sampling_frequency: SamplingFrequency::from_hz(fs).unwrap(),
+                ..config(2, 32_000, Control::Constant)
+            };
+            let sbr = (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&(2 * fs));
+            assert_eq!(default_header(&config).is_some(), sbr, "{fs} Hz");
+            if !sbr {
+                assert_eq!(
+                    SbrStreamEncoder::new(config, header()).err(),
+                    Some(ConfigError::SampleRate),
+                    "{fs} Hz"
+                );
+            }
+        }
     }
 
     /// At each sampling frequency of SBR, in mono and stereo, with
