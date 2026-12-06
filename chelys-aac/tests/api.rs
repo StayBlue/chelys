@@ -490,7 +490,7 @@ fn he_aac_codes_frames_of_twice_the_samples_a_fixed_delay_late() {
         (he(48_000, 6, 160_000), 48_000),
         (he_v2(44_100, 32_000), 44_100),
     ] {
-        for samples in [0, 1, 2047, 2048, 5000] {
+        for samples in [0, 1, 509, 510, 1595, 1596, 2047, 2048, 5000] {
             let mut encoder = Encoder::new(config).unwrap();
             assert_eq!(encoder.samples_per_frame(), 2048);
             assert_eq!(encoder.delay(), 3587);
@@ -506,7 +506,10 @@ fn he_aac_codes_frames_of_twice_the_samples_a_fixed_delay_late() {
             assert_eq!(finished.samples, samples);
             assert_eq!(finished.frames, frames);
             assert_eq!(finished.frames * 2048, 3587 + samples + finished.padding);
-            assert!(finished.padding < 2048, "{config:?}, {samples}");
+            assert!(
+                (962..962 + 2048).contains(&finished.padding),
+                "{config:?}, {samples}"
+            );
         }
     }
     let lc = Encoder::new(Config::new(44_100, 2, constant(48_000))).unwrap();

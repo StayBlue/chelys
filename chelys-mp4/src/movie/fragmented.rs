@@ -70,7 +70,9 @@ pub struct FragmentInfo {
     /// stream that ends with padding, as chelys's AAC, AAC packets of a
     /// known delay and Opus do, its last frame lasts only to the end of the
     /// input, where its length is known, and not to the end of the padding
-    /// it decodes to.
+    /// it decodes to. A last frame wholly past the input's end, as of
+    /// HE-AAC and HE-AAC v2 it may be, lasts 0 samples, and the frame
+    /// before it to the input's end.
     pub duration: u64,
 }
 
@@ -177,9 +179,13 @@ impl Fragmenter {
         Some(self.write())
     }
 
-    /// Takes the stream's `last` frame, and writes the last fragment, of
-    /// the frames taken since the last fragment and that frame, which lasts
-    /// `last_duration` samples.
+    /// Takes the stream's last frames, `held`, one at least, each with the
+    /// samples it decodes to, and gives the fragments left, the last ending
+    /// with them: their durations shortened, from the last back, by
+    /// `padding`, the samples they decode to past the input's end, less
+    /// than they all decode to. Those before the first that is shortened,
+    /// and before the one that a frame shortened to 0 samples follows, are
+    /// taken as [`push_frame`](Self::push_frame) takes a frame.
     ///
     /// Spec reading: in a stream that ends with padding, as AAC's and
     /// Opus's do, the last frame's `sample_duration` is shorter than the
@@ -223,13 +229,48 @@ impl Fragmenter {
     /// `gstreamer_decodes_fragmented_files_of_a_declared_length_as_the_files_written_whole`
     /// and `ffprobe_reads_fragmented_files_as_long_as_their_media`.
     ///
+    /// Spec reading: a stream of HE-AAC or HE-AAC v2 may end with a frame
+    /// wholly past the input's end, for a decoder that takes its SBR's
+    /// delay out of its output (see `Track::end` in `packets`). That frame
+    /// then lasts 0 samples, and the one before it to the input's end, as
+    /// durations "are strictly positive (non-zero), except for the very
+    /// last entry, which may be zero" (clause 8.6.1.1): the media still
+    /// ends at the input's end.
+    ///
     /// # Panics
     ///
-    /// If `last_duration` is 0.
-    pub fn finish(&mut self, last: &[u8], last_duration: u32) -> Fragment {
-        assert!(last_duration > 0, "a last frame of 0 samples");
-        self.gather(last, last_duration);
-        self.write()
+    /// If no frame is held, or `padding` leaves the first held frame no
+    /// sample.
+    pub fn finish(&mut self, held: &[(Vec<u8>, u32)], padding: u64) -> Vec<Fragment> {
+        let mut durations: Vec<u32> = held.iter().map(|&(_, duration)| duration).collect();
+        let mut left = padding;
+        for duration in durations.iter_mut().rev() {
+            let cut = u32::try_from(left.min(u64::from(*duration))).expect("within a frame");
+            *duration -= cut;
+            left -= u64::from(cut);
+        }
+        assert!(
+            durations.first().is_some_and(|&first| first > 0),
+            "the input's end within the frames held"
+        );
+        // The last fragment starts with the first frame shortened, or with
+        // the last where none is, or before them with the frame that a
+        // frame of 0 samples follows, so that it lasts a sample at least.
+        let mut first = (held.iter().zip(&durations))
+            .position(|(&(_, whole), &duration)| duration != whole)
+            .unwrap_or(held.len() - 1);
+        while durations[first] == 0 {
+            first -= 1;
+        }
+        let mut fragments = Vec::new();
+        for (frame, duration) in held.iter().take(first) {
+            fragments.extend(self.push_frame(frame, *duration));
+        }
+        for ((frame, _), &duration) in held.iter().zip(&durations).skip(first) {
+            self.gather(frame, duration);
+        }
+        fragments.push(self.write());
+        fragments
     }
 
     /// Writes the fragment of the frames taken since the last, of which
@@ -710,6 +751,13 @@ mod tests {
             .collect()
     }
 
+    /// The one fragment of `fragments`.
+    fn one(fragments: Vec<Fragment>) -> Fragment {
+        let [fragment] = <[Fragment; 1]>::try_from(fragments)
+            .unwrap_or_else(|f| panic!("{} fragments", f.len()));
+        fragment
+    }
+
     #[test]
     fn the_last_frame_lasts_to_the_end_of_the_input() {
         // Frames of sizes 3, 1 and 2, the last lasting 636 samples.
@@ -719,7 +767,7 @@ mod tests {
         for frame in &frames[..2] {
             assert!(three.push_frame(frame, 1024).is_none());
         }
-        let fragment = three.finish(&frames[2], 636);
+        let fragment = one(three.finish(&[(frames[2].clone(), 1024)], 388));
         assert_eq!(fragment.info.duration, 2 * 1024 + 636);
         let bytes = &fragment.bytes;
         let trun = find(bytes, &[b"moof", b"traf", b"trun"]);
@@ -732,20 +780,46 @@ mod tests {
         // Of one size, the durations alone; a frame alone, its own.
         let mut alike = fragmenter(u32::MAX);
         assert!(alike.push_frame(&[0; 5], 1024).is_none());
-        let fragment = alike.finish(&[0; 5], 1);
+        let fragment = one(alike.finish(&[(vec![0; 5], 1024)], 1023));
         let trun = find(&fragment.bytes, &[b"moof", b"traf", b"trun"]);
         assert_eq!(u32_at(trun.payload, 0), 0x00_0101);
         assert_eq!(&words(trun.payload)[2..], [1024, 1]);
-        let fragment = alike.finish(&[0; 5], 1024);
+        let fragment = one(alike.finish(&[(vec![0; 5], 1024)], 0));
         let trun = find(&fragment.bytes, &[b"moof", b"traf", b"trun"]);
         assert_eq!(u32_at(trun.payload, 0), 0x00_0001);
         assert_eq!(fragment.info.duration, 1024);
     }
 
+    /// Of two frames held, the first is taken as any other where the
+    /// input ends in the second, which may end the fragment before; and
+    /// where the input ends in the first, the two end the last fragment,
+    /// the second lasting 0 samples.
     #[test]
-    #[should_panic(expected = "a last frame of 0 samples")]
+    fn a_last_frame_wholly_past_the_input_lasts_no_sample() {
+        let held = [(vec![1], 2048), (vec![2, 2], 2048)];
+        // Fragments of 2048: the first frame ends one.
+        let fragments = fragmenter(2048).finish(&held, 2000);
+        let durations: Vec<u64> = fragments.iter().map(|f| f.info.duration).collect();
+        assert_eq!(durations, [2048, 48]);
+        for (padding, first) in [(2048, 2048), (3000, 1096), (4095, 1)] {
+            let fragment = one(fragmenter(2048).finish(&held, padding));
+            assert_eq!(fragment.info.duration, u64::from(first), "{padding}");
+            assert_eq!(fragment.info.frames, 2, "{padding}");
+            let trun = find(&fragment.bytes, &[b"moof", b"traf", b"trun"]);
+            assert_eq!(&words(trun.payload)[2..], [first, 1, 0, 2], "{padding}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the input's end within the frames held")]
     fn a_last_frame_lasts_a_sample_at_least() {
-        fragmenter(1024).finish(&[0], 0);
+        fragmenter(1024).finish(&[(vec![0], 1024)], 1024);
+    }
+
+    #[test]
+    #[should_panic(expected = "the input's end within the frames held")]
+    fn the_first_frame_held_lasts_a_sample_at_least() {
+        fragmenter(1024).finish(&[(vec![0], 1024), (vec![0], 1024)], 2048);
     }
 
     #[test]

@@ -210,6 +210,25 @@ impl Track {
         }
     }
 
+    /// The samples past the input's end that a decoder may need the
+    /// packets to decode, besides those of the padding: of AAC whose delay
+    /// is given, those by which a decoder's SBR delays its output, where
+    /// the configuration signals SBR; and otherwise none.
+    pub(crate) fn sbr_delay(&self) -> u64 {
+        match self {
+            Self::Aac(config) if config.delay().is_some() => u64::from(config.sbr_delay()),
+            _ => 0,
+        }
+    }
+
+    /// The packets of a stream that ends with padding that are held, the
+    /// latest, until the next comes, or the stream ends, so that the last
+    /// can end where the input does: one, or two where the last may be
+    /// wholly past the input's end (see [`Track::end`]).
+    pub(crate) fn held_packets(&self) -> usize {
+        if self.sbr_delay() > 0 { 2 } else { 1 }
+    }
+
     /// The end of the presentation on the media's timeline, of a stream
     /// whose packets decode to `total` samples, the last `last`, and which
     /// presents `length` samples after its delay, if given, and otherwise
@@ -217,9 +236,11 @@ impl Track {
     ///
     /// A stream that ends with padding is to end within its last packet,
     /// which holds the input's last sample, or the delay's: no packet is
-    /// past the input's end. A stream without padding is to present every
-    /// sample its packets decode to. A stream of no packets presents
-    /// nothing.
+    /// past the input's end. With SBR, it may end before its last packet,
+    /// by less than the samples by which a decoder's SBR delays its output
+    /// ([`sbr_delay`](Self::sbr_delay)). A stream without padding is to
+    /// present every sample its packets decode to. A stream of no packets
+    /// presents nothing.
     ///
     /// # Errors
     ///
@@ -244,8 +265,15 @@ impl Track {
             return Err(error);
         };
         let last_start = total - u64::from(last);
+        // Spec reading: a decoder whose SBR delays its output "shall insure
+        // that this additional time delay" "is taken into account when
+        // presenting the composition unit" (ISO/IEC 14496-3, clause
+        // 1.6.7.2, Table 1.34): such a decoder presents the input's last
+        // sample only from a packet that decodes that many samples past
+        // it, which may be wholly past the input's end, as chelys's own
+        // HE-AAC's last frame may be.
         let fits = if self.ends_with_padding() {
-            last_start < end && end <= total
+            last_start < end.saturating_add(self.sbr_delay()) && end <= total
         } else {
             end == total
         };
@@ -295,6 +323,51 @@ mod tests {
             Err(EndError::Length(LengthError {
                 length: 1,
                 samples: 0
+            }))
+        );
+    }
+
+    /// Of AAC with SBR, the end may be before the last packet, by less
+    /// than SBR's delay of a decoder's output: 962 samples where SBR doubles
+    /// the sample rate, and 481 where it does not; and not without SBR.
+    #[test]
+    fn a_stream_with_sbr_may_end_before_its_last_packet() {
+        let track = |asc: &[u8], delay| {
+            Track::from(aac::Config::from_audio_specific_config(asc, delay).unwrap())
+        };
+        // Two packets of 2048 samples at 44.1 kHz, of a delay of 3587.
+        let dual = track(&[0x2b, 0x92, 0x08, 0x00], Some(3587));
+        assert_eq!(dual.held_packets(), 2);
+        let error = |length| {
+            EndError::Length(LengthError {
+                length,
+                samples: 4096 - 3587,
+            })
+        };
+        let end = |length| dual.end(Some(length), 4096, Some(2048));
+        for length in [0, 1, 509] {
+            assert_eq!(end(length), Ok(3587 + length), "{length}");
+        }
+        assert_eq!(end(510), Err(error(510)));
+        // Three packets, of a delay of 3000: the last starts at 4096.
+        let from_3000 = track(&[0x2b, 0x92, 0x08, 0x00], Some(3000));
+        let early = |length| from_3000.end(Some(length), 6144, Some(2048));
+        assert_eq!(early(4096 - 3000 - 962 + 1), Ok(4096 - 962 + 1));
+        assert!(early(4096 - 3000 - 962).is_err());
+        // Downsampled SBR, of packets of 1024 samples at 22.05 kHz.
+        let downsampled = track(&[0x2b, 0x93, 0x88, 0x00], Some(1000));
+        let early = |length| downsampled.end(Some(length), 3072, Some(1024));
+        assert_eq!(early(2048 - 1000 - 481 + 1), Ok(2048 - 481 + 1));
+        assert!(early(2048 - 1000 - 481).is_err());
+        // AAC LC, and SBR whose delay is not known, hold a packet only.
+        let lc = track(&[0x12, 0x10], Some(1024));
+        assert_eq!(lc.held_packets(), 1);
+        assert_eq!(track(&[0x2b, 0x92, 0x08, 0x00], None).held_packets(), 1);
+        assert_eq!(
+            lc.end(Some(1023), 3072, Some(1024)),
+            Err(EndError::Length(LengthError {
+                length: 1023,
+                samples: 2048
             }))
         );
     }

@@ -162,7 +162,12 @@ impl Writer {
     /// For Opus, and AAC whose delay is given, the samples presented follow
     /// the pre-skip or the delay, which the file's edit list leaves out, and
     /// `length` is that of the input, the samples before the padding that
-    /// the stream ends with, where the edit ends. For FLAC and ALAC, which
+    /// the stream ends with, where the edit ends. The edit is to end within
+    /// the last packet; of AAC with SBR, it may also end before the last
+    /// packet, by less than the samples by which a decoder's SBR delays its
+    /// output, 962 or 481 (ISO/IEC 14496-3, Table 1.34), as a decoder that
+    /// takes that delay out of its output needs the packets to decode them
+    /// past the input's end. For FLAC and ALAC, which
     /// have neither, and AAC whose delay is not given, `length`, if given, is to
     /// be every sample the packets decode to, as a check of the stream: the
     /// file has no edit list.
@@ -172,8 +177,9 @@ impl Writer {
     /// [`Unfinished`], which gives the writer back as it was, if
     /// [`FinishError::End`]: the packets end before their delay, or
     /// `length` is given and is more than the packets present, or would end
-    /// the presentation before the last packet, or without an edit list
-    /// before the last packet's end; nothing is then written. Or if
+    /// the presentation before the last packet, and further before it than
+    /// SBR allows, or without an edit list before the last packet's end;
+    /// nothing is then written. Or if
     /// [`FinishError::Io`]: `out` failed, and may hold the start of the
     /// file, which is to be discarded; the writer can write the file again,
     /// as to another output.

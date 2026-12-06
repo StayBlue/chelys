@@ -56,7 +56,7 @@ impl std::error::Error for EncodeError {}
 /// the [delay](chelys_aac::Encoder::delay) that a decoder's output starts
 /// with, and its media ends with the input, but it does not give where the
 /// presentation ends, so that a player may present the
-/// [`Finished::padding`] that the last frame decodes to.
+/// [`Finished::padding`] that the last frames decode to.
 ///
 /// A player may present the padding even where the length is declared;
 /// others present the input alone there, and the padding only where it is
@@ -286,45 +286,35 @@ impl FragmentedEncoder {
             ..
         } = self;
         let frame_samples = encoder.samples_per_frame() as u32;
-        let mut ending = Ending {
-            fragments: Fragments {
-                fragmenter: &mut fragmenter,
-                frame_samples,
-                out,
-            },
-            last: None,
-        };
-        let finished = encoder.finish(&mut ending);
+        let mut held = Held(Vec::new());
+        let finished = encoder.finish(&mut held);
         // The encoder codes the frame that holds the input's last sample,
         // or with no input the delay's, only as it finishes, once it has
-        // padded the input past it: so the last frame is here.
-        let last = ending.last.take();
+        // padded the input past it: so it is held, with the frames after
+        // it, which Finished::padding may reach under HE-AAC.
+        let held: Vec<_> = (held.0.into_iter())
+            .map(|frame| (frame, frame_samples))
+            .collect();
         debug_assert!(
-            last.is_some(),
+            !held.is_empty(),
             "the last frame comes as the encoder finishes"
         );
-        if let Some(last) = last {
-            // Finished::padding is less than a frame.
-            let last_duration = frame_samples - finished.padding as u32;
-            let fragment = fragmenter.finish(&last, last_duration);
-            out.fragment(&fragment.bytes, fragment.info);
+        if !held.is_empty() {
+            for fragment in fragmenter.finish(&held, finished.padding) {
+                out.fragment(&fragment.bytes, fragment.info);
+            }
         }
         Ok(finished)
     }
 }
 
-/// Gives each frame but the last to the fragments, which it holds back, so
-/// that the last fragment can end with it, as the encoder finishes.
-struct Ending<'a, O: ?Sized> {
-    fragments: Fragments<'a, O>,
-    last: Option<Vec<u8>>,
-}
+/// Holds the frames the encoder codes as it finishes, a few, so that the
+/// last fragment can end with them.
+struct Held(Vec<Vec<u8>>);
 
-impl<O: FragmentSink + ?Sized> FrameSink for Ending<'_, O> {
+impl FrameSink for Held {
     fn frame(&mut self, frame: &[u8]) {
-        if let Some(before) = self.last.replace(frame.to_vec()) {
-            self.fragments.frame(&before);
-        }
+        self.0.push(frame.to_vec());
     }
 }
 
@@ -474,22 +464,37 @@ mod tests {
         }
     }
 
-    /// Whatever the padding, from none to a frame's less one, with or
-    /// without the length declared, and with a fragment ended just before
-    /// the stream: the last fragment holds the last frame, which lasts to
-    /// the end of the input, and the fragments' durations add up to the
-    /// delay and the input.
+    /// Whatever the padding, from none to a frame's less one, or under
+    /// HE-AAC from 962 to a frame and 961, with or without the length
+    /// declared, and with a fragment ended just before the stream: the
+    /// last fragment holds the last frame, and the frames before it that
+    /// the padding reaches, which last to the end of the input, the last of
+    /// them 0 samples where it is wholly past it; and the fragments'
+    /// durations add up to the delay and the input.
     #[test]
     fn the_last_frame_lasts_to_the_end_of_the_input() {
-        for len in [0, 1, 2, 1023, 1024, 1025, 2047, 2048, 3 * 1024 + 500] {
+        let lc = config(44_100, 2);
+        let he = Config::new(
+            44_100,
+            2,
+            Rate::Constant {
+                bits_per_second: 48_000,
+            },
+        )
+        .profile(chelys_aac::Profile::He);
+        let lc_lengths = [0, 1, 2, 1023, 1024, 1025, 2047, 2048, 3 * 1024 + 500];
+        let he_lengths = [0, 1, 509, 510, 1595, 1596, 2047, 2048, 3 * 2048 + 500];
+        let cases = (lc_lengths.into_iter().map(|len| (lc, 1024, DELAY, len)))
+            .chain(he_lengths.into_iter().map(|len| (he, 2048, 3587, len)));
+        for (config, frame, delay, len) in cases {
             for length in [None, Some(len as u64)] {
                 for end_first in [false, true] {
-                    let context = format!("{len} samples, {length:?}, {end_first}");
+                    let context = format!("{len} samples, {length:?}, {end_first}, {frame}");
                     let mut options = FragmentOptions::default();
                     if let Some(length) = length {
                         options = options.length(length);
                     }
-                    let mut encoder = FragmentedEncoder::new(config(44_100, 2), options).unwrap();
+                    let mut encoder = FragmentedEncoder::new(config, options).unwrap();
                     let mut infos = Vec::new();
                     let mut out = |_: &[u8], info: crate::FragmentInfo| infos.push(info);
                     encoder.encode_interleaved(&tone(len, 0), &mut out).unwrap();
@@ -501,18 +506,23 @@ mod tests {
                     let finished = encoder.finish(&mut last_out).unwrap();
                     let held = infos.len();
                     infos.extend(last_infos);
-                    assert!(finished.padding < 1024, "{context}");
+                    let most = if frame == 2048 { 962 + 2048 } else { 1024 };
+                    assert!(finished.padding < most, "{context}");
                     assert_eq!(infos.len(), held + 1, "{context}");
                     let last = infos.last().unwrap();
+                    assert!(
+                        u64::from(last.frames) * frame > finished.padding,
+                        "{context}"
+                    );
                     let frames: u64 = infos.iter().map(|info| u64::from(info.frames)).sum();
                     assert_eq!(frames, finished.frames, "{context}");
                     assert_eq!(
                         last.duration,
-                        1024 * u64::from(last.frames) - finished.padding,
+                        frame * u64::from(last.frames) - finished.padding,
                         "{context}"
                     );
                     let duration: u64 = infos.iter().map(|info| info.duration).sum();
-                    assert_eq!(duration, DELAY as u64 + len as u64, "{context}");
+                    assert_eq!(duration, delay as u64 + len as u64, "{context}");
                 }
             }
         }

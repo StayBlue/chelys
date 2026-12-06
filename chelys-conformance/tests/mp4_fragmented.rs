@@ -6,7 +6,7 @@
 
 use std::f64::consts::TAU;
 
-use chelys::aac::{Config, DELAY, Rate};
+use chelys::aac::{Config, DELAY, Profile, Rate};
 use chelys::mp4::FragmentInfo;
 use chelys::mp4::FragmentOptions;
 use chelys::mp4::aac::encode::{Encoder, FragmentedEncoder};
@@ -397,6 +397,76 @@ fn gstreamer_decodes_fragmented_files_of_a_declared_length_as_the_files_written_
                 "{context}: {segments:?}, {whole_segments:?}"
             ),
             more => panic!("{context}: {more} samples more"),
+        }
+    }
+}
+
+/// Fragmented files of HE-AAC and HE-AAC v2 of a sample or a few, and of
+/// inputs that end anywhere in a frame, whose stream ends 962 samples or
+/// more past the input, a frame more, are read as the files written whole
+/// where their length was declared: their last frame, where it is wholly
+/// past the input, lasts 0 samples, and the frame before it ends at the
+/// input's end. GStreamer 1.28.9 (`qtdemux`, `avdec_aac`,
+/// `audiosegmentclip`) decodes them to what it decodes of the files
+/// written whole, sample for sample, at 48 kHz, as at that rate of AAC-LC
+/// one sample more where the latter's segment ends a nanosecond short;
+/// ffmpeg n9.1 decodes every sample of their frames from the delay, 3587
+/// samples, on, the padding included, as it does of AAC-LC.
+#[test]
+fn short_fragmented_he_aac_files_of_a_declared_length_end_with_the_input() {
+    let he = |profile| {
+        Config::new(
+            48_000,
+            2,
+            Rate::Constant {
+                bits_per_second: 32_000,
+            },
+        )
+        .profile(profile)
+    };
+    for config in [he(Profile::He), he(Profile::HeV2)] {
+        // The input's last sample at each end of a frame, 962 or 3009
+        // samples before the stream's end, and in between.
+        for len in [1, 509, 510, 1595, 1596, 2557, 2558, 3 * 2048 + 1595] {
+            let context = format!("{config:?}, {len} samples");
+            let pcm = sweeps(48_000, 2, len);
+            let frames = (len + 3587 + 962).div_ceil(2048);
+            let whole = self::whole(config, &pcm);
+            let (init, fragments) = fragmented(config, 2, &pcm, true);
+            let total: u64 = fragments.iter().map(|(_, info)| info.duration).sum();
+            assert_eq!(total, 3587 + len as u64, "{context}");
+            let file = file(&init, &fragments);
+            let decoded = ffmpeg::decode_mp4(&file);
+            assert_eq!(decoded.diagnostics, "", "{context}");
+            assert_eq!(
+                decoded.samples.len(),
+                2 * (frames * 2048 - 3587),
+                "{context}"
+            );
+            assert!(
+                decoded.samples[..2 * len] == ffmpeg::decode_mp4(&whole).samples,
+                "{context}"
+            );
+            let whole_decoded = gstreamer::decode_mp4(&whole);
+            assert_eq!(whole_decoded.diagnostics, "", "{context}");
+            let decoded = gstreamer::decode_mp4(&file);
+            assert_eq!(decoded.diagnostics, "", "{context}");
+            let (whole_len, decoded_len) = (whole_decoded.samples.len(), decoded.samples.len());
+            assert!(
+                decoded.samples.starts_with(&whole_decoded.samples),
+                "{context}: {decoded_len} and {whole_len}"
+            );
+            assert!(
+                (2 * len - 2..=2 * len).contains(&whole_len),
+                "{context}: {whole_len}"
+            );
+            assert!(decoded_len - whole_len <= 2, "{context}");
+            let segments = gstreamer::segments_mp4(&file);
+            let stop = segments.last().unwrap().stop.expect("a stop");
+            assert!(
+                at_samples(stop, 3587 + len as u64, 48_000),
+                "{context}: {segments:?}"
+            );
         }
     }
 }

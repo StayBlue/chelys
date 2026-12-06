@@ -33,7 +33,12 @@ use crate::{Decoded, TempFile, run, wav_sample_rate};
 
 /// Decodes an AAC stream in ADTS to 32-bit float PCM.
 pub fn decode_aac(stream: &[u8]) -> Decoded {
-    let file = TempFile::new("aac", stream);
+    decode_aac_in(stream, "aac")
+}
+
+/// Decodes AAC in a file of the format that `extension` names.
+fn decode_aac_in(stream: &[u8], extension: &str) -> Decoded {
+    let file = TempFile::new(extension, stream);
     let output = run(Command::new("faad")
         .args(["-w", "-f", "2", "-b", "4"])
         .arg(file.path()));
@@ -44,6 +49,22 @@ pub fn decode_aac(stream: &[u8]) -> Decoded {
             .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
             .collect(),
         diagnostics: diagnostics(&String::from_utf8_lossy(&output.stderr)),
+    }
+}
+
+/// Decodes the AAC track of an MP4 file to 32-bit float PCM, as faad
+/// presents it. faad describes the file between lines of asterisks, and
+/// says that it "can't read atom name" at the file's end, which it reads
+/// to: neither is a diagnostic.
+pub fn decode_mp4(file: &[u8]) -> Decoded {
+    let decoded = decode_aac_in(file, "mp4");
+    let end = format!("can't read atom name @{:x}", file.len());
+    Decoded {
+        diagnostics: (decoded.diagnostics.lines())
+            .filter(|&line| line != end)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        ..decoded
     }
 }
 
@@ -66,7 +87,8 @@ fn diagnostics(stderr: &str) -> String {
         if line.trim_start().starts_with("****") {
             in_banner = !in_banner;
         } else if line.ends_with("file info:") {
-            lines.next();
+            // The description, after the blank lines before it.
+            lines.find(|line| !line.is_empty());
         } else if !(in_banner
             || line.is_empty()
             || line.starts_with(" |")

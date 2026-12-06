@@ -83,6 +83,9 @@ const BUFFER_BITS_PER_CHANNEL: u32 = 6144;
 pub struct Config {
     stream: Stream,
     delay: Option<u32>,
+    /// The samples by which SBR delays a decoder's output, at the output's
+    /// sample rate (see [`Config::sbr_delay`]).
+    sbr_delay: u32,
 }
 
 /// Why an `AudioSpecificConfig()` was refused.
@@ -196,6 +199,7 @@ impl Config {
                 pre_roll: 1,
             },
             delay,
+            sbr_delay: parsed.sbr_delay,
         })
     }
 
@@ -219,6 +223,16 @@ impl Config {
     /// which the edit list leaves out, if known.
     pub fn delay(&self) -> Option<u32> {
         self.delay
+    }
+
+    /// The samples by which a decoder's SBR delays its output, at the
+    /// output's sample rate, where the configuration signals SBR: 962, or
+    /// 481 where SBR's output is at the AAC-LC's sample rate (ISO/IEC
+    /// 14496-3, clause 1.6.7.2, Table 1.34); and otherwise 0. A decoder may
+    /// take it out of its output, and then needs the packets to decode as
+    /// many samples past the input's end to present all of the input.
+    pub(crate) fn sbr_delay(&self) -> u32 {
+        self.sbr_delay
     }
 
     /// The sampling frequency in Hz, the track's timescale.
@@ -278,6 +292,7 @@ struct Parsed {
     frame_samples: u32,
     /// The number of considered channels (ISO/IEC 13818-7, clause 3.58).
     ncc: u32,
+    sbr_delay: u32,
 }
 
 /// Reads an `AudioSpecificConfig()` of AAC LC (ISO/IEC 14496-3, Table
@@ -332,6 +347,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed, ConfigError> {
             channels,
             frame_samples: core_frame_samples,
             ncc,
+            sbr_delay: 0,
         });
     };
     // Spec reading: SBR's output is at twice the core's sampling
@@ -339,10 +355,12 @@ fn parse(bytes: &[u8]) -> Result<Parsed, ConfigError> {
     // 1.6.5.4 runs "if the extensionSamplingFrequency is the same as the
     // samplingFrequency"; a frame then decodes to twice the core's
     // samples, or as many.
-    let frame_samples = if sample_rate == core_rate {
-        core_frame_samples
+    // The delay is the "Additional delay" of SBR in downsampled mode and
+    // in dual-rate mode (clause 1.6.7.2, Table 1.34, B2 and B1).
+    let (frame_samples, sbr_delay) = if sample_rate == core_rate {
+        (core_frame_samples, 481)
     } else if Some(sample_rate) == core_rate.checked_mul(2) {
-        2 * core_frame_samples
+        (2 * core_frame_samples, 962)
     } else {
         return Err(ConfigError::Syntax);
     };
@@ -356,6 +374,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed, ConfigError> {
         channels: if ps { 2 } else { channels },
         frame_samples,
         ncc,
+        sbr_delay,
     })
 }
 

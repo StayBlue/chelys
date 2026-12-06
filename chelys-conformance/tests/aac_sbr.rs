@@ -18,7 +18,7 @@ use chelys_aac::internals::sbr::bitstream::{ElementData, Header};
 use chelys_aac::internals::sbr::decoder::{extension_payload, values};
 use chelys_aac::internals::sbr::envelope::time_reference;
 use chelys_aac::internals::sbr::frequency::{BandParameters, BandTables};
-use chelys_aac::internals::sbr::stream::{DELAY, SbrStreamEncoder, default_header};
+use chelys_aac::internals::sbr::stream::{DECODER_DELAY, DELAY, SbrStreamEncoder, default_header};
 use chelys_aac::internals::{FRAME_SAMPLES, StreamConfig};
 use chelys_conformance::{Decoded, faad, ffmpeg};
 
@@ -407,11 +407,11 @@ fn energy_db(x: &[f64]) -> f64 {
     10.0 * (x.iter().map(|x| x * x).sum::<f64>() + 1e-12).log10()
 }
 
-/// The end of the input is decoded: inputs whose last sample is the last
-/// of the decoded output's last frame, [`DELAY`] late, and one sample
-/// longer, which takes a frame more, each ending in a burst of a tone
-/// within the core's band, decode with the burst at its level, in place,
-/// the samples before it quiet.
+/// The end of the input is decoded: inputs whose last sample, [`DELAY`]
+/// late, leaves the decoded output's last frame [`DECODER_DELAY`] samples
+/// past it, and one sample longer, which takes a frame more, each ending
+/// in a burst of a tone within the core's band, decode with the burst at
+/// its level, in place, the samples before it quiet.
 /// A frame lost at the end, or the samples past the last whole block of
 /// the input, would leave silence there.
 #[test]
@@ -419,7 +419,7 @@ fn ffmpeg_and_faad_decode_the_end_of_the_input() {
     let fs = 44_100;
     let (header, _) = header(fs, 0.12 * f64::from(fs));
     let output_frames = 24;
-    let fits = output_frames * 2 * FRAME_SAMPLES - DELAY;
+    let fits = output_frames * 2 * FRAME_SAMPLES - DELAY - DECODER_DELAY;
     let tail = 300;
     for (len, expected_frames) in [(fits, output_frames), (fits + 1, output_frames + 1)] {
         let quiet = noise(len, 3);

@@ -555,12 +555,22 @@ impl SbrStreamEncoder {
     }
 
     /// Ends the stream: pads the input with silence, so that the decoded
-    /// output holds all of it, [`DELAY`] samples late, and gives `out` the
-    /// frames left. The end gives the samples each channel was given at
-    /// the SBR tool's sampling frequency, before the padding.
+    /// output holds all of it, [`DELAY`] samples late, and at least
+    /// [`DECODER_DELAY`] samples more past it, and gives `out` the frames
+    /// left. The end gives the samples each channel was given at the SBR
+    /// tool's sampling frequency, before the padding.
     pub fn finish<O: FrameSink + ?Sized>(mut self, out: &mut O) -> StreamEnd {
-        // Frames enough for the decoded output to hold the input.
-        let frames = (self.samples + DELAY as u64).div_ceil(2 * FRAME_SAMPLES as u64);
+        // Spec reading: a decoder whose SBR delays its output "shall
+        // insure that this additional time delay", DECODER_DELAY in
+        // dual-rate mode, "is taken into account when presenting the
+        // composition unit" (ISO/IEC 14496-3, clause 1.6.7.2, Table 1.34):
+        // it presents each frame's output from that many samples into it,
+        // and so the input's last sample only from a frame that decodes
+        // that many samples past it. The stream ends at least that far
+        // past the decoded input, so that such a decoder, as well as one
+        // that presents every sample from the first, gets all of the input.
+        let frames =
+            (self.samples + (DELAY + DECODER_DELAY) as u64).div_ceil(2 * FRAME_SAMPLES as u64);
         // The core codes ceil((core samples + its DELAY) / 1024) frames:
         // give it silence for those frames, the last sample of the input
         // reaching it through the downsampler among them.
@@ -777,10 +787,22 @@ mod tests {
 
     /// The end counts the samples each channel was given at the SBR tool's
     /// sampling frequency, not the core's, nor the padding: for no input,
-    /// an odd number of samples, and whole frames of the output.
+    /// an odd number of samples, and whole frames of the output, which end
+    /// at least the decoder's delay past the input's end, and less than a
+    /// frame more.
     #[test]
     fn the_end_counts_the_samples_given() {
-        for len in [0, 1, 4097, 4096, 2 * FRAME_SAMPLES * 3] {
+        let longest = 2 * FRAME_SAMPLES * 3;
+        for len in [
+            0,
+            1,
+            509,
+            510,
+            4096,
+            4097,
+            longest - DELAY - DECODER_DELAY,
+            longest,
+        ] {
             let channels = vec![noise(len, 9)];
             let (frames, end) = encode_with(
                 &channels,
@@ -789,10 +811,10 @@ mod tests {
                 777,
             );
             assert_eq!(end.samples, len as u64);
-            assert_eq!(
-                frames.len() as u64,
-                (len + DELAY).div_ceil(2 * FRAME_SAMPLES) as u64,
-                "{len} samples"
+            let padding = 2 * FRAME_SAMPLES * frames.len() - DELAY - len;
+            assert!(
+                (DECODER_DELAY..DECODER_DELAY + 2 * FRAME_SAMPLES).contains(&padding),
+                "{len} samples: {padding}"
             );
         }
     }

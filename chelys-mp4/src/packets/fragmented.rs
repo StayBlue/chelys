@@ -3,6 +3,7 @@
 
 //! The fragmented MP4 file of packets, written as the packets come.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroU32;
 
@@ -34,7 +35,9 @@ use crate::movie::fragmented::{FragmentSink, Fragmenter, init_segment};
 /// Of a stream that ends with padding, Opus, or AAC whose delay is given,
 /// the latest packet is held until the next comes, or the stream ends, so
 /// that the last can last only to the end of the input: each fragment is
-/// written a packet later than its last packet is pushed.
+/// written a packet later than its last packet is pushed. Of AAC with SBR,
+/// whose last packet may be wholly past the input's end, the two latest
+/// are held, and each fragment is written two packets later.
 ///
 /// ```
 /// use chelys_mp4::{FragmentOptions, FragmentedWriter, flac};
@@ -66,9 +69,9 @@ pub struct FragmentedWriter {
     fragmenter: Fragmenter,
     init_segment: Vec<u8>,
     length: Option<u64>,
-    /// The latest packet and its duration, held until the next, of a stream
-    /// that ends with padding.
-    held: Option<(Vec<u8>, u32)>,
+    /// The latest packets and their durations, held until the next, of a
+    /// stream that ends with padding: as many as `Track::held_packets`.
+    held: VecDeque<(Vec<u8>, u32)>,
     /// The duration of the last packet taken.
     last: Option<u32>,
     /// The samples that the packets taken decode to.
@@ -83,7 +86,9 @@ pub enum PushError {
     Packet(PacketError),
     /// The packet would take the stream past the length declared: for
     /// FLAC, ALAC, and AAC whose delay is not given, its samples; for Opus, and
-    /// AAC whose delay is given, it would start after the input's end.
+    /// AAC whose delay is given, it would start after the input's end, or,
+    /// of AAC with SBR, after the samples a decoder's SBR delays its output
+    /// by past it (see [`Writer::finish`](super::Writer::finish)).
     Length(LengthError),
 }
 
@@ -126,7 +131,7 @@ impl FragmentedWriter {
             init_segment: init_segment(&audio, options.length),
             track,
             length: options.length,
-            held: None,
+            held: VecDeque::new(),
             last: None,
             samples: 0,
         }
@@ -193,7 +198,7 @@ impl FragmentedWriter {
             let delay = self.track.delay();
             let end = delay.saturating_add(length);
             let past = if self.track.ends_with_padding() {
-                self.samples >= end
+                self.samples >= end.saturating_add(self.track.sbr_delay())
             } else {
                 self.samples + u64::from(duration) > end
             };
@@ -203,7 +208,10 @@ impl FragmentedWriter {
             }
         }
         let ready = if self.track.ends_with_padding() {
-            self.held.replace((packet.to_vec(), duration))
+            self.held.push_back((packet.to_vec(), duration));
+            (self.held.len() > self.track.held_packets())
+                .then(|| self.held.pop_front())
+                .flatten()
         } else {
             Some((packet.to_vec(), duration))
         };
@@ -222,7 +230,7 @@ impl FragmentedWriter {
     /// where no packet has been written since the last. The next fragment
     /// ends where it would have, at the next multiple of the fragments'
     /// duration past this one's end. Of a stream that ends with padding,
-    /// the latest packet, which is held, is not in the fragment.
+    /// the latest packet, or two, which are held, are not in the fragment.
     pub fn end_fragment<O: FragmentSink + ?Sized>(&mut self, out: &mut O) {
         if let Some(fragment) = self.fragmenter.flush() {
             out.fragment(&fragment.bytes, fragment.info);
@@ -231,7 +239,8 @@ impl FragmentedWriter {
 
     /// Ends the stream, and gives `out` the fragments left, the last ending
     /// with the last packet, which lasts only to the end of the input where
-    /// the length was declared.
+    /// the length was declared: of AAC with SBR, 0 samples where it is
+    /// wholly past the input's end, and the packet before it to the end.
     ///
     /// # Errors
     ///
@@ -250,18 +259,18 @@ impl FragmentedWriter {
             Ok(end) => end,
             Err(error) => return Err(Unfinished::new(self, error)),
         };
-        if let Some((packet, duration)) = self.held.take() {
+        if !self.held.is_empty() {
             // The last packet lasts to the input's end, as the Opus mapping
             // has it (clause 4.3.4), and offers "in the case producing movie
             // fragments on the fly", where the edit list cannot give the end
             // (clause 4.4); see `Writer::finish`. An AAC stream's last
-            // packet lasts as long as the last frame of chelys's own
+            // packets last as long as the last frames of chelys's own
             // fragmented AAC files. Without a length, the end is that of the
             // last packet, and its duration is its own.
-            let trimmed = end - (self.samples - u64::from(duration));
-            let trimmed = u32::try_from(trimmed).expect("within the last packet");
-            let fragment = self.fragmenter.finish(&packet, trimmed);
-            out.fragment(&fragment.bytes, fragment.info);
+            let held: Vec<_> = self.held.drain(..).collect();
+            for fragment in self.fragmenter.finish(&held, self.samples - end) {
+                out.fragment(&fragment.bytes, fragment.info);
+            }
         } else if let Some(fragment) = self.fragmenter.flush() {
             out.fragment(&fragment.bytes, fragment.info);
         }
@@ -504,6 +513,72 @@ mod tests {
                     assert_eq!(total, 1024 * frames(&infos).iter().sum::<u32>() as u64);
                 }
             }
+        }
+    }
+
+    /// chelys's own frames of HE-AAC, given as packets with their delay
+    /// and pre-roll, make the file that its fragmented encoder makes, of a
+    /// declared length, where the input ends in the last frame and where it
+    /// ends in the one before: the writer holds two packets, and the last
+    /// of them, wholly past the input, lasts 0 samples.
+    #[test]
+    #[cfg(feature = "aac")]
+    fn he_aac_packets_make_the_file_of_chelys_s_own_encoder() {
+        use crate::packets::progressive::tests::tone;
+        use chelys_aac::{Config, Framing, Profile, Rate};
+        let config = Config::new(
+            44_100,
+            2,
+            Rate::Mean {
+                bits_per_second: 48_000,
+            },
+        )
+        .profile(Profile::He);
+        // Padding of 962, 3009, 2048 and 2047 samples.
+        for len in [1595, 1596, 2557, 2558, 44_100 + 777] {
+            let pcm = tone(len);
+            let options = FragmentOptions::default().length(len as u64);
+            let mut encoder = crate::aac::encode::FragmentedEncoder::new(config, options).unwrap();
+            let mut expected = encoder.init_segment().to_vec();
+            let mut expected_infos = Vec::new();
+            let mut out = |bytes: &[u8], info: FragmentInfo| {
+                expected.extend_from_slice(bytes);
+                expected_infos.push(info);
+            };
+            encoder.encode_interleaved(&pcm, &mut out).unwrap();
+            let finished = encoder.finish(&mut out).unwrap();
+
+            let mut raw = chelys_aac::Encoder::new(config.framing(Framing::Raw)).unwrap();
+            let asc = raw.audio_specific_config();
+            let mut frames: Vec<Vec<u8>> = Vec::new();
+            let mut sink = |frame: &[u8]| frames.push(frame.to_vec());
+            raw.encode_interleaved(&pcm, &mut sink).unwrap();
+            raw.finish(&mut sink);
+            let config = crate::aac::Config::from_audio_specific_config(&asc, Some(3587))
+                .unwrap()
+                .pre_roll(11);
+            let (file, infos) = write(FragmentedWriter::new(config, options), &frames);
+            assert!(file == expected, "{len}");
+            assert_eq!(infos, expected_infos, "{len}");
+            let last = infos.last().unwrap();
+            assert_eq!(
+                last.duration,
+                2048 * u64::from(last.frames) - finished.padding,
+                "{len}"
+            );
+            let moof = boxes(&file, 0)
+                .into_iter()
+                .filter(|b| &b.kind == b"moof")
+                .last()
+                .unwrap();
+            let traf = &children(&moof)[1];
+            let trun = (children(traf).into_iter())
+                .find(|b| &b.kind == b"trun")
+                .unwrap();
+            // Each frame's duration and size, the last frame's last.
+            let last_duration = u32_at(trun.payload, trun.payload.len() - 8);
+            let wholly_past = finished.padding >= 2048;
+            assert_eq!(last_duration == 0, wholly_past, "{len}");
         }
     }
 

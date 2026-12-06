@@ -71,6 +71,11 @@ pub struct Finished {
     /// decodes to near silence only. The frames' samples,
     /// [`samples_per_frame`](Encoder::samples_per_frame) times `frames`,
     /// are all three together.
+    ///
+    /// In AAC-LC, less than a frame. Under HE-AAC and HE-AAC v2, at least
+    /// 962 and less than 962 and a frame: 962 samples are those by which a
+    /// decoder's SBR delays its output, and a decoder that takes that delay
+    /// out of its output needs them to give all of the input.
     pub padding: u64,
     /// The bytes of data streams that the last frames had no room for,
     /// dropped.
@@ -310,6 +315,8 @@ impl Encoder {
     /// Ends the stream: pads the input with silence to whole frames, at
     /// least [`delay`](Self::delay) samples past it, so that the decoded
     /// output holds all of the input, and gives `out` the frames left.
+    /// Under HE-AAC and HE-AAC v2, the decoded output holds at least 962
+    /// samples more past the input (see [`Finished::padding`]).
     pub fn finish<O: FrameSink + ?Sized>(self, out: &mut O) -> Finished {
         let samples_per_frame = self.samples_per_frame() as u64;
         let delay = self.delay() as u64;

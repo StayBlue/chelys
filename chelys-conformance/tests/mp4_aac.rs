@@ -8,7 +8,7 @@ use std::f64::consts::TAU;
 
 use chelys::aac::{Config, DELAY, Profile, Rate, SAMPLE_RATES};
 use chelys::mp4::aac::encode::Encoder;
-use chelys_conformance::{ffmpeg, gstreamer};
+use chelys_conformance::{faad, ffmpeg, gstreamer};
 
 /// A sweep from 100 Hz up, `len` samples at `sample_rate`, in each of
 /// `channels`, interleaved, each channel's a little higher and quieter
@@ -354,6 +354,99 @@ fn ffmpeg_and_gstreamer_trim_the_he_aac_delay_by_the_edit_list() {
             gstreamer_lag,
             "{context}"
         );
+    }
+}
+
+/// `frames`, raw, each in an ADTS frame of AAC LC (ISO/IEC 14496-3, clause
+/// 1.A.3.2), of `sampling_frequency_index` and `channel_configuration`: of
+/// HE-AAC, those of its AAC LC, which signals SBR and PS implicitly.
+fn adts(frames: &[Vec<u8>], sampling_frequency_index: u8, channel_configuration: u8) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for frame in frames {
+        let length = frame.len() + 7;
+        // syncword, ID 0, layer 0, protection_absent 1, profile_ObjectType
+        // 1 (AAC LC), private_bit, channel_configuration, original_copy,
+        // home, the copyright bits, aac_frame_length, adts_buffer_fullness
+        // 0x7ff, number_of_raw_data_blocks_in_frame 0.
+        let header: u64 = (0xfff << 44)
+            | (1 << 40)
+            | (1 << 38)
+            | (u64::from(sampling_frequency_index) << 34)
+            | (u64::from(channel_configuration) << 30)
+            | ((length as u64) << 13)
+            | (0x7ff << 2);
+        stream.extend_from_slice(&header.to_be_bytes()[1..]);
+        stream.extend_from_slice(frame);
+    }
+    stream
+}
+
+/// ffmpeg and FAAD2 decode files of HE-AAC and HE-AAC v2 of a sample or
+/// a few to exactly the input's length, as they do longer ones, and those
+/// whose input ends anywhere in a frame: the stream ends 962 samples or
+/// more past the input, a frame more, which may be wholly past it. ffmpeg
+/// presents the input in place, sample for sample of the frames it decodes
+/// with the edit list ignored, from the delay, 3587 samples, on. FAAD2
+/// presents, sample for sample, the frames that it decodes in ADTS from
+/// 962 samples later: it takes the delay of its SBR, 962 samples, out of
+/// its output, as ISO/IEC 14496-3 asks (clause 1.6.7.2), so that it gives
+/// the input 962 samples early, its first 962 samples left out and as many
+/// of the padding after it.
+#[test]
+fn ffmpeg_and_faad_decode_short_he_aac_mp4_files_to_their_length() {
+    use chelys::aac::{Encoder as Frames, Framing};
+    // Of each, the sample rate, and the samplingFrequencyIndex and
+    // channelConfiguration of its AAC LC.
+    let cases = [
+        (config(44_100, 2, 48_000).profile(Profile::He), 44_100, 7, 2),
+        (
+            config(48_000, 2, 32_000).profile(Profile::HeV2),
+            48_000,
+            6,
+            1,
+        ),
+    ];
+    for (config, sample_rate, index, channel_configuration) in cases {
+        // The input's last sample at each end of a frame, 962 or 3009
+        // samples before the stream's end, and in between.
+        for len in [1, 2, 509, 510, 1595, 1596, 2557, 2558, 3 * 2048 + 1595] {
+            let context = format!("{config:?}, {len} samples");
+            let pcm = sweeps(sample_rate, 2, len);
+            let (file, frames) = encode(config, &pcm);
+            assert_eq!(
+                frames as usize,
+                (len + 3587 + 962).div_ceil(2048),
+                "{context}"
+            );
+            let all = ffmpeg::decode_mp4_ignoring_edits(&file);
+            assert_eq!(all.diagnostics, "", "{context}");
+            assert_eq!(all.samples.len(), frames as usize * 2048 * 2, "{context}");
+            let decoded = ffmpeg::decode_mp4(&file);
+            assert_eq!(decoded.diagnostics, "", "{context}");
+            assert_eq!(decoded.samples.len(), 2 * len, "{context}");
+            let from = 3587 * 2;
+            assert!(
+                decoded.samples == all.samples[from..from + 2 * len],
+                "{context}"
+            );
+
+            let mut raw = Frames::new(config.framing(Framing::Raw)).unwrap();
+            let mut packets = Vec::new();
+            let mut out = |frame: &[u8]| packets.push(frame.to_vec());
+            raw.encode_interleaved(&pcm, &mut out).unwrap();
+            raw.finish(&mut out);
+            let all = faad::decode_aac(&adts(&packets, index, channel_configuration));
+            assert_eq!(all.diagnostics, "", "{context}");
+            assert_eq!(all.samples.len(), frames as usize * 2048 * 2, "{context}");
+            let decoded = faad::decode_mp4(&file);
+            assert_eq!(decoded.diagnostics, "", "{context}");
+            assert_eq!(decoded.samples.len(), 2 * len, "{context}");
+            let from = (3587 + 962) * 2;
+            assert!(
+                decoded.samples == all.samples[from..from + 2 * len],
+                "{context}"
+            );
+        }
     }
 }
 
