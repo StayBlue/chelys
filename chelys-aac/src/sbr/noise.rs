@@ -335,8 +335,25 @@ fn tones_of(
             generated = (generated.0 + e, generated.1 + r);
         }
     }
-    (tone(original.0, original.1), tone(generated.0, generated.1))
+    let generated = if generated.0 <= original.0 * FAINT_GENERATED {
+        0.0
+    } else {
+        tone(generated.0, generated.1)
+    };
+    (tone(original.0, original.1), generated)
 }
+
+/// The energy of a generated band, against the original's, at or below
+/// which [`tones_of`] takes it to hold no tone: 60 dB below.
+//
+// Spec gap: chelys's own. The encoder's subbands below kx hold what the
+// QMF bank leaks of the original's high band, some 90 dB below it; where
+// the core is silent, that is all the generated band holds, and its tone,
+// measured whatever its level, can be strong. The core does not code it,
+// so the decoder generates nothing there, and a tone of the original is
+// missing; measured, it hid such tones, which were then not sent as
+// sinusoids.
+const FAINT_GENERATED: f64 = 1e-6;
 
 /// The weakest tone, as strong as the noise beside it times the value, of
 /// a band of high resolution of the original that is sent as a sinusoid
@@ -703,5 +720,20 @@ mod tests {
             }
         }
         assert!(edges >= 4, "{edges} edges");
+    }
+
+    /// A tone at the middle of a band of high resolution over a silent
+    /// low band, which the bank's leakage alone fills, is missing. (Bands
+    /// that hold only that leakage, 90 dB below the tone, may be sent
+    /// sinusoids too, at their level.)
+    #[test]
+    fn a_tone_over_a_silent_low_band_is_missing() {
+        let t = tables();
+        let band = t.high.iter().position(|&k| k == 39).unwrap();
+        let len = 64 * 64;
+        let input: Vec<f64> = (0..len)
+            .map(|n| 0.25 * (TAU * 41.5 / 128.0 * n as f64).sin())
+            .collect();
+        assert!(missing(&input, &input, &t)[band]);
     }
 }

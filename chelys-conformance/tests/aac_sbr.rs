@@ -653,3 +653,50 @@ fn ffmpeg_and_faad_decode_no_sinusoid_for_a_tone_beside_the_sbr_range() {
     }
     assert!(edges >= 4, "{edges} edges");
 }
+
+/// A steady tone alone in the SBR range, at the middle of a band of high
+/// resolution, over a silent core, which the patched low band therefore
+/// lacks, is sent as a sinusoid: it decodes at its level, as it does over
+/// a core that is not silent.
+#[test]
+fn ffmpeg_and_faad_decode_a_tone_over_a_silent_core_at_its_level() {
+    for (fs, channels, bits_per_second) in [(44_100, 2, 48_000), (48_000, 1, 32_000)] {
+        let (config, header, bands) = by_default(fs, channels, bits_per_second, true);
+        let subband = f64::from(fs) / 128.0;
+        let n_high = bands.n_high();
+        for band in [1, n_high / 2, n_high - 2] {
+            let middle = (bands.high[band] + bands.high[band + 1]) / 2;
+            let hz = (middle as f64 + 0.5) * subband;
+            let len = 3 * fs as usize;
+            let input: Vec<f64> = (0..len)
+                .map(|t| 0.25 * (TAU * hz * t as f64 / f64::from(fs)).sin())
+                .collect();
+            let mut encoder = SbrStreamEncoder::new(config, header).unwrap();
+            let mut stream = Vec::new();
+            encoder.encode(&vec![&input[..]; channels], &mut stream);
+            encoder.finish(&mut stream);
+            let from = fs as usize / 2;
+            let line = |hz: f64| (hz * 65536.0 / f64::from(fs)).round() as usize;
+            let near = line(hz - 4.0)..line(hz + 4.0);
+            let peak = |s: &[f64]| near.clone().map(|k| s[k]).fold(0.0, f64::max);
+            let original = peak(&spectrum(&input, from));
+            let context = format!("{fs} Hz, {channels} channels, {hz:.0} Hz");
+            for (name, decode) in [
+                ("ffmpeg", ffmpeg_decode as fn(&[u8]) -> _),
+                ("faad", faad_decode),
+            ] {
+                let (decoded, _, decoded_channels) = decode(&stream);
+                assert_eq!(decoded.diagnostics, "", "{name}, {context}");
+                for c in 0..channels {
+                    let decoded = channel(&decoded.samples, decoded_channels, c);
+                    let s = spectrum(&decoded, DELAY + from);
+                    let level = 10.0 * (peak(&s) / original).log10();
+                    assert!(
+                        level.abs() < 1.5,
+                        "{name}, {context}, channel {c}: the tone {level:.2} dB off"
+                    );
+                }
+            }
+        }
+    }
+}
