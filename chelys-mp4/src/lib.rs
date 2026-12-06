@@ -41,12 +41,14 @@
 //!             mp4a      channels and sample rate
 //!               esds    the ES_Descriptor: the AudioSpecificConfig()
 //!               srat    the sample rate, at 88.2 and 96 kHz only
-//!           stts        every frame 1024 samples long
+//!           stts        every frame 1024 samples long, or 2048 of
+//!                       HE-AAC and HE-AAC v2
 //!           stsc        one chunk of every frame
 //!           stsz        each frame's size
 //!           stco        where the chunk starts
 //!           sbgp        every frame ...
-//!           sgpd        ... is to be decoded after the one before it
+//!           sgpd        ... is to be decoded after the one before it,
+//!                       or the 11 before it of HE-AAC and HE-AAC v2
 //! mdat                  the frames, raw_data_block()s, one after another
 //! ```
 //!

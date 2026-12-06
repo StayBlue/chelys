@@ -205,8 +205,9 @@ impl Config {
 
     /// Sets the track's pre-roll: the packets that a decoder decodes
     /// before a packet for the packet to decode correctly, as when it
-    /// starts from the packet, or seeks to it; at least 1, and 1 by
-    /// default.
+    /// starts from the packet, or seeks to it; from 1 to 32 767, the most
+    /// that the track's `roll_distance` holds, and 1 by default: 0 is
+    /// taken as 1, and a number above 32 767 as 32 767.
     ///
     /// A stream with SBR or PS whose packets do not each carry their
     /// headers, `sbr_header()` and the PS header, needs more: those to the
@@ -246,7 +247,9 @@ impl Config {
         u8::try_from(self.stream.channels).expect("at most 93 channels")
     }
 
-    /// The samples of each channel that a packet decodes to: 1024, or 960.
+    /// The samples of each channel that a packet decodes to: 1024, or 960;
+    /// with SBR at twice the AAC-LC's sample rate, twice as many, 2048 or
+    /// 1920.
     pub fn frame_samples(&self) -> u32 {
         self.stream.frame_samples
     }

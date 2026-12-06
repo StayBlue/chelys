@@ -59,9 +59,9 @@ pub struct FragmentInfo {
     /// not the time at which the fragment is presented: it is on the
     /// media's timeline, which counts any delay that a decoder's output
     /// starts with, the samples before the input that the edit list leaves
-    /// out (`chelys_aac::DELAY` for chelys's AAC, the delay given for AAC
-    /// packets, the pre-skip for Opus), so that the fragment is presented
-    /// from that many samples earlier.
+    /// out (`chelys_aac::Encoder::delay` for chelys's AAC, the delay given
+    /// for AAC packets, the pre-skip for Opus), so that the fragment is
+    /// presented from that many samples earlier.
     pub decode_time: u64,
     /// The frames the fragment holds, each a sample of the track: an AAC
     /// frame, a FLAC frame, an Opus packet or an ALAC packet.
