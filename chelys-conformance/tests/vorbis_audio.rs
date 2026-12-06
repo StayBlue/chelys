@@ -115,7 +115,8 @@ fn ffmpeg_decodes_a_tone_at_its_level_and_phase() {
 /// 1 kHz tone at -6 dBFS, of 16-bit samples, coded in one channel at a
 /// noise offset of -5 dB, decodes from its second second on with the level
 /// of each 256 samples within 0.04 dB of the input's, as the standard
-/// deviation of their ratio; held as the model alone would hold it, 0.1 dB.
+/// deviation of their ratio, and within 0.05 dB of it on average; held as
+/// the model alone would hold it, a deviation of 0.1 dB.
 #[test]
 fn ffmpeg_decodes_a_steady_tone_at_a_steady_level() {
     let sample_rate = 44_100;
@@ -138,6 +139,7 @@ fn ffmpeg_decodes_a_steady_tone_at_a_steady_level() {
     let mean = ratios_db.iter().sum::<f64>() / ratios_db.len() as f64;
     let deviation =
         (ratios_db.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / ratios_db.len() as f64).sqrt();
+    assert!(mean.abs() < 0.05, "a gain of {mean:.3} dB");
     assert!(deviation < 0.04, "{deviation:.3} dB");
 }
 
