@@ -14,8 +14,10 @@ use chelys_aac::Framing;
 use chelys_aac::internals::channel_configuration::ChannelConfiguration;
 use chelys_aac::internals::ps::bitstream::Config;
 use chelys_aac::internals::rate::Control;
-use chelys_aac::internals::raw_data_block::decoder::adts_frame;
+use chelys_aac::internals::raw_data_block::decoder::{adts_frame, raw_data_block_of};
 use chelys_aac::internals::sampling_frequency::SamplingFrequency;
+use chelys_aac::internals::sbr::bitstream::ElementData;
+use chelys_aac::internals::sbr::decoder::extension_payload_with_ps;
 use chelys_aac::internals::sbr::stream::{DELAY, SbrStreamEncoder, default_header};
 use chelys_aac::internals::{FRAME_SAMPLES, StreamConfig};
 use chelys_conformance::{Decoded, faad, ffmpeg};
@@ -346,4 +348,117 @@ fn ffmpeg_and_faad_decode_each_configuration_of_the_baseline() {
         cases.push((44_100, 32_000, DEFAULT, envelopes));
     }
     decodes(&cases);
+}
+
+/// The frames of `stream` whose SBR payload has an SBR header and is
+/// flat: of one envelope of low resolution coded in frequency, all its
+/// differences 0; and the most of them that carry a `ps_data()` with a
+/// PS header and an envelope coded in frequency.
+fn flat_headers(stream: &[u8], fs: u32) -> (usize, usize) {
+    let core = SamplingFrequency::from_hz(fs / 2).unwrap();
+    let (mut sbr_header, mut ps_config) = (None, None);
+    let (mut flat, mut started) = (0, 0);
+    let mut rest = stream;
+    while !rest.is_empty() {
+        let frame = adts_frame(rest);
+        rest = &rest[frame.aac_frame_length..];
+        let block = raw_data_block_of(frame.raw_data_block, core, true);
+        let fill = &block.fills[0];
+        let (read, current, _) = extension_payload_with_ps(
+            &fill.payload,
+            fill.payload.len(),
+            false,
+            fs,
+            sbr_header.as_ref(),
+            ps_config,
+        );
+        sbr_header = Some(current);
+        let ps = read.ps.expect("a ps_data()");
+        ps_config = Some(ps.config);
+        let ElementData::Single(grid, data) = &read.data else {
+            panic!("a single channel element");
+        };
+        let is_flat = grid.envelopes() == 1
+            && !grid.freq_res(0)
+            && !data.df_env.iter().chain(&data.df_noise).any(|&df| df)
+            && (data.envelopes.iter().chain(&data.noise)).all(|v| v[1..].iter().all(|&d| d == 0));
+        if read.header.is_some() && is_flat {
+            flat += 1;
+            if ps.header && !ps.iid.is_empty() && ps.iid.iter().chain(&ps.icc).all(|e| !e.dt) {
+                started += 1;
+            }
+        }
+    }
+    (flat, started)
+}
+
+/// A little above the lowest rate accepted, where the frames with an SBR
+/// header are made flat, every one of them carries a PS header that a
+/// decoder may start with (8.6.6.2), and both decoders give, without
+/// complaint, two channels of the original's level differences.
+#[test]
+fn ffmpeg_and_faad_decode_parametric_stereo_whose_headers_are_flat() {
+    let fs = 44_100;
+    for config in [
+        Config {
+            iid_mode: 1,
+            icc_mode: 0,
+        },
+        DEFAULT,
+    ] {
+        let core = |bits_per_second| StreamConfig {
+            sampling_frequency: SamplingFrequency::from_hz(fs / 2).unwrap(),
+            channel_configuration: ChannelConfiguration::Mono,
+            bits_per_second,
+            control: Control::Constant,
+            framing: Framing::Adts,
+            flags: Default::default(),
+            crc_protected: false,
+            noise_substitution: true,
+            sbr_core: false,
+        };
+        let header = default_header(&core(24_000)).unwrap();
+        let rates: Vec<u32> = (1..64_000).collect();
+        let min = rates[rates.partition_point(|&bits| {
+            SbrStreamEncoder::new_parametric_stereo(core(bits), header, config, 1).is_err()
+        })];
+        let bits = min + 2000;
+        let what = format!("{config:?}, {bits} bit/s");
+        let input = pair(true, 0);
+        let stream = encode(&input, fs, bits, config, 1);
+        let (flat, started) = flat_headers(&stream, fs);
+        assert!(flat > 0, "{what}: no header frame made flat");
+        assert_eq!(
+            started, flat,
+            "{what}: a flat header frame without a PS header"
+        );
+        let (frames, skip, end) = (frame_count(&stream), fs as usize / 2, input[0].len());
+        let original = stereo_image(&input[0][skip..], &input[1][skip..]);
+        for (name, (decoded, rate)) in [
+            ("ffmpeg", ffmpeg_decode(&stream)),
+            ("FAAD2", faad_decode(&stream)),
+        ] {
+            let what = format!("{name}, {what}");
+            assert_eq!(decoded.diagnostics, "", "{what}");
+            assert_eq!(rate, fs, "{what}");
+            assert_eq!(
+                decoded.samples.len(),
+                2 * 2 * FRAME_SAMPLES * frames,
+                "{what}"
+            );
+            let (left, right) = (channel(&decoded.samples, 0), channel(&decoded.samples, 1));
+            let decoded = stereo_image(
+                &left[DELAY + skip..DELAY + end],
+                &right[DELAY + skip..DELAY + end],
+            );
+            for ((o, d), ((k0, k1), _)) in original.iter().zip(&decoded).zip(REGIONS) {
+                assert!(
+                    (d.0 - o.0).abs() < 1.0,
+                    "{what}, subbands {k0} to {k1}: IID {:.2} dB, the original's {:.2}",
+                    d.0,
+                    o.0
+                );
+            }
+        }
+    }
 }

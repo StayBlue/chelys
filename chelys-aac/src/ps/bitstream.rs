@@ -149,6 +149,19 @@ impl PsData {
         }
     }
 
+    /// A `ps_data()` with a header and one envelope whose parameters are
+    /// all 0, the channels of equal level and fully coherent, coded in
+    /// frequency: one a decoder may start with (8.6.6.2), of bits that do
+    /// not depend on the signal.
+    pub fn flat_header(config: Config) -> Self {
+        Self {
+            config,
+            header: true,
+            iid: vec![Envelope::of(&vec![0; config.iid_bands()], None, false)],
+            icc: vec![Envelope::of(&vec![0; config.icc_bands()], None, false)],
+        }
+    }
+
     /// `num_env_idx` of `frame_class` 0 (Table 8.29).
     fn num_env_idx(&self) -> u32 {
         match self.iid.len() {

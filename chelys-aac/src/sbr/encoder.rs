@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use chelys_core::__private::bitstream::BitWriter;
 
 use super::bitstream::{
-    ChannelData, ElementData, Grid, Header, RATE, TIME_SLOTS, write_extension_data,
+    ChannelData, ElementData, Grid, Header, MAX_PS_BITS, RATE, TIME_SLOTS, write_extension_data,
 };
 use super::envelope::{
     self, DeltaCoding, couple, energies, quantize_balance, quantize_level, quantize_mean,
@@ -214,10 +214,13 @@ impl ElementEncoder {
     /// A payload estimated as the signal asks that takes more than
     /// `budget`, or more than one fill element holds, is estimated again
     /// with one envelope of low resolution, and, if that takes more too,
-    /// made [flat](Self::flat_bits), whose bits do not depend on the
-    /// signal, with a `ps_data()` that [holds](PsData::hold) the parameters
-    /// before in place of `ps`. The caller keeps `budget` at or above those
-    /// bits.
+    /// made [flat](Self::flat_bits), its values not depending on the
+    /// signal, with `ps`; then, or where `ps` takes more than
+    /// [`MAX_PS_BITS`], with a [flat header](PsData::flat_header) in place
+    /// of a `ps` that has a header and one that [holds](PsData::hold) the
+    /// parameters before in place of one that has none, of bits that do
+    /// not depend on the signal. The caller keeps `budget` at or above the
+    /// bits of a flat payload with a header.
     ///
     /// # Panics
     ///
@@ -249,30 +252,41 @@ impl ElementEncoder {
         }
         self.take_bands(header.bands);
         let chosen: Vec<Grid> = windows.iter().map(|x| choose_grid(x, bands)).collect();
-        let mut plan = self.plan(&windows, chosen, header, bands, send, false, ps);
-        if plan.bits() > budget {
-            plan = self.plan(
-                &windows,
-                one_envelope(windows.len()),
-                header,
-                bands,
-                send,
-                false,
-                ps,
-            );
+        // Each fallback keeps ps before its own values are made flat:
+        // parametric stereo takes few bits, and a frame that holds it, or
+        // starts it again flat, narrows the image. A ps_data() that no
+        // extension holds is not sent.
+        let mut plan = None;
+        if ps.is_none_or(|ps| ps.bits() <= MAX_PS_BITS) {
+            let one = || one_envelope(windows.len());
+            for (grids, flat) in [(chosen, false), (one(), false), (one(), true)] {
+                let next = self.plan(&windows, grids, header, bands, send, flat, ps);
+                if next.bits() <= budget {
+                    plan = Some(next);
+                    break;
+                }
+            }
         }
-        if plan.bits() > budget {
-            plan = self.plan(
+        let plan = plan.unwrap_or_else(|| {
+            let ps = ps.map(|ps| {
+                if ps.header {
+                    PsData::flat_header(ps.config)
+                } else {
+                    PsData::hold(ps.config)
+                }
+            });
+            let plan = self.plan(
                 &windows,
                 one_envelope(windows.len()),
                 header,
                 bands,
                 send,
                 true,
-                ps,
+                ps.as_ref(),
             );
             debug_assert!(plan.bits() <= budget, "a flat payload over its budget");
-        }
+            plan
+        });
         for (state, channel) in plan.states.into_iter().zip(&mut self.channels) {
             state.apply(channel);
         }
@@ -306,10 +320,9 @@ impl ElementEncoder {
     }
 
     /// The payload of the frame of `windows` with `grids`, its values
-    /// [flat](Self::flat_bits) where `flat`, carrying `ps`, or a hold in
-    /// its place where `flat`, and what a decoder holds of each channel
-    /// after it; of a pair, with or without coupling, whichever takes
-    /// fewer bits.
+    /// [flat](Self::flat_bits) where `flat`, carrying `ps`, and what a
+    /// decoder holds of each channel after it; of a pair, with or without
+    /// coupling, whichever takes fewer bits.
     #[allow(clippy::too_many_arguments)]
     fn plan(
         &self,
@@ -321,13 +334,7 @@ impl ElementEncoder {
         flat: bool,
         ps: Option<&PsData>,
     ) -> Plan {
-        let ps = ps.map(|ps| {
-            if flat {
-                PsData::hold(ps.config)
-            } else {
-                ps.clone()
-            }
-        });
+        let ps = ps.cloned();
         let (data, states, coupled) = match windows {
             [x] => {
                 let (data, state) = single(&self.channels[0], x, &grids[0], header, bands, flat);
@@ -384,10 +391,10 @@ impl ElementEncoder {
     /// with `header`, where it is sent: of one envelope of low resolution
     /// and one noise floor, each coded in frequency, its values the same in
     /// every band, so that each band after the first takes the codeword of
-    /// a difference of 0; with a `ps_data()` that holds the parameters
-    /// before, where it carries parametric stereo of `ps`. They do not
-    /// depend on the signal: the most [`Self::frame`] takes of a budget at
-    /// least as large.
+    /// a difference of 0; with a [flat header](PsData::flat_header), where
+    /// it carries parametric stereo of `ps`. They do not depend on the
+    /// signal: the most [`Self::frame`] takes of a budget at least as
+    /// large, as a frame without a header takes fewer.
     pub fn flat_bits(
         kind: ElementKind,
         header: &Header,
@@ -400,7 +407,7 @@ impl ElementEncoder {
         let encoder = Self::new(kind);
         let silence = vec![vec![[Complex::default(); 64]; WINDOW]; kind.channels()];
         let grids = one_envelope(kind.channels());
-        let ps = ps.map(PsData::hold);
+        let ps = ps.map(PsData::flat_header);
         (encoder.plan(&silence, grids, header, bands, true, true, ps.as_ref())).bits()
     }
 }
@@ -956,19 +963,19 @@ mod tests {
     use super::*;
     use crate::sbr::frequency::BandParameters;
 
+    fn parameters() -> BandParameters {
+        BandParameters {
+            start_freq: 5,
+            stop_freq: 9,
+            freq_scale: BandParameters::DEFAULT_FREQ_SCALE,
+            alter_scale: BandParameters::DEFAULT_ALTER_SCALE,
+            xover_band: 0,
+            noise_bands: BandParameters::DEFAULT_NOISE_BANDS,
+        }
+    }
+
     fn tables() -> BandTables {
-        BandTables::new(
-            44_100,
-            BandParameters {
-                start_freq: 5,
-                stop_freq: 9,
-                freq_scale: BandParameters::DEFAULT_FREQ_SCALE,
-                alter_scale: BandParameters::DEFAULT_ALTER_SCALE,
-                xover_band: 0,
-                noise_bands: BandParameters::DEFAULT_NOISE_BANDS,
-            },
-        )
-        .unwrap()
+        BandTables::new(44_100, parameters()).unwrap()
     }
 
     /// A band of high resolution with a sinusoid keeps its energy where
@@ -1052,5 +1059,47 @@ mod tests {
         });
         assert!(encoder.channels[0].harmonics.is_empty());
         assert_eq!(encoder.channels[0].filtering, filtering);
+    }
+
+    /// A `ps_data()` valid but longer than an extension holds makes the
+    /// frame flat, with a flat PS header in its place, of a header frame;
+    /// with a hold, of another.
+    #[test]
+    fn a_ps_data_longer_than_an_extension_holds_falls_back() {
+        use crate::ps::bitstream::Envelope;
+
+        let config = Config {
+            iid_mode: 4,
+            icc_mode: 1,
+        };
+        let iid: Vec<i32> = (0..config.iid_bands())
+            .map(|b| if b % 2 == 0 { 15 } else { -15 })
+            .collect();
+        let icc: Vec<i32> = (0..config.icc_bands())
+            .map(|b| if b % 2 == 0 { 0 } else { 7 })
+            .collect();
+        let header = Header::new(parameters(), false);
+        let bands = tables();
+        for send in [true, false] {
+            let big = PsData {
+                config,
+                header: send,
+                iid: vec![Envelope::of(&iid, None, false); 4],
+                icc: vec![Envelope::of(&icc, None, false); 4],
+            };
+            assert!(big.is_valid() && big.bits() > MAX_PS_BITS);
+            let mut encoder = ElementEncoder::new(ElementKind::Single);
+            while !encoder.ready(0) {
+                encoder.push_silence();
+            }
+            let (_, sent) =
+                (encoder.frame(0, &header, &bands, send, SbrFill::MAX_BITS, Some(&big))).unwrap();
+            let expected = if send {
+                PsData::flat_header(config)
+            } else {
+                PsData::hold(config)
+            };
+            assert_eq!(sent, Some(expected), "send {send}");
+        }
     }
 }

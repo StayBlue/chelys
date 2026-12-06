@@ -724,9 +724,9 @@ pub fn ps_extension_bits(ps: &PsData) -> u32 {
 /// more than 7 bits are left after it: a decoder that reads `sbr_extension()`
 /// while more than 7 are left (Table 4.70) reads no other.
 fn write_ps_extension(w: &mut BitWriter, ps: &PsData) {
-    let bits = 2 + ps.bits();
-    assert!(bits - 2 <= MAX_PS_BITS, "a ps_data() of {bits} bits");
-    let cnt = bits.div_ceil(8);
+    let ps_bits = ps.bits();
+    assert!(ps_bits <= MAX_PS_BITS, "a ps_data() of {ps_bits} bits");
+    let cnt = (2 + ps_bits).div_ceil(8);
     w.write_bool(true); // bs_extended_data
     if cnt >= 15 {
         w.write(15, 4);
@@ -738,7 +738,7 @@ fn write_ps_extension(w: &mut BitWriter, ps: &PsData) {
     let start = w.bit_len();
     ps.write(w);
     debug_assert_eq!(w.bit_len() - start, ps.bits() as usize);
-    for _ in bits..8 * cnt {
+    for _ in 2 + ps_bits..8 * cnt {
         w.write_bool(false); // bs_fill_bits
     }
 }

@@ -562,11 +562,12 @@ mod tests {
     use crate::channel_configuration::ChannelConfiguration;
     use crate::config::Framing;
     use crate::noiseless::decoder::IcsInfo;
+    use crate::ps::bitstream::PsData;
     use crate::rate::Control;
     use crate::raw_data_block::decoder::{adts_frame, raw_data_block};
     use crate::sampling_frequency::SamplingFrequency;
     use crate::sbr::bitstream::{ChannelData, ElementData, Grid};
-    use crate::sbr::decoder::{extension_payload, values};
+    use crate::sbr::decoder::{extension_payload, extension_payload_with_ps, values};
     use crate::sbr::encoder::HEADER_INTERVAL;
     use crate::sbr::envelope::time_reference;
     use crate::sbr::frequency::BandParameters;
@@ -929,6 +930,81 @@ mod tests {
                     }),
                     "{n} channels, {control:?}: no payload made flat"
                 );
+            }
+        }
+    }
+
+    /// At the lowest rate accepted with parametric stereo, in each
+    /// baseline configuration with 1, 2 and 4 envelopes, every frame with
+    /// an SBR header carries a PS header and envelopes coded in frequency,
+    /// so that a decoder may start with it (8.6.6.2), some made flat; every
+    /// `ps_data()` reads with the PS header before it; a rate a bit per
+    /// second lower is refused.
+    #[test]
+    fn the_lowest_rate_accepted_with_parametric_stereo_sends_its_headers() {
+        let len = 44_100;
+        let input = [signal(len, 5, 0), signal(len, 6, 7000)];
+        let flat_payload = |data: &ElementData| match data {
+            ElementData::Single(g, c) => {
+                g.envelopes() == 1
+                    && !g.freq_res(0)
+                    && !c.df_env.iter().chain(&c.df_noise).any(|&df| df)
+                    && (c.envelopes.iter().chain(&c.noise)).all(|v| v[1..].iter().all(|&d| d == 0))
+            }
+            _ => unreachable!("a single channel element"),
+        };
+        for (iid_mode, icc_mode) in [(0, 0), (1, 0), (1, 1), (3, 0), (4, 1)] {
+            let ps = PsConfig { iid_mode, icc_mode };
+            for envelopes in [1, 2, 4] {
+                let new = |bits| {
+                    SbrStreamEncoder::new_parametric_stereo(
+                        config(1, bits, Control::Constant),
+                        header(),
+                        ps,
+                        envelopes,
+                    )
+                };
+                let rates: Vec<u32> = (1..200_000).collect();
+                let min = rates[rates.partition_point(|&bits| new(bits).is_err())];
+                assert_eq!(new(min - 1).err(), Some(ConfigError::Bitrate));
+                let mut encoder = new(min).unwrap();
+                let mut frames = Vec::new();
+                let mut sink = |frame: &[u8]| frames.push(frame.to_vec());
+                encoder.encode(&[&input[0], &input[1]], &mut sink);
+                encoder.finish(&mut sink);
+                let (mut sbr_header, mut ps_config, mut flat_headers) = (None, None, 0);
+                for (n, frame) in frames.iter().enumerate() {
+                    let what = format!("{ps:?}, {envelopes} envelopes, frame {n}");
+                    let block = raw_data_block(
+                        adts_frame(frame).raw_data_block,
+                        SamplingFrequency::Hz22050,
+                    );
+                    let fill = &block.fills[0];
+                    let (read, current, _) = extension_payload_with_ps(
+                        &fill.payload,
+                        fill.payload.len(),
+                        false,
+                        44_100,
+                        sbr_header.as_ref(),
+                        ps_config,
+                    );
+                    sbr_header = Some(current);
+                    let data = read.ps.expect("a ps_data()");
+                    ps_config = Some(data.config);
+                    if read.header.is_some() {
+                        assert!(data.header, "{what}: no PS header");
+                        assert!(!data.iid.is_empty(), "{what}: no envelope");
+                        assert!(
+                            data.iid.iter().chain(&data.icc).all(|e| !e.dt),
+                            "{what}: coded in time"
+                        );
+                        if flat_payload(&read.data) {
+                            assert_eq!(data, PsData::flat_header(ps), "{what}");
+                            flat_headers += 1;
+                        }
+                    }
+                }
+                assert!(flat_headers > 0, "{ps:?}, {envelopes} envelopes: none flat");
             }
         }
     }
