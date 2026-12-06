@@ -294,6 +294,11 @@ impl SbrStreamEncoder {
         let bands = BandTables::new(fs_sbr, header.bands).map_err(ConfigError::Bands)?;
         let kinds = core.channel_configuration.elements();
         let channels = core.channel_configuration.channels();
+        // The shares bind at the lowest rates only: at 44.1 kHz, on 16
+        // tracks of the tuning set in stereo at 32 to 64 kbit/s and mono at
+        // 24, the payloads took 85 to 236 bits a frame on average and 439
+        // at most, against shares of 1024 to 2167 bits, so that drawing on
+        // the reservoir for them would change no payload.
         let max_sbr_bits = u64::from(core.max_sbr_bits());
         let sbr_channels: u64 = (kinds.iter())
             .filter(|&&kind| kind != ElementKind::Lfe)
