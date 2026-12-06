@@ -700,3 +700,63 @@ fn ffmpeg_and_faad_decode_a_tone_over_a_silent_core_at_its_level() {
         }
     }
 }
+
+/// A loud burst of a tone in the core's band, after faint noise or a tail
+/// that decays into it, coded with perceptual noise substitution in the
+/// core, decodes in ffmpeg and FAAD2 at its level: the faint noise does
+/// not hold the core's `global_gain` down below the burst's lines.
+#[test]
+fn ffmpeg_and_faad_decode_a_burst_after_faint_noise() {
+    let fs = 44_100;
+    let len = 12 * 2 * FRAME_SAMPLES;
+    let (at, width) = (9900, 400);
+    let faint = noise(len, 11);
+    let burst = |t: usize| {
+        if (at..at + width).contains(&t) {
+            let shape = (PI * (t - at) as f64 / width as f64).sin();
+            0.8 * shape * (TAU * 1000.0 * t as f64 / f64::from(fs)).sin()
+        } else {
+            0.0
+        }
+    };
+    let floor =
+        |level: f64| -> Vec<f64> { (0..len).map(|t| burst(t) + level * faint[t]).collect() };
+    let decay: Vec<f64> = (0..len)
+        .map(|t| {
+            burst(t)
+                + if t < at {
+                    0.8 * (-0.006 * t as f64).exp() * faint[t]
+                } else {
+                    0.0
+                }
+        })
+        .collect();
+    for (channels, bits_per_second, input) in [
+        (1, 32_000, floor(1e-25)),
+        (1, 32_000, decay),
+        (2, 48_000, floor(1e-26)),
+    ] {
+        let (config, header, _) = by_default(fs, channels, bits_per_second, true);
+        let mut encoder = SbrStreamEncoder::new(config, header).unwrap();
+        let mut stream = Vec::new();
+        encoder.encode(&vec![&input[..]; channels], &mut stream);
+        encoder.finish(&mut stream);
+        for (name, decode) in [
+            ("ffmpeg", ffmpeg_decode as fn(&[u8]) -> _),
+            ("faad", faad_decode),
+        ] {
+            let (decoded, _, decoded_channels) = decode(&stream);
+            assert_eq!(decoded.diagnostics, "", "{name}");
+            for c in 0..channels {
+                let decoded = channel(&decoded.samples, decoded_channels, c);
+                let span = &decoded[DELAY + at..DELAY + at + width];
+                let peak = span.iter().fold(0.0, |p: f64, x| p.max(x.abs()));
+                let level = 20.0 * (peak / 0.8).log10();
+                assert!(
+                    level.abs() < 1.0,
+                    "{name}, {channels} channels at {bits_per_second}, channel {c}: the burst {level:.2} dB off"
+                );
+            }
+        }
+    }
+}
