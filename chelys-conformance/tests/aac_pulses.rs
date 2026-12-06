@@ -265,6 +265,7 @@ fn ffmpeg_decodes_streams_coded_with_spectrum_clipping() {
             flags: Default::default(),
             crc_protected: false,
             noise_substitution: false,
+            sbr_core: false,
         };
         let encode = |on: bool| {
             let mut encoder = StreamEncoder::new(config).spectrum_clipping(on);

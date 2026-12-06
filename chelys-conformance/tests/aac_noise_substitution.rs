@@ -204,6 +204,7 @@ fn pair_streams(ms_used: bool) -> [(bool, [Vec<f64>; 2], Vec<u8>); 2] {
             flags: Default::default(),
             crc_protected: false,
             noise_substitution: true,
+            sbr_core: false,
         };
         let mut encoder = StreamEncoder::new(config);
         if ms_used {

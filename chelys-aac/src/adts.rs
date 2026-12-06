@@ -284,6 +284,7 @@ mod tests {
                 flags: Flags::default(),
                 crc_protected: true,
                 noise_substitution: false,
+                sbr_core: false,
             };
             let channels = vec![input.as_slice(); channel_configuration.channels()];
             let mut stream = Vec::new();
@@ -457,6 +458,7 @@ mod tests {
             flags: Flags::default(),
             crc_protected: true,
             noise_substitution: false,
+            sbr_core: false,
         };
         let mut stream = Vec::new();
         let mut encoder = StreamEncoder::new(config);

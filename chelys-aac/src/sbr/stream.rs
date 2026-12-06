@@ -12,7 +12,7 @@
 
 use super::bitstream::Header;
 use super::encoder::{ElementEncoder, SUBBAND_SAMPLES};
-use super::frequency::{BandError, BandTables};
+use super::frequency::{BandError, BandParameters, BandTables};
 use super::qmf::DOWNSAMPLER_DELAY;
 use crate::channel_configuration::ElementKind;
 use crate::raw_data_block::fill::SbrFill;
@@ -68,6 +68,132 @@ pub enum ConfigError {
     Bitrate,
 }
 
+/// The header with which an [`SbrStreamEncoder`] codes the AAC core
+/// `core` and SBR by default: the frequency band tables whose crossover
+/// and upper end lie nearest those that `SPANS` gives the stream's rate
+/// (see `bands_near`), and the limiter off; or none, where no tables can
+/// be made at twice the core's sampling frequency.
+//
+// Spec gap: 4.B.18 leaves the frequency range of SBR, and so the split of
+// the bits between the AAC core and SBR, to the encoder, as it does the
+// limiter's gains (4.6.18.7.5). `bs_limiter_gains` 3 (Table 4.115) turns the
+// limiter off. Graded with PEAQ (black box, the tuning set of 51 tracks at
+// 44.1 kHz, stereo at 48 kbit/s), it gained 0.125 over the default 2, the
+// tonal tracks most: the limiter takes back a band's gain that the
+// envelope asks for where the patched low band is sparser than the
+// original's, which leaves the band too quiet and its peaks too bare
+// (PEAQ's harmonic structure of the error, EHS, 0.745 against 0.543).
+pub fn default_header(core: &StreamConfig) -> Option<Header> {
+    let fs_sbr = 2 * core.sampling_frequency.hz();
+    let core = StreamConfig {
+        sbr_core: true,
+        ..*core
+    };
+    let channels: f64 = (core.channel_configuration.elements().iter())
+        .map(|kind| match kind {
+            ElementKind::Single => 1.0,
+            ElementKind::Pair => PAIR_CHANNELS,
+            ElementKind::Lfe => 0.0,
+        })
+        .sum();
+    let rate = f64::from(core.bits_per_second) / channels.max(1.0);
+    let spans: &[(f64, f64, f64)] = match core.codes_noise() {
+        true => &SPANS,
+        false => &SPANS_WITHOUT_NOISE,
+    };
+    let &(_, crossover, end) = (spans.iter())
+        .rev()
+        .find(|&&(least, ..)| rate >= least)
+        .unwrap_or(&spans[0]);
+    Some(Header {
+        limiter_gains: 3,
+        ..Header::new(bands_near(fs_sbr, crossover, end)?, false)
+    })
+}
+
+/// The channels a channel pair element counts as in [`default_header`]'s
+/// rate: fewer than two, as its channels are coded jointly.
+//
+// Spec gap: chelys's own. At 1.5, the rates at which the spans of [`SPANS`]
+// were graded best line up between mono and stereo: stereo at 48 kbit/s
+// with mono at 32, and stereo at 32 with mono at 24.
+const PAIR_CHANNELS: f64 = 1.5;
+
+/// The crossover and upper end of SBR's frequency range, in Hz, from each
+/// rate up, in bits per second for each channel (see [`PAIR_CHANNELS`]),
+/// where the core is coded by perceptual noise substitution. SBR ends at
+/// about 18.9 kHz at most.
+//
+// Spec gap: chelys's own, tuned with PEAQ (black box) on the tuning set of
+// 51 tracks at 44.1 kHz, the limiter off, against crossovers of 3.8 to
+// 11.0 kHz and ends of 14.8 to 22.05 kHz. Stereo at 32 kbit/s (21.3 kbit/s
+// a channel) and mono at 24 graded best at 5.9 to 17.6 kHz; stereo at 48
+// and mono at 32 at 7.2 to 18.9 kHz; stereo at 64 (42.7) at 9.6 to 18.9
+// kHz, 0.01 above 11.0 to 18.9 kHz. A higher crossover leaves the core more
+// bits for each of its lines, and a higher end more treble, at the cost of
+// SBR's bits and of the core's; neighbouring crossovers grade apart by up to
+// 0.2, as they patch the band from other subbands. The borders between the
+// rows lie between the rates graded.
+//
+// Ends above 18.9 kHz graded higher still, by PEAQ's measures of bandwidth
+// alone: stereo at 64 kbit/s graded -1.755, -1.438 and -1.293 at 11.0 to
+// 18.9, 20.3 and 22.05 kHz, its measures of noise alike (TotalNMR within
+// 0.02 dB), and stereo at 48 and mono at 32 gained 0.38 and 0.19 at 11.0
+// to 22.05 kHz.
+// The treble above about 19 kHz is not counted, as inaudible.
+const SPANS: [(f64, f64, f64); 3] = [
+    (0.0, 5_900.0, 17_600.0),
+    (28_000.0, 7_200.0, 18_900.0),
+    (37_000.0, 9_650.0, 18_900.0),
+];
+
+/// [`SPANS`], where the core is not coded by perceptual noise substitution.
+//
+// Spec gap: as for [`SPANS`]. Without perceptual noise substitution, the
+// core's lines left uncoded between its peaks make it, and the band that
+// SBR patches from it, sparse, the more so the higher the crossover: stereo
+// at 48 kbit/s graded 0.25 lower at 6.5 to 17.6 kHz than with it. Graded
+// without it: stereo at 48 kbit/s best at 5.2 to 16.2 kHz, 0.06 above 6.5
+// to 17.6 kHz; mono at 32 at 6.5 to 17.6 kHz, 0.16 above 5.2 to 16.2 kHz,
+// which the row takes for both; stereo at 32 at 3.8 to 14.8 and 4.5 to
+// 16.2 kHz, within 0.01, and mono at 24 at 4.5 to 16.2 kHz, both with the
+// limiter on; stereo at 64 at 7.2 to 18.9 kHz, the one span ending at
+// 18.9 kHz or below graded without it.
+const SPANS_WITHOUT_NOISE: [(f64, f64, f64); 3] = [
+    (0.0, 4_500.0, 16_200.0),
+    (28_000.0, 6_500.0, 17_600.0),
+    (37_000.0, 7_200.0, 18_900.0),
+];
+
+/// The band parameters, of the defaults of `bs_header_extra_1`, whose
+/// tables at `fs_sbr` have the crossover and upper end nearest
+/// `crossover_hz` and `end_hz`, by the sum of their distances; or none,
+/// where no tables can be made.
+fn bands_near(fs_sbr: u32, crossover_hz: f64, end_hz: f64) -> Option<BandParameters> {
+    let subband = f64::from(fs_sbr) / 128.0;
+    let params = |start_freq, stop_freq| BandParameters {
+        start_freq,
+        stop_freq,
+        freq_scale: BandParameters::DEFAULT_FREQ_SCALE,
+        alter_scale: BandParameters::DEFAULT_ALTER_SCALE,
+        xover_band: 0,
+        noise_bands: BandParameters::DEFAULT_NOISE_BANDS,
+    };
+    let tables: Vec<(BandParameters, BandTables)> = (0..16)
+        .flat_map(|start| (0..16).map(move |stop| (start, stop)))
+        .filter_map(|(start, stop)| {
+            let bands = params(start, stop);
+            Some((bands, BandTables::new(fs_sbr, bands).ok()?))
+        })
+        .collect();
+    let distance = |t: &BandTables| {
+        (t.kx() as f64 * subband - crossover_hz).abs() + (t.k2 as f64 * subband - end_hz).abs()
+    };
+    (tables.iter())
+        .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
+        .map(|&(bands, _)| bands)
+}
+
 /// Encodes a stream of AAC-LC with SBR from PCM as it arrives, a frame for
 /// each 2048 samples of each channel.
 pub struct SbrStreamEncoder {
@@ -98,7 +224,8 @@ pub struct SbrStreamEncoder {
 
 impl SbrStreamEncoder {
     /// A stream of the AAC core `core`, at half the sampling frequency, and
-    /// SBR with `header`; or why there can be none.
+    /// SBR with `header`; or why there can be none. The core is coded as
+    /// that of SBR, whatever `core.sbr_core` says.
     ///
     /// Spec gap: 4.B.18 leaves the split of a frame's bits between the AAC
     /// core and SBR to the encoder. Each frame's SBR payloads are estimated
@@ -115,6 +242,10 @@ impl SbrStreamEncoder {
     /// [`ElementEncoder::frame`]); a rate whose shares cannot carry the
     /// flat payloads with a header is refused.
     pub fn new(core: StreamConfig, header: Header) -> Result<Self, ConfigError> {
+        let core = StreamConfig {
+            sbr_core: true,
+            ..core
+        };
         if !core.is_valid() {
             return Err(ConfigError::Core);
         }
@@ -381,6 +512,7 @@ mod tests {
             flags: Default::default(),
             crc_protected: false,
             noise_substitution: false,
+            sbr_core: false,
         }
     }
 
@@ -539,6 +671,57 @@ mod tests {
             SbrStreamEncoder::new(config(1, 100, Control::Constant), header()).err(),
             Some(ConfigError::Core)
         );
+    }
+
+    /// At 44.1 kHz, the default header gives the spans graded best at the
+    /// rates graded, with perceptual noise substitution and without, and
+    /// turns the limiter off.
+    #[test]
+    fn the_default_header_gives_the_spans_graded() {
+        let span = |channels, bits_per_second, noise_substitution| {
+            let config = StreamConfig {
+                noise_substitution,
+                ..config(channels, bits_per_second, Control::Constant)
+            };
+            let header = default_header(&config).unwrap();
+            assert_eq!(header.limiter_gains, 3);
+            let tables = BandTables::new(44_100, header.bands).unwrap();
+            (tables.kx(), tables.k2)
+        };
+        assert_eq!(span(2, 32_000, true), (17, 51));
+        assert_eq!(span(1, 24_000, true), (17, 51));
+        assert_eq!(span(2, 48_000, true), (21, 55));
+        assert_eq!(span(1, 32_000, true), (21, 55));
+        assert_eq!(span(2, 64_000, true), (28, 55));
+        assert_eq!(span(2, 32_000, false), (13, 47));
+        assert_eq!(span(2, 48_000, false), (19, 51));
+        assert_eq!(span(1, 32_000, false), (19, 51));
+        assert_eq!(span(2, 64_000, false), (21, 55));
+    }
+
+    /// At each sampling frequency of SBR, in mono and stereo, with
+    /// perceptual noise substitution and without, the default header makes
+    /// an encoder at each rate of the core from 8 kbit/s for each channel.
+    #[test]
+    fn the_default_header_is_accepted() {
+        for fs in [8000, 11_025, 12_000, 16_000, 22_050, 24_000] {
+            for channels in [1, 2] {
+                for noise_substitution in [false, true] {
+                    for bits_per_second in (8_000 * channels as u32..400_000).step_by(1000) {
+                        let config = StreamConfig {
+                            sampling_frequency: SamplingFrequency::from_hz(fs).unwrap(),
+                            noise_substitution,
+                            ..config(channels, bits_per_second, Control::Constant)
+                        };
+                        if !config.is_valid() {
+                            continue;
+                        }
+                        let header = default_header(&config).unwrap();
+                        assert!(SbrStreamEncoder::new(config, header).is_ok(), "{config:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// At the lowest rate accepted, the stream is coded whatever the

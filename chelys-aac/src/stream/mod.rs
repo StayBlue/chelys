@@ -102,6 +102,19 @@ pub const INTENSITY_BITS_PER_SAMPLE: f64 = 0.75;
 /// is, the music's grades moved by 0.02 at most.
 pub const NOISE_BITS_PER_SAMPLE: f64 = 1.3;
 
+/// [`NOISE_BITS_PER_SAMPLE`] of the AAC core of SBR, whose bits, at the
+/// rates of SBR, are spread over a band of at most half its sampling
+/// frequency, below the subbands that SBR rebuilds.
+///
+/// Spec gap: as for [`NOISE_BITS_PER_SAMPLE`]. Graded with SBR (PEAQ,
+/// black box, the tuning set of 51 tracks at 44.1 kHz, the limiter off),
+/// perceptual noise substitution gained 0.39 in stereo at 64 kbit/s, 1.45
+/// bits a sample, with SBR from 11.0 to 22.05 kHz, and 0.07 in mono at 32
+/// kbit/s, also 1.45, from 6.5 to 17.6 kHz, where
+/// [`NOISE_BITS_PER_SAMPLE`] would leave it out. The limit is set just
+/// above them, untested at higher rates.
+pub const SBR_NOISE_BITS_PER_SAMPLE: f64 = 1.5;
+
 /// The most bits for each sample of each channel at which the model takes
 /// the threshold in quiet as printed; above, it takes it as noise has it
 /// (see [`StreamConfig::quiet_threshold`]).
@@ -127,8 +140,12 @@ pub struct StreamConfig {
     pub crc_protected: bool,
     /// Whether channels are coded by perceptual noise substitution, at
     /// rates of up to [`NOISE_BITS_PER_SAMPLE`], which makes the stream
-    /// MPEG-4 AAC (see [`noise_substitution::noise_like`]).
+    /// MPEG-4 AAC (see [`noise_substitution::noise_like`]); at rates of up
+    /// to [`SBR_NOISE_BITS_PER_SAMPLE`] where it is the AAC core of SBR.
     pub noise_substitution: bool,
+    /// Whether the stream is the AAC core of SBR, which an
+    /// [`SbrStreamEncoder`](crate::sbr::stream::SbrStreamEncoder) sets.
+    pub sbr_core: bool,
 }
 
 impl StreamConfig {
@@ -360,10 +377,21 @@ impl StreamConfig {
     /// perceptual noise substitution, if they are: Annex 4.B.11's (see
     /// [`noise_substitution::BORDER_HZ`]), where the stream codes them so
     /// and has at most [`NOISE_BITS_PER_SAMPLE`] bits for each sample of
-    /// each channel of the NCC.
+    /// each channel of the NCC, or [`SBR_NOISE_BITS_PER_SAMPLE`] where it
+    /// is the AAC core of SBR.
     fn noise_border(&self) -> Option<f64> {
-        (self.noise_substitution && self.bits_per_sample() <= NOISE_BITS_PER_SAMPLE)
+        let limit = match self.sbr_core {
+            true => SBR_NOISE_BITS_PER_SAMPLE,
+            false => NOISE_BITS_PER_SAMPLE,
+        };
+        (self.noise_substitution && self.bits_per_sample() <= limit)
             .then_some(noise_substitution::BORDER_HZ)
+    }
+
+    /// Whether channels are coded by perceptual noise substitution (see
+    /// [`Self::noise_border`]).
+    pub fn codes_noise(&self) -> bool {
+        self.noise_border().is_some()
     }
 
     /// How the model reads the threshold in quiet: as noise has it (see
@@ -1104,6 +1132,7 @@ mod tests {
             flags: Flags::default(),
             crc_protected: false,
             noise_substitution: false,
+            sbr_core: false,
         }
     }
 
@@ -1180,6 +1209,7 @@ mod tests {
                         flags: Flags::default(),
                         crc_protected,
                         noise_substitution: false,
+                        sbr_core: false,
                     };
                     let (min, max) = (config.min_bits_per_second(), config.max_bits_per_second());
                     for bits_per_second in [min - 1, min, max, max + 1] {
@@ -1320,6 +1350,7 @@ mod tests {
             flags: Flags::default(),
             crc_protected: false,
             noise_substitution: false,
+            sbr_core: false,
         };
         let min = config.min_bits_per_second();
         let mut input = vec![0.0; 12 * FRAME_SAMPLES];
@@ -1355,6 +1386,7 @@ mod tests {
             flags: Flags::default(),
             crc_protected: false,
             noise_substitution: false,
+            sbr_core: false,
         };
         // Silence, which takes the shortest frames and fills the
         // reservoir, then white noise, whose perceptual entropy asks for
@@ -1459,6 +1491,7 @@ mod tests {
             flags: Flags::default(),
             crc_protected: true,
             noise_substitution: false,
+            sbr_core: false,
         };
         let mut input = vec![0.0; 38 * FRAME_SAMPLES];
         let gap = 6 * FRAME_SAMPLES..6 * FRAME_SAMPLES + 600;
@@ -1508,6 +1541,7 @@ mod tests {
             flags: Flags::default(),
             crc_protected: true,
             noise_substitution: false,
+            sbr_core: false,
         };
         let mut encoder = StreamEncoder::new(config).with_data_stream(124);
         let data_bits = data_stream::bits(124);
@@ -1620,6 +1654,7 @@ mod tests {
                     flags: Flags::default(),
                     crc_protected: true,
                     noise_substitution: false,
+                    sbr_core: false,
                 };
                 let min = config.min_bits_per_second();
                 assert_eq!(config.max_data_stream_bytes(), 0);
@@ -1701,6 +1736,7 @@ mod tests {
                 flags: Flags::default(),
                 crc_protected: false,
                 noise_substitution: false,
+                sbr_core: false,
             };
             // Channel c a steady tone at the centre of line 40 + 37c, and a
             // low frequency enhancement channel, last, at line 5, among the
@@ -1779,6 +1815,7 @@ mod tests {
                 flags: Flags::default(),
                 crc_protected: false,
                 noise_substitution: false,
+                sbr_core: false,
             };
             let mut input = noise(10 * FRAME_SAMPLES, 13);
             for (t, x) in input.iter_mut().enumerate() {
@@ -1853,6 +1890,7 @@ mod tests {
                 flags: Flags::default(),
                 crc_protected: false,
                 noise_substitution: false,
+                sbr_core: false,
             };
             if bits_per_second == 0 {
                 config.bits_per_second = config.max_bits_per_second();
@@ -1909,6 +1947,7 @@ mod tests {
             flags: Flags::default(),
             crc_protected: true,
             noise_substitution: false,
+            sbr_core: false,
         };
         let tone = |frequency: f64, amplitude: f64| -> Vec<f64> {
             (0..3 * 48_000)
@@ -1959,6 +1998,7 @@ mod tests {
                     flags: Flags::default(),
                     crc_protected,
                     noise_substitution: false,
+                    sbr_core: false,
                 };
                 let max = config.max_bits_per_second();
                 let ncc = channel_configuration.ncc() as u64;
@@ -2010,6 +2050,7 @@ mod tests {
                     flags: Flags::default(),
                     crc_protected: false,
                     noise_substitution: false,
+                    sbr_core: false,
                 };
                 if bits_per_second == 0 {
                     config.bits_per_second = StreamConfig {

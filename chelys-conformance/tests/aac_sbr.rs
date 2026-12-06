@@ -101,6 +101,7 @@ fn encode(channels: &[Vec<f64>], fs: u32, bits_per_second: u32, header: Header) 
         flags: Default::default(),
         crc_protected: false,
         noise_substitution: false,
+        sbr_core: false,
     };
     let mut encoder = SbrStreamEncoder::new(config, header).unwrap();
     let mut stream = Vec::new();

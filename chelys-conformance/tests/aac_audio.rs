@@ -365,6 +365,7 @@ fn temporal_noise_shaping_costs_a_sweep_little() {
             flags: Default::default(),
             crc_protected: false,
             noise_substitution: false,
+            sbr_core: false,
         };
         let snrs = |tns: bool| {
             let mut encoder = StreamEncoder::new(config);
@@ -782,6 +783,7 @@ fn short_windows_hold_back_the_noise_before_an_attack() {
         flags: Default::default(),
         crc_protected: false,
         noise_substitution: false,
+        sbr_core: false,
     };
     let len = 3 * sample_rate as usize;
     let (input, onsets) = castanets(sample_rate, len, 10_000, 20_000, 7);
@@ -1427,6 +1429,7 @@ fn temporal_noise_shaping_decodes_in_place() {
                     flags: Default::default(),
                     crc_protected: false,
                     noise_substitution: false,
+                    sbr_core: false,
                 };
                 let mut encoder = StreamEncoder::new(config).with_tns_around_attacks();
                 let mut stream = Vec::new();
@@ -1749,6 +1752,7 @@ fn temporal_noise_shaping_holds_back_the_noise_before_attacks() {
             flags: Default::default(),
             crc_protected: false,
             noise_substitution: false,
+            sbr_core: false,
         };
         let top_line = swb_offsets(sampling_frequency, Transform::Long)
             [max_bands(sampling_frequency, Transform::Long)];

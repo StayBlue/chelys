@@ -351,6 +351,7 @@ impl Config {
             flags: self.flags,
             crc_protected: self.crc,
             noise_substitution: self.noise_substitution,
+            sbr_core: false,
         };
         let rate = match self.rate {
             Rate::Quality { level } => {
