@@ -86,31 +86,36 @@ pub struct SbrFill {
 }
 
 impl SbrFill {
+    /// The most bits the element takes, with its `id_syn_ele`: one
+    /// `fill_element()` holds the whole payload (4.5.2.1.5.2), of at most
+    /// [`MAX_ESCAPED_BYTES`].
+    pub const MAX_BITS: u32 = (FILL_HEADER_BITS + 8 + 8 * MAX_ESCAPED_BYTES) as u32;
+
     /// The fill element of the `len` bits of `sbr_extension_data()` in
     /// `bytes`, up to its `bs_fill_bits`.
     ///
     /// # Panics
     ///
-    /// If the payload is longer than a fill element holds: a caller's
-    /// error.
+    /// If the payload is longer than a fill element holds (see
+    /// [`Self::bits_of`]): a caller's error.
     pub fn new(bytes: Vec<u8>, len: usize) -> Self {
         assert_eq!(bytes.len(), len.div_ceil(8), "{len} bits");
-        let fill = Self { bytes, len };
-        assert!(fill.cnt() <= MAX_ESCAPED_BYTES, "{len} bits of SBR data");
-        fill
+        assert!(Self::bits_of(len).is_some(), "{len} bits of SBR data");
+        Self { bytes, len }
     }
 
-    /// `cnt`: the bytes of the `extension_payload()`, its `extension_type`
-    /// and the `bs_fill_bits` that align it among them, as
-    /// `sbr_extension_data()` returns them (Table 4.67).
-    fn cnt(&self) -> usize {
-        (4 + self.len).div_ceil(8)
+    /// The bits of the element of `len` bits of `sbr_extension_data()`,
+    /// with its `id_syn_ele`, at most [`Self::MAX_BITS`]; or none where
+    /// they are more than one fill element holds.
+    pub fn bits_of(len: usize) -> Option<u32> {
+        let cnt = cnt(len);
+        let esc_count = if cnt >= 15 { 8 } else { 0 };
+        (cnt <= MAX_ESCAPED_BYTES).then_some((FILL_HEADER_BITS + esc_count + 8 * cnt) as u32)
     }
 
     /// The bits of the element, with its `id_syn_ele`.
     pub fn bits(&self) -> u32 {
-        let esc_count = if self.cnt() >= 15 { 8 } else { 0 };
-        (FILL_HEADER_BITS + esc_count + 8 * self.cnt()) as u32
+        Self::bits_of(self.len).expect("a payload a fill element holds")
     }
 
     /// Writes the element, with its `id_syn_ele`.
@@ -127,7 +132,7 @@ impl SbrFill {
     /// `ffmpeg_and_faad_read_the_escaped_length_of_sbr_payloads` in
     /// `chelys-conformance`'s `aac_sbr`.
     pub fn write(&self, w: &mut BitWriter) {
-        let cnt = self.cnt();
+        let cnt = cnt(self.len);
         w.write(ID_FIL, 3);
         if cnt >= 15 {
             w.write(15, 4);
@@ -148,6 +153,14 @@ impl SbrFill {
         let align = (8 * cnt - 4 - self.len) as u32;
         w.write(0, align);
     }
+}
+
+/// `cnt` of a payload of `len` bits of `sbr_extension_data()`: the bytes
+/// of the `extension_payload()`, its `extension_type` and the
+/// `bs_fill_bits` that align it among them, as `sbr_extension_data()`
+/// returns them (Table 4.67).
+fn cnt(len: usize) -> usize {
+    (4 + len).div_ceil(8)
 }
 
 #[cfg(test)]
@@ -178,6 +191,11 @@ mod tests {
         let escaped = fill(109);
         assert_eq!(&escaped[..19], ["110", "1111", "00000001", "1101"].concat());
         assert_eq!(escaped.len(), 7 + 8 + 8 * 15);
+        // The longest: count 15 and esc_count 255, 269 bytes.
+        let longest = fill(8 * 269 - 4);
+        assert_eq!(&longest[..15], ["110", "1111", "11111111"].concat());
+        assert_eq!(longest.len() as u32, SbrFill::MAX_BITS);
+        assert_eq!(SbrFill::bits_of(8 * 269 - 3), None);
     }
 
     fn filled(bits: usize) -> String {

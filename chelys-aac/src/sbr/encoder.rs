@@ -179,10 +179,10 @@ impl ElementEncoder {
     /// [`SbrFill::bits`]): none for a low frequency enhancement channel.
     ///
     /// A payload estimated as the signal asks that takes more than
-    /// `budget` is estimated again with one envelope of low resolution,
-    /// and, if that takes more too, made [flat](Self::flat_bits), whose
-    /// bits do not depend on the signal. The caller keeps `budget` at or
-    /// above those bits.
+    /// `budget`, or more than one fill element holds, is estimated again
+    /// with one envelope of low resolution, and, if that takes more too,
+    /// made [flat](Self::flat_bits), whose bits do not depend on the
+    /// signal. The caller keeps `budget` at or above those bits.
     ///
     /// # Panics
     ///
@@ -213,7 +213,7 @@ impl ElementEncoder {
         }
         let chosen: Vec<Grid> = windows.iter().map(|x| choose_grid(x, bands)).collect();
         let mut plan = self.plan(&windows, chosen, header, bands, send, false);
-        if plan.fill.bits() > budget {
+        if plan.bits() > budget {
             plan = self.plan(
                 &windows,
                 one_envelope(windows.len()),
@@ -223,7 +223,7 @@ impl ElementEncoder {
                 false,
             );
         }
-        if plan.fill.bits() > budget {
+        if plan.bits() > budget {
             plan = self.plan(
                 &windows,
                 one_envelope(windows.len()),
@@ -232,7 +232,7 @@ impl ElementEncoder {
                 send,
                 true,
             );
-            debug_assert!(plan.fill.bits() <= budget, "a flat payload over its budget");
+            debug_assert!(plan.bits() <= budget, "a flat payload over its budget");
         }
         for (state, channel) in plan.states.into_iter().zip(&mut self.channels) {
             state.apply(channel);
@@ -247,7 +247,7 @@ impl ElementEncoder {
             let drop = (keep_from - first).clamp(0, channel.history.len() as i64);
             channel.history.drain(..drop as usize);
         }
-        Some(plan.fill)
+        Some(SbrFill::new(plan.bytes, plan.len))
     }
 
     /// The payload of the frame of `windows` with `grids`, its values
@@ -296,12 +296,13 @@ impl ElementEncoder {
             _ => unreachable!("an element of one or two channels"),
         };
         debug_assert!(data.fits(bands));
-        debug_assert!(data.amp_res_is_unambiguous(header.amp_res));
         let mut w = BitWriter::new();
-        write_extension_data(&mut w, send.then_some(header), header.amp_res, &data);
+        write_extension_data(&mut w, send.then_some(header), header.amp_res, &data)
+            .expect("a header's amp_res, unambiguous");
         let len = w.bit_len();
         Plan {
-            fill: SbrFill::new(w.into_bytes(), len),
+            bytes: w.into_bytes(),
+            len,
             states,
             coupled,
         }
@@ -320,19 +321,26 @@ impl ElementEncoder {
         let encoder = Self::new(kind);
         let silence = vec![vec![[Complex::default(); 64]; WINDOW]; kind.channels()];
         let grids = one_envelope(kind.channels());
-        (encoder
-            .plan(&silence, grids, header, bands, true, true)
-            .fill)
-            .bits()
+        (encoder.plan(&silence, grids, header, bands, true, true)).bits()
     }
 }
 
 /// A payload as [`ElementEncoder::plan`] makes it.
 struct Plan {
-    fill: SbrFill,
+    /// The `len` bits of `sbr_extension_data()`, up to its `bs_fill_bits`.
+    bytes: Vec<u8>,
+    len: usize,
     states: Vec<ChannelState>,
     /// Of a pair, whether it is coded with coupling.
     coupled: Option<bool>,
+}
+
+impl Plan {
+    /// The bits of its fill element: more than any budget where one fill
+    /// element does not hold it.
+    fn bits(&self) -> u32 {
+        SbrFill::bits_of(self.len).unwrap_or(u32::MAX)
+    }
 }
 
 /// The grids of a frame of one envelope of low resolution, for each of
@@ -426,7 +434,8 @@ fn choose_grid(x: &[[Complex; 64]], bands: &BandTables) -> Grid {
 /// it.
 fn payload_bits(header: &Header, send: bool, data: &ElementData) -> usize {
     let mut w = BitWriter::new();
-    write_extension_data(&mut w, send.then_some(header), header.amp_res, data);
+    write_extension_data(&mut w, send.then_some(header), header.amp_res, data)
+        .expect("a header's amp_res, unambiguous");
     w.bit_len()
 }
 

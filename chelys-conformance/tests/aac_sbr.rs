@@ -407,7 +407,8 @@ fn energy_db(x: &[f64]) -> f64 {
 /// The end of the input is decoded: inputs whose last sample is the last
 /// of the decoded output's last frame, [`DELAY`] late, and one sample
 /// longer, which takes a frame more, each ending in a burst of a tone
-/// within the core's band, decode with the burst at its level, in place.
+/// within the core's band, decode with the burst at its level, in place,
+/// the samples before it quiet.
 /// A frame lost at the end, or the samples past the last whole block of
 /// the input, would leave silence there.
 #[test]
@@ -444,6 +445,14 @@ fn ffmpeg_and_faad_decode_the_end_of_the_input() {
             assert!(
                 difference.abs() < 1.5,
                 "{name}, {len} samples: the end {difference:.2} dB off"
+            );
+            // The samples before it are quiet, as the input's are (32 dB
+            // below the burst; decoded, 29 dB): the burst is in place.
+            let before = &decoded[DELAY + len - 2 * tail..DELAY + len - tail];
+            let below = original - energy_db(before);
+            assert!(
+                below > 20.0,
+                "{name}, {len} samples: the samples before the end only {below:.2} dB below it"
             );
         }
     }

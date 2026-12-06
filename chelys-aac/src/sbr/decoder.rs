@@ -565,7 +565,8 @@ mod tests {
             assert!(data.amp_res_is_unambiguous(header.amp_res));
             for send in [false, true] {
                 let mut w = BitWriter::new();
-                write_extension_data(&mut w, send.then_some(&header), header.amp_res, &data);
+                write_extension_data(&mut w, send.then_some(&header), header.amp_res, &data)
+                    .unwrap();
                 let len = w.bit_len();
                 let fill = SbrFill::new(w.into_bytes(), len);
                 for offset in [0, 3] {

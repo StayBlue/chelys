@@ -696,21 +696,40 @@ impl ElementData {
 /// `extension_type` `EXT_SBR_DATA` (Table 4.127).
 pub const EXT_SBR_DATA: u32 = 0b1101;
 
+/// Why [`write_extension_data`] refuses a payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmpResError {
+    /// The `amp_res` given is not that of the header written: the decoder
+    /// reads `sbr_data()` with the header's (Table 4.67).
+    NotTheHeaders,
+    /// The data's `bs_amp_res` would not be
+    /// [unambiguous](ElementData::amp_res_is_unambiguous).
+    Ambiguous,
+}
+
 /// Writes the bits of `sbr_extension_data()` without a CRC, for an
 /// element of `data`, with `header` where one is sent, up to the
 /// `bs_fill_bits` that align it: `bs_header_flag`, `sbr_header()` and
-/// `sbr_data()`. `amp_res` is that of the header in force.
+/// `sbr_data()`. `amp_res` is that of the header in force, which a header
+/// sent sets; or why it cannot be written, with nothing written.
 pub fn write_extension_data(
     w: &mut BitWriter,
     header: Option<&Header>,
     amp_res: bool,
     data: &ElementData,
-) {
+) -> Result<(), AmpResError> {
+    if header.is_some_and(|h| h.amp_res != amp_res) {
+        return Err(AmpResError::NotTheHeaders);
+    }
+    if !data.amp_res_is_unambiguous(amp_res) {
+        return Err(AmpResError::Ambiguous);
+    }
     w.write_bool(header.is_some());
     if let Some(header) = header {
         header.write(w);
     }
     data.write(w, amp_res);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -953,5 +972,63 @@ mod tests {
         assert!(!pair(1, 1).amp_res(true));
         let coupled = ElementData::Coupled(fixfix(1), [channel.clone(), channel]);
         assert!(coupled.amp_res_is_unambiguous(true));
+    }
+
+    /// A payload is not written with an `amp_res` other than that of the
+    /// header written with it, nor where it is ambiguous; nothing of it is.
+    #[test]
+    fn a_payload_is_written_with_its_headers_unambiguous_amp_res() {
+        let bands = BandParameters {
+            start_freq: 5,
+            stop_freq: 9,
+            freq_scale: BandParameters::DEFAULT_FREQ_SCALE,
+            alter_scale: BandParameters::DEFAULT_ALTER_SCALE,
+            xover_band: 0,
+            noise_bands: BandParameters::DEFAULT_NOISE_BANDS,
+        };
+        let tables = BandTables::new(44_100, bands).unwrap();
+        let fixfix = |envelopes| Grid::FixFix {
+            envelopes,
+            freq_res: true,
+        };
+        let channel = |envelopes: usize| ChannelData {
+            df_env: vec![false; envelopes],
+            df_noise: vec![false; if envelopes > 1 { 2 } else { 1 }],
+            invf: vec![0; tables.n_q()],
+            envelopes: vec![vec![0; tables.n_high()]; envelopes],
+            noise: vec![vec![0; tables.n_q()]; if envelopes > 1 { 2 } else { 1 }],
+            add_harmonic: None,
+        };
+        let pair =
+            |a, b| ElementData::Independent([fixfix(a), fixfix(b)], [channel(a), channel(b)]);
+        let header = |amp_res| Header {
+            amp_res,
+            ..Header::new(bands, false)
+        };
+        let write = |header: Option<&Header>, amp_res, data: &ElementData| {
+            let mut w = BitWriter::new();
+            let written = write_extension_data(&mut w, header, amp_res, data);
+            (written, w.bit_len())
+        };
+        let (fine, coarse) = (header(false), header(true));
+        for data in [pair(2, 4), pair(1, 1)] {
+            assert_eq!(
+                write(Some(&coarse), false, &data),
+                (Err(AmpResError::NotTheHeaders), 0)
+            );
+            assert_eq!(
+                write(Some(&fine), true, &data),
+                (Err(AmpResError::NotTheHeaders), 0)
+            );
+            assert!(write(Some(&coarse), true, &data).0.is_ok());
+            assert!(write(None, true, &data).0.is_ok());
+        }
+        for header in [Some(&coarse), None] {
+            assert_eq!(
+                write(header, true, &pair(1, 4)),
+                (Err(AmpResError::Ambiguous), 0)
+            );
+        }
+        assert!(write(Some(&fine), false, &pair(1, 4)).0.is_ok());
     }
 }

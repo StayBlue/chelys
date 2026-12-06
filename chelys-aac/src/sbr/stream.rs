@@ -15,6 +15,7 @@ use super::encoder::{ElementEncoder, SUBBAND_SAMPLES};
 use super::frequency::{BandError, BandTables};
 use super::qmf::DOWNSAMPLER_DELAY;
 use crate::channel_configuration::ElementKind;
+use crate::raw_data_block::fill::SbrFill;
 use crate::stream::{FRAME_SAMPLES, FrameSink, StreamConfig, StreamEncoder, StreamEnd};
 
 /// The samples by which a decoder's output lags the encoder's input, at
@@ -107,7 +108,8 @@ impl SbrStreamEncoder {
     /// channels, within the bits the rate brings each frame
     /// ([`StreamConfig::max_sbr_bits`]), so that the core can be coded
     /// whatever its reservoir holds; shared by the elements in proportion
-    /// to their channels. A payload over its element's share is estimated
+    /// to their channels, each share at most what one fill element holds
+    /// ([`SbrFill::MAX_BITS`]). A payload over its element's share is estimated
     /// again with one envelope of low resolution, and over it still, made
     /// flat, of bits that do not depend on the signal (see
     /// [`ElementEncoder::frame`]); a rate whose shares cannot carry the
@@ -134,7 +136,8 @@ impl SbrStreamEncoder {
         let budgets: Vec<u32> = (kinds.iter())
             .map(|&kind| match kind {
                 ElementKind::Lfe => 0,
-                _ => (max_sbr_bits * kind.channels() as u64 / sbr_channels) as u32,
+                _ => ((max_sbr_bits * kind.channels() as u64 / sbr_channels) as u32)
+                    .min(SbrFill::MAX_BITS),
             })
             .collect();
         if (kinds.iter().zip(&budgets))
@@ -307,7 +310,7 @@ impl SbrStreamEncoder {
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::TAU;
+    use std::f64::consts::{PI, TAU};
 
     use super::*;
     use crate::channel_configuration::ChannelConfiguration;
@@ -419,17 +422,21 @@ mod tests {
 
     /// Reads every frame's SBR payloads, checking that they fill their
     /// fill elements, and gives them.
-    fn payloads(frames: &[Vec<u8>], pair: bool, header: Header) -> Vec<ElementData> {
+    fn payloads(
+        frames: &[Vec<u8>],
+        pair: bool,
+        header: Header,
+        core: SamplingFrequency,
+    ) -> Vec<ElementData> {
         (frames.iter())
             .map(|frame| {
-                let block =
-                    raw_data_block(adts_frame(frame).raw_data_block, SamplingFrequency::Hz22050);
+                let block = raw_data_block(adts_frame(frame).raw_data_block, core);
                 let fill = &block.fills[0];
                 let (read, _, _) = extension_payload(
                     &fill.payload,
                     fill.payload.len(),
                     pair,
-                    44_100,
+                    2 * core.hz(),
                     Some(&header),
                 );
                 read.data
@@ -569,7 +576,7 @@ mod tests {
                 },
             ] {
                 let (frames, _) = encode_with(&channels, config(n, min, control), header(), 4096);
-                let data = payloads(&frames, n == 2, header());
+                let data = payloads(&frames, n == 2, header(), SamplingFrequency::Hz22050);
                 let one = |g: &Grid| g.envelopes() == 1 && !g.freq_res(0);
                 assert!(
                     data.iter().any(|d| match d {
@@ -596,6 +603,81 @@ mod tests {
         }
     }
 
+    /// A pair whose high bands are tones in every third subband, the
+    /// subbands moved each half frame, louder in each channel by turns,
+    /// asks for payloads of two envelopes of 48 bands of high resolution
+    /// per channel, some longer than a fill element holds. At 32 kHz, at
+    /// the lowest rate accepted and at 64 kbit/s, whose share for SBR is
+    /// more than a fill element holds, those fall back to fewer bits, and
+    /// every frame is coded.
+    #[test]
+    fn a_payload_longer_than_a_fill_element_falls_back() {
+        let header = Header::new(
+            BandParameters {
+                start_freq: 4,
+                stop_freq: 13,
+                freq_scale: 0,
+                alter_scale: false,
+                xover_band: 0,
+                noise_bands: 2,
+            },
+            false,
+        );
+        let at = |bits_per_second| StreamConfig {
+            sampling_frequency: SamplingFrequency::Hz16000,
+            ..config(2, bits_per_second, Control::Constant)
+        };
+        let bands = BandTables::new(32_000, header.bands).unwrap();
+        assert_eq!((bands.kx(), bands.n_high()), (16, 48));
+        let len = 12 * 2 * FRAME_SAMPLES;
+        let half = FRAME_SAMPLES;
+        // Half frames that line up with the frames' halves, and a raised
+        // cosine of 256 samples from one to the next.
+        let (shift, fade) = (384, 256);
+        // The tones of channel c in half frame h, with Schroeder's phases.
+        let tones = |c: usize, h: usize, t: usize| -> f64 {
+            (16..64)
+                .filter(|k| (k + h + c) % 3 == 0)
+                .map(|k| {
+                    let phase = PI * (k * k) as f64 / 64.0;
+                    (TAU * (k as f64 + 0.5) * t as f64 / 128.0 + phase).cos()
+                })
+                .sum()
+        };
+        let channel = |c: usize, gains: [f64; 2]| -> Vec<f64> {
+            let half_frame = |h: usize, t: usize| gains[h % 2] * tones(c, h, t);
+            let x: Vec<f64> = (0..len)
+                .map(|t| {
+                    let (h, into) = ((t + shift) / half, (t + shift) % half);
+                    if h == 0 || into >= fade {
+                        return half_frame(h, t);
+                    }
+                    let w = 0.5 - 0.5 * (PI * into as f64 / fade as f64).cos();
+                    w * half_frame(h, t) + (1.0 - w) * half_frame(h - 1, t)
+                })
+                .collect();
+            let peak = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            x.iter().map(|v| 0.99 * v / peak).collect()
+        };
+        let channels = vec![channel(1, [0.55, 1.0]), channel(2, [1.0, 0.55])];
+        let min = (1..200_000)
+            .find(|&bits| SbrStreamEncoder::new(at(bits), header).is_ok())
+            .unwrap();
+        for bits_per_second in [min, 64_000] {
+            let (frames, _) = encode_with(&channels, at(bits_per_second), header, 4096);
+            let data = payloads(&frames, true, header, SamplingFrequency::Hz16000);
+            // One envelope of low resolution: what no grid chosen is.
+            let one = |g: &Grid| g.envelopes() == 1 && !g.freq_res(0);
+            assert!(
+                data.iter().any(|d| match d {
+                    ElementData::Single(g, _) | ElementData::Coupled(g, _) => one(g),
+                    ElementData::Independent(g, _) => g.iter().all(one),
+                }),
+                "{bits_per_second} bit/s: no payload fell back"
+            );
+        }
+    }
+
     /// Under a header of 3.0 dB steps, a pair whose channels' grids would
     /// disagree on setting `bs_amp_res` to 0 is coded with grids that
     /// agree, and with 3.0 dB steps elsewhere.
@@ -615,7 +697,7 @@ mod tests {
             header,
             4096,
         );
-        let data = payloads(&frames, true, header);
+        let data = payloads(&frames, true, header, SamplingFrequency::Hz22050);
         let mut promoted = 0;
         for d in &data {
             assert!(d.amp_res_is_unambiguous(true), "{d:?}");
