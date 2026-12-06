@@ -2341,6 +2341,24 @@ mod tests {
         assert_eq!(frames.len(), 41);
     }
 
+    /// Noise so faint that no `global_gain` can send its energy, as a
+    /// resampler leaves in silence, is not substituted: its lines quantize
+    /// to zero, and the frames are coded.
+    #[test]
+    fn noise_too_faint_for_its_energy_to_be_sent_is_not_substituted() {
+        let config = StreamConfig {
+            channel_configuration: ChannelConfiguration::Mono,
+            noise_substitution: true,
+            ..config(Framing::Adts, 24_000)
+        };
+        let len = 10 * FRAME_SAMPLES;
+        for scale in [1e-40, 1e-60, 1e-100] {
+            let faint: Vec<f64> = noise(len, 50).iter().map(|x| scale * x).collect();
+            let frames = frames_of(config, &[&faint[..]]);
+            assert_eq!(frames.len(), 11);
+        }
+    }
+
     /// At the lowest constant rates, where a frame's bits do not pay for
     /// the noise energies of every band of noise, in stereo and in 5.1, the
     /// frames leave the highest of them unsent and keep the rate.

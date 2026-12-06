@@ -15,6 +15,7 @@
 
 use crate::channel::FRAME_LINES;
 use crate::noiseless::codebooks::Codebook;
+use crate::noiseless::scalefactors::LEAST_NOISE_ENERGY;
 use crate::noiseless::sections::PseudoBands;
 use crate::psychoacoustic::Analysis;
 use crate::sampling_frequency::SamplingFrequency;
@@ -275,12 +276,16 @@ fn band_energy(bands: GroupBands, lines: &[f64], sfb: usize) -> Option<i16> {
 
 /// The bands of `set` of a channel coded with `windows`, its lines in the
 /// order they are sent in `spectrum`, that [`substitute`] substitutes:
-/// those with energy, each within reach of the one before it.
+/// those with energy that can be sent, each within reach of the one before
+/// it.
 ///
 /// Spec gap: the noise energies are sent as differences that the
 /// scalefactor codebook codes from -60 to 60, 90 dB either way, which do
 /// not reach every energy. A band whose energy lies beyond the reach of the
-/// band substituted before it is not substituted, and keeps its lines.
+/// band substituted before it is not substituted, and keeps its lines. Nor
+/// is one whose energy lies below [`LEAST_NOISE_ENERGY`], which no
+/// `global_gain` reaches, some 520 dB below a full-scale sine: such lines,
+/// as a resampler leaves in silence, quantize to zero.
 pub fn reachable(
     windows: Windows,
     sampling_frequency: SamplingFrequency,
@@ -295,6 +300,9 @@ pub fn reachable(
             let Some(index) = band_energy(bands, lines, sfb).map(i32::from) else {
                 continue;
             };
+            if index < LEAST_NOISE_ENERGY {
+                continue;
+            }
             if last.is_some_and(|last| (index - last).abs() > MAX_DIFFERENCE) {
                 continue;
             }
@@ -335,9 +343,9 @@ pub fn substitute(
 /// where the channel drops them.
 ///
 /// Spec gap: an energy beyond the reach of the one before it is brought
-/// within it, the nearest it can be sent; a band without energy is given
-/// that of the band before it, or, the first, the least within reach of
-/// the next.
+/// within it, the nearest it can be sent, as is one below
+/// [`LEAST_NOISE_ENERGY`]; a band without energy is given that of the band
+/// before it, or, the first, the least within reach of the next.
 pub fn measure(
     windows: Windows,
     sampling_frequency: SamplingFrequency,
@@ -352,9 +360,9 @@ pub fn measure(
         }
     }
     let first = measured.iter().find_map(|&(_, _, index)| index);
-    let mut last = first.map(|first| first - MAX_DIFFERENCE).unwrap_or(0);
+    let mut last = first.map_or(0, |first| first.max(LEAST_NOISE_ENERGY) - MAX_DIFFERENCE);
     for (g, sfb, index) in measured {
-        let index = index.unwrap_or(last);
+        let index = index.unwrap_or(last).max(LEAST_NOISE_ENERGY);
         let index = index.clamp(last - MAX_DIFFERENCE, last + MAX_DIFFERENCE);
         noise.energies[g][sfb] = index as i16;
         last = index;

@@ -63,6 +63,10 @@ const NOISE_PCM_BITS: u32 = 9;
 /// 14496-3, clause 4.6.13.3).
 const NOISE_PCM_START: i32 = -NOISE_OFFSET - 256;
 
+/// The least noise energy that can be sent first, that of `global_gain`
+/// 0: no `global_gain` reaches one below it.
+pub const LEAST_NOISE_ENERGY: i32 = NOISE_PCM_START;
+
 /// The `global_gain` of a channel that sends no scalefactor, whose first
 /// noise energy sent is `energy`: the one that sends it in the middle of
 /// the range of its 9 bits.
