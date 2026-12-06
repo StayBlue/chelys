@@ -394,7 +394,7 @@ pub fn treble_weight(coupled: bool, scarcity: f64) -> f64 {
 /// [`STEADY_BARK`] of it, has been steady over the last [`STEADY_BLOCKS`]
 /// long blocks (see [`STEADY_DB`]). No line is held below
 /// [`absolute_noise`], and a peak this far below which lies less than that
-/// is left as the model allows it.
+/// is left as the model allows it. Short blocks are not held.
 ///
 /// chelys's own design, a deliberate departure from the model's threshold,
 /// which lets the noise of a tonal partition lie [`TMN`] below its spread
@@ -880,7 +880,6 @@ impl Analysis {
         tables
             .long
             .noise(&self.long, factor, treble_weight, &mut out.long);
-        self.hold_steady_peaks(&tables.long, factor, &mut out.long);
         for (thresholds, noise) in self.short.iter().zip(&mut out.short) {
             tables.short.noise(thresholds, factor, 1.0, noise);
             for (j, noise) in noise.iter_mut().enumerate() {
@@ -889,6 +888,8 @@ impl Analysis {
                 *noise = noise.min(least * SHORT_BLOCKS as f64 * SHORT_NOISE_ABOVE_LONG);
             }
         }
+        // After the short blocks' noise, which is not held.
+        self.hold_steady_peaks(&tables.long, factor, &mut out.long);
     }
 
     /// Holds the noise `noise` of the lines of each steady peak's partition
@@ -1533,6 +1534,20 @@ mod tests {
         assert!(held(&steady[STEADY_BLOCKS]));
         assert!(held(&steady[STEADY_BLOCKS + 2]));
         assert!(!held(&analyze(44_100, tone(2.0), STEADY_BLOCKS + 3)));
+    }
+
+    /// The short blocks' noise is not held: it is the same whether the
+    /// long block's steady peak is held or not.
+    #[test]
+    fn short_blocks_are_not_held() {
+        let f = 46.25 / BLOCK as f64;
+        let tone = |t: usize| 0.5 * (2.0 * PI * f * t as f64).sin();
+        let mut analysis = analyze(44_100, tone, STEADY_BLOCKS + 2);
+        let held = noise(&analysis);
+        analysis.steadiness.fill(0.0);
+        let unheld = noise(&analysis);
+        assert_ne!(held.long, unheld.long);
+        assert_eq!(held.short, unheld.short);
     }
 
     /// Two steady partials closer than a line of the short FFTs, below
