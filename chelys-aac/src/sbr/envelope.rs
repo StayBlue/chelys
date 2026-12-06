@@ -132,6 +132,12 @@ fn quantize_up_to(energy: f64, amp_res: bool, exponent: i32) -> i32 {
 /// to 63.5. An exponent of 60 is some 90 dB above what full-scale white
 /// noise gives a band, which only samples tens of thousands of times full
 /// scale reach; an energy above it is sent at it.
+///
+/// Settled by decoding with ffmpeg and FAAD2 (black box): ffmpeg reports
+/// an overflow in dequantizing envelopes whose exponent is 60.5 or 61, of
+/// a channel coded alone or of a coupled pair, and none at 60; FAAD2
+/// reports none. The conformance test is
+/// `ffmpeg_and_faad_decode_envelopes_of_the_loudest_input`.
 pub const MOST_EXPONENT: i32 = 60;
 
 /// `E_Q` of the second channel of a coupled pair, of a ratio of energies
