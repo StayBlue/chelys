@@ -3,9 +3,10 @@
 
 //! MP4 files (ISO/IEC 14496-14:2020) of one audio track, implemented from
 //! their specifications: packets of FLAC ([`flac`]), Opus ([`opus`]),
-//! AAC-LC ([`aac`]) and ALAC ([`alac`]) that any encoder made, which a
-//! [`Writer`] or a [`FragmentedWriter`] takes, and AAC-LC coded from PCM
-//! by `chelys-aac` (`aac::encode`, with the feature `aac`). The `chelys`
+//! AAC ([`aac`]: AAC-LC, HE-AAC and HE-AAC v2) and ALAC ([`alac`]) that any
+//! encoder made, which a [`Writer`] or a [`FragmentedWriter`] takes, and
+//! AAC coded from PCM by `chelys-aac` (`aac::encode`, with the feature
+//! `aac`). The `chelys`
 //! crate offers it as `chelys::mp4`.
 //!
 //! Clause references refer to ISO/IEC 14496-12:2026, the ISO base media

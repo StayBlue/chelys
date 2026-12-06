@@ -10,7 +10,7 @@ use crate::fragments::{FragmentOptions, LengthError};
 
 use chelys_aac::{Config, ConfigError, Finished, FrameSink, NonFiniteSample, Rate, Sample};
 
-use super::raw_encoder;
+use super::{edit_delay, raw_encoder};
 use crate::Unfinished;
 use crate::aac::Stream;
 use crate::bitrate::window_frames;
@@ -43,7 +43,7 @@ impl fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
-/// Encodes PCM as AAC-LC, as [`chelys_aac::Encoder`] does, into a
+/// Encodes PCM as AAC, as [`chelys_aac::Encoder`] does, into a
 /// fragmented MP4 file (ISO/IEC 14496-12, clause 8.8), written as the
 /// frames come: its [`init_segment`](Self::init_segment), then fragments
 /// of about a second each, which a [`FragmentSink`] takes, so that the
@@ -53,7 +53,7 @@ impl std::error::Error for EncodeError {}
 /// Where the input's length is declared in advance
 /// ([`FragmentOptions::length`]), the file gives a player its exact length
 /// and place, as an [`Encoder`]'s does. Otherwise its edit list leaves out
-/// the [`DELAY`](chelys_aac::DELAY) samples that a decoder's output starts
+/// the [delay](chelys_aac::Encoder::delay) that a decoder's output starts
 /// with, and its media ends with the input, but it does not give where the
 /// presentation ends, so that a player may present the
 /// [`Finished::padding`] that the last frame decodes to.
@@ -137,7 +137,7 @@ impl FragmentedEncoder {
         let encoder = raw_encoder(config)?;
         let stream = Stream::of(&encoder);
         let (max_bitrate, avg_bitrate) = bitrates_before(config.rate(), &stream);
-        let track = stream.track(max_bitrate, avg_bitrate, Some(chelys_aac::DELAY as u32));
+        let track = stream.track(max_bitrate, avg_bitrate, Some(edit_delay(&encoder)));
         let one_second = NonZeroU32::new(stream.sample_rate).expect("a sample rate");
         let fragment_samples = options.fragment_samples.unwrap_or(one_second);
         Ok(Self {

@@ -3,7 +3,7 @@
 
 //! MP4 files of packets that any encoder made, of a codec whose mapping to
 //! the file format chelys implements: FLAC ([`flac`](crate::flac)), Opus
-//! ([`opus`](crate::opus)), AAC-LC ([`aac`](crate::aac)) and ALAC
+//! ([`opus`](crate::opus)), AAC ([`aac`](crate::aac)) and ALAC
 //! ([`alac`](crate::alac)). The packets are taken as they are: only what
 //! the mapping needs of them is read, each packet's duration, which AAC's
 //! and ALAC's configurations give instead, ALAC's unless the caller gives

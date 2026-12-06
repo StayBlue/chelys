@@ -1,13 +1,14 @@
 // Copyright (c) 2026 StayBlue
 // SPDX-License-Identifier: MIT
 
-//! AAC-LC in MP4 files, as ffmpeg reads, decodes and seeks in them.
+//! AAC in MP4 files, as ffmpeg reads, decodes and seeks in them, and, of
+//! HE-AAC, GStreamer presents them.
 
 use std::f64::consts::TAU;
 
-use chelys::aac::{Config, DELAY, Rate, SAMPLE_RATES};
+use chelys::aac::{Config, DELAY, Profile, Rate, SAMPLE_RATES};
 use chelys::mp4::aac::encode::Encoder;
-use chelys_conformance::ffmpeg;
+use chelys_conformance::{ffmpeg, gstreamer};
 
 /// A sweep from 100 Hz up, `len` samples at `sample_rate`, in each of
 /// `channels`, interleaved, each channel's a little higher and quieter
@@ -255,5 +256,200 @@ fn ffmpeg_reads_empty_and_short_mp4_files() {
         let decoded = ffmpeg::decode_mp4(&file);
         assert_eq!(decoded.diagnostics, "", "{len}");
         assert_eq!(decoded.samples.len(), len, "{len}");
+    }
+}
+
+/// The mid of a stereo signal, interleaved, as one channel.
+fn mid(pcm: &[f32]) -> Vec<f32> {
+    pcm.chunks_exact(2).map(|s| s[0] + s[1]).collect()
+}
+
+/// Files of HE-AAC and HE-AAC v2 at sample rates from 16 to 48 kHz, of
+/// sweeps below 6 kHz, which SBR rebuilds above AAC-LC's range: the
+/// configuration, its stream's sample rate and channels, and its lag in
+/// the output of the decoder that GStreamer's `qtdemux` reads with
+/// `avdec_aac`, 1 at 44.1 kHz, as for AAC-LC (see `gstreamer`).
+fn he_aac_cases() -> Vec<(Config, u32, usize, isize)> {
+    let he = |sample_rate, channels, bits_per_second| {
+        config(sample_rate, channels, bits_per_second).profile(Profile::He)
+    };
+    vec![
+        (he(44_100, 2, 48_000), 44_100, 2, 1),
+        (he(32_000, 1, 24_000), 32_000, 1, 0),
+        (he(16_000, 2, 24_000), 16_000, 2, 0),
+        (
+            config(48_000, 2, 32_000).profile(Profile::HeV2),
+            48_000,
+            2,
+            0,
+        ),
+        (
+            config(44_100, 2, 24_000).profile(Profile::HeV2),
+            44_100,
+            2,
+            1,
+        ),
+    ]
+}
+
+/// ffmpeg reads the files as HE-AAC or HE-AACv2 at the input's rate, in
+/// two channels, as a decoder of the HE AAC v2 profile opens for a single
+/// channel element with SBR, which may carry parametric stereo (ISO/IEC
+/// 14496-3, clause 1.6.6.3): of mono, the same in both. It decodes each to
+/// the input's length, in place: the
+/// edit list leaves out the whole delay, 3587 samples, sample for sample
+/// what ffmpeg decodes from the frames with the edit list ignored; and
+/// GStreamer presents them as ffmpeg does, but for its sample at 44.1 kHz.
+#[test]
+fn ffmpeg_and_gstreamer_trim_the_he_aac_delay_by_the_edit_list() {
+    for (config, sample_rate, channels, gstreamer_lag) in he_aac_cases() {
+        let context = format!("{config:?}");
+        let len = 2 * sample_rate as usize + 777;
+        let pcm: Vec<f32> = (sweeps(sample_rate, 2, len).chunks_exact(2))
+            .flat_map(|s| &s[..channels])
+            .copied()
+            .collect();
+        let (file, frames) = encode(config, &pcm);
+        let stream = ffmpeg::probe_mp4(&file);
+        let profile = if channels == 2 && config == config.profile(Profile::HeV2) {
+            "HE-AACv2"
+        } else {
+            "HE-AAC"
+        };
+        assert_eq!(stream.profile, profile, "{context}");
+        assert_eq!(stream.info.sample_rate, sample_rate, "{context}");
+        assert_eq!(stream.info.channels, 2, "{context}");
+        assert_eq!(stream.time_base, format!("1/{sample_rate}"), "{context}");
+        assert_eq!(stream.duration_ts, len as u64, "{context}");
+        // The input as the decoders give it, in two channels.
+        let pcm: Vec<f32> = if channels == 1 {
+            pcm.iter().flat_map(|&x| [x, x]).collect()
+        } else {
+            pcm
+        };
+        let decoded = ffmpeg::decode_mp4(&file);
+        assert_eq!(decoded.diagnostics, "", "{context}");
+        assert_eq!(decoded.samples.len(), pcm.len(), "{context}");
+        if channels == 1 {
+            let same = (decoded.samples.chunks_exact(2)).all(|s| s[0] == s[1]);
+            assert!(same, "{context}");
+        }
+        assert_eq!(
+            lag(&mid(&pcm), &mid(&decoded.samples), 1, 4000),
+            0,
+            "{context}"
+        );
+        let all = ffmpeg::decode_mp4_ignoring_edits(&file);
+        assert_eq!(all.diagnostics, "", "{context}");
+        assert_eq!(all.samples.len(), frames as usize * 2048 * 2, "{context}");
+        let from = 3587 * 2;
+        assert!(
+            decoded.samples == all.samples[from..from + pcm.len()],
+            "{context}"
+        );
+        let gst = gstreamer::decode_mp4(&file);
+        assert_eq!(gst.diagnostics, "", "{context}");
+        assert_eq!(
+            lag(&mid(&pcm), &mid(&gst.samples), 1, 4000),
+            gstreamer_lag,
+            "{context}"
+        );
+    }
+}
+
+/// ffmpeg seeks in a file of HE-AAC and decodes from where it seeks as
+/// from the start, to within rounding, once it meets an SBR header: within
+/// the pre-roll of 11 frames, which it does not decode before. Without
+/// perceptual noise substitution, whose noise a decoder draws afresh.
+#[test]
+fn ffmpeg_seeks_in_he_aac_mp4_files() {
+    let (sample_rate, channels) = (44_100, 2);
+    let len = 4 * sample_rate as usize;
+    let pcm = sweeps(sample_rate, channels, len);
+    let config = config(sample_rate, channels, 48_000)
+        .profile(Profile::He)
+        .noise_substitution(false);
+    let (file, _) = encode(config, &pcm);
+    let whole = ffmpeg::decode_mp4(&file).samples;
+    for from in [0.5, 1.0, 1.37, 2.9] {
+        let seeked = ffmpeg::decode_mp4_seeking(&file, from);
+        assert_eq!(seeked.diagnostics, "", "{from} s");
+        let start = len - seeked.samples.len() / channels;
+        let after = 11 * 2048 * channels;
+        let most = (seeked.samples[after..].iter())
+            .zip(&whole[start * channels + after..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(most < 1e-6, "{from} s: {most}");
+    }
+}
+
+/// The frames of HE-AAC and HE-AAC v2, given as packets with their
+/// `AudioSpecificConfig()`, the encoder's delay and its pre-roll, make the
+/// MP4 file that chelys's own encoder makes of them but for its bitrates,
+/// written whole and as fragments: ffmpeg decodes the files written whole,
+/// and GStreamer the fragmented ones, to exactly what they decode from the
+/// encoder's own, of the input's length.
+#[test]
+fn he_aac_packets_in_mp4_files_make_the_encoders_own_files() {
+    use chelys::aac::{Encoder as Frames, Framing};
+    use chelys::mp4::aac::encode::FragmentedEncoder;
+    use chelys::mp4::{FragmentInfo, FragmentOptions, FragmentedWriter, Writer, aac};
+    for (config, sample_rate, channels, _) in he_aac_cases() {
+        let context = format!("{config:?}");
+        let len = sample_rate as usize + 777;
+        let pcm: Vec<f32> = (sweeps(sample_rate, 2, len).chunks_exact(2))
+            .flat_map(|s| &s[..channels])
+            .copied()
+            .collect();
+        let (own, _) = encode(config, &pcm);
+        let mut frames = Frames::new(config.framing(Framing::Raw)).unwrap();
+        let mut packets = Vec::new();
+        let mut out = |frame: &[u8]| packets.push(frame.to_vec());
+        frames.encode_interleaved(&pcm, &mut out).unwrap();
+        let asc = frames.audio_specific_config();
+        let delay = u32::try_from(frames.delay()).unwrap();
+        let pre_roll = u16::try_from(frames.pre_roll()).unwrap();
+        frames.finish(&mut out);
+        let packets_config = aac::Config::from_audio_specific_config(&asc, Some(delay))
+            .unwrap()
+            .pre_roll(pre_roll);
+        assert_eq!(packets_config.sample_rate(), sample_rate, "{context}");
+        assert_eq!(packets_config.frame_samples(), 2048, "{context}");
+        let mut writer = Writer::new(packets_config.clone());
+        for packet in &packets {
+            writer.push(packet).unwrap();
+        }
+        let mut file = Vec::new();
+        writer.finish(Some(len as u64), &mut file).unwrap();
+        assert_eq!(file.len(), own.len(), "{context}");
+        let decoded = ffmpeg::decode_mp4(&file);
+        assert_eq!(decoded.diagnostics, "", "{context}");
+        assert_eq!(decoded.samples.len(), 2 * len, "{context}");
+        assert!(
+            decoded.samples == ffmpeg::decode_mp4(&own).samples,
+            "{context}"
+        );
+
+        let options = || FragmentOptions::default().length(len as u64);
+        let mut writer = FragmentedWriter::new(packets_config, options());
+        let mut fragmented = writer.init_segment().to_vec();
+        let mut out = |fragment: &[u8], _: FragmentInfo| fragmented.extend_from_slice(fragment);
+        for packet in &packets {
+            writer.push(packet, &mut out).unwrap();
+        }
+        writer.finish(&mut out).unwrap();
+        let mut encoder = FragmentedEncoder::new(config, options()).unwrap();
+        let mut own = encoder.init_segment().to_vec();
+        let mut out = |fragment: &[u8], _: FragmentInfo| own.extend_from_slice(fragment);
+        encoder.encode_interleaved(&pcm, &mut out).unwrap();
+        encoder.finish(&mut out).unwrap();
+        assert_eq!(fragmented.len(), own.len(), "{context}");
+        let gst = gstreamer::decode_mp4(&fragmented);
+        assert_eq!(gst.diagnostics, "", "{context}");
+        assert!(
+            gst.samples == gstreamer::decode_mp4(&own).samples,
+            "{context}"
+        );
     }
 }

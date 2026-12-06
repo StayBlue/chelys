@@ -1,7 +1,8 @@
 // Copyright (c) 2026 StayBlue
 // SPDX-License-Identifier: MIT
 
-//! The configuration of AAC-LC packets that any encoder made: their
+//! The configuration of AAC packets that any encoder made, of AAC-LC alone
+//! or with SBR, or SBR and PS: their
 //! `AudioSpecificConfig()` (ISO/IEC 14496-3, clause 1.6.2.1), which the
 //! track's `ES_Descriptor` carries as it is given, and of which the track
 //! needs the sample rate, the channels, the frame's length and the
@@ -17,6 +18,13 @@ use crate::movie::AudioTrack;
 /// The audio object type of AAC LC (ISO/IEC 14496-3, Table 1.1).
 const AAC_LC: u32 = 2;
 
+/// The audio object type of SBR (ISO/IEC 14496-3, Table 1.1).
+const SBR: u32 = 5;
+
+/// The audio object type of PS, parametric stereo, with SBR (ISO/IEC
+/// 14496-3, Table 1.1).
+const PS: u32 = 29;
+
 /// The sampling frequencies of `samplingFrequencyIndex` 0 to 12 (ISO/IEC
 /// 14496-3, Table 1.22); 13 and 14 are reserved, and 15 is the escape to an
 /// explicit frequency.
@@ -31,17 +39,27 @@ const SAMPLING_FREQUENCIES: [u32; 13] = [
 /// 8.2.3.1).
 const BUFFER_BITS_PER_CHANNEL: u32 = 6144;
 
-/// What an `'mp4a'` track needs of a stream of AAC-LC packets that any
-/// encoder made, which a [`Writer`](crate::Writer) or a
+/// What an `'mp4a'` track needs of a stream of AAC packets that any encoder
+/// made, which a [`Writer`](crate::Writer) or a
 /// [`FragmentedWriter`](crate::FragmentedWriter) takes: its
 /// `AudioSpecificConfig()`, and the samples that a decoder's output starts
 /// with before the input, the encoder's delay, if known.
 ///
+/// The stream is AAC-LC, alone, or with spectral band replication (SBR,
+/// HE-AAC) or SBR and parametric stereo (PS, HE-AAC v2) that the
+/// configuration signals: by the audio object type of SBR (5) or PS (29)
+/// over AAC LC's, or after AAC LC's configuration (ISO/IEC 14496-3, clauses
+/// 1.6.5.2 and 1.6.6.2). With SBR, the track is at the sample rate of SBR's
+/// output, which the configuration gives, and its channels are those of the
+/// output, two with PS.
+///
 /// Each packet is a `raw_data_block()`, an access unit (ISO/IEC 14496-3,
 /// clause 1.6.2.2.2.1), without an ADTS header, and decodes to one frame,
-/// 1024 samples, or 960 where the configuration says so. Each decodes
-/// correctly only after the one before it: the track has a pre-roll of one
-/// packet, as every AAC track chelys writes.
+/// 1024 samples, or 960 where the configuration says so, at the AAC-LC's
+/// sample rate: twice as many at SBR's output rate, where it is twice the
+/// AAC-LC's. Each decodes correctly only after the one before it: the
+/// track has a pre-roll of one packet, as every AAC-LC track chelys
+/// writes, or as many as [`pre_roll`](Self::pre_roll) sets.
 ///
 /// ```
 /// use chelys_mp4::{Writer, aac};
@@ -72,17 +90,21 @@ pub struct Config {
 #[non_exhaustive]
 pub enum ConfigError {
     /// It is cut short, or too long, or breaks its syntax: a reserved
-    /// `samplingFrequencyIndex`, a sampling frequency of 0, or an
+    /// `samplingFrequencyIndex`, a sampling frequency of 0, an
     /// `extensionFlag` of 1, which "Shall be '0'" for AAC LC (ISO/IEC
-    /// 14496-3, clause 4.5.1.1).
+    /// 14496-3, clause 4.5.1.1), or an output sampling frequency of SBR
+    /// neither twice the core's nor the core's.
     Syntax,
-    /// An audio object type other than AAC LC, 2: among others, HE-AAC's
-    /// SBR (5) and PS (29), signalled hierarchically.
+    /// An audio object type other than AAC LC, 2, alone or under SBR (5)
+    /// or PS (29).
     ObjectType(u32),
-    /// An extension tool that the configuration signals as present after
-    /// AAC LC's own, which an AAC-LC decoder would not decode: SBR or PS,
-    /// signalled in a backward compatible way, or MPEG Surround or SAOC.
+    /// An extension tool other than SBR and PS that the configuration
+    /// signals as present after AAC LC's own: MPEG Surround, SAOC or ER
+    /// BSAC's.
     Extension,
+    /// PS signalled over other than one channel, of `channelConfiguration`
+    /// 1, or without SBR.
+    ParametricStereo,
     /// A reserved `channelConfiguration`: 8 to 10, or 15.
     ChannelConfiguration(u8),
     /// A `program_config_element()` of no channels.
@@ -98,7 +120,11 @@ impl fmt::Display for ConfigError {
             }
             Self::Extension => write!(
                 f,
-                "an AudioSpecificConfig() that signals an extension tool, such as SBR"
+                "an AudioSpecificConfig() that signals an extension tool other than SBR and PS"
+            ),
+            Self::ParametricStereo => write!(
+                f,
+                "parametric stereo signalled over other than one channel, or without SBR"
             ),
             Self::ChannelConfiguration(value) => {
                 write!(f, "channelConfiguration {value}, which is reserved")
@@ -112,8 +138,9 @@ impl std::error::Error for ConfigError {}
 
 impl Config {
     /// The configuration of the stream whose `AudioSpecificConfig()` is
-    /// `audio_specific_config`, of AAC LC, whose decoder's output starts
-    /// with `delay` samples, at the sample rate, that precede the input,
+    /// `audio_specific_config`, of AAC LC, alone or with SBR or SBR and PS
+    /// signalled explicitly, whose decoder's output starts with `delay`
+    /// samples, at the sample rate of the output, that precede the input,
     /// where the delay is known.
     ///
     /// With a delay, the track's edit list leaves it out, and the length
@@ -131,10 +158,10 @@ impl Config {
     /// end, or present samples of the delay or the padding.
     ///
     /// The configuration is kept as it is given, and read as far as the
-    /// track needs and to make sure it is AAC LC alone. Its length, which
-    /// the file conveys, is its end: an extension after AAC LC's own
-    /// configuration is read, where present, to refuse a tool signalled
-    /// there.
+    /// track needs and to make sure it is AAC LC, alone or with SBR or SBR
+    /// and PS. Its length, which the file conveys, is its end: an extension
+    /// after AAC LC's own configuration is read, where present, to find SBR
+    /// and PS signalled there, and to refuse another tool.
     ///
     /// A stream that signals SBR implicitly, by its data in the packets
     /// alone (ISO/IEC 14496-3, clause 1.6.5), which a configuration cannot
@@ -143,8 +170,9 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// [`ConfigError`] if it is not a valid configuration of AAC LC alone,
-    /// or is longer than an `ES_Descriptor` can hold, 256 MiB.
+    /// [`ConfigError`] if it is not a valid configuration of AAC LC, alone
+    /// or with SBR or SBR and PS, or is longer than an `ES_Descriptor` can
+    /// hold, 256 MiB.
     //
     // Spec gap: SBR may also be signalled implicitly, by its data in the
     // packets alone (ISO/IEC 14496-3, clause 1.6.5), which a configuration
@@ -165,9 +193,26 @@ impl Config {
                 frame_samples: parsed.frame_samples,
                 buffer_size: parsed.ncc * BUFFER_BITS_PER_CHANNEL / 8,
                 audio_specific_config: audio_specific_config.to_vec(),
+                pre_roll: 1,
             },
             delay,
         })
+    }
+
+    /// Sets the track's pre-roll: the packets that a decoder decodes
+    /// before a packet for the packet to decode correctly, as when it
+    /// starts from the packet, or seeks to it; at least 1, and 1 by
+    /// default.
+    ///
+    /// A stream with SBR or PS whose packets do not each carry their
+    /// headers, `sbr_header()` and the PS header, needs more: those to the
+    /// last packet with the headers, so that a decoder decodes SBR and PS
+    /// from the packet on, and the one before, as ISO/IEC 14496-14 advises
+    /// (Annex A); 11 for chelys's own, whose every 10th packet carries
+    /// them. Only the stream's encoder knows how often they come.
+    pub fn pre_roll(mut self, packets: u16) -> Self {
+        self.stream.pre_roll = packets.clamp(1, i16::MAX as u16);
+        self
     }
 
     /// The samples that a decoder's output starts with before the input,
@@ -236,29 +281,32 @@ struct Parsed {
 }
 
 /// Reads an `AudioSpecificConfig()` of AAC LC (ISO/IEC 14496-3, Table
-/// 1.19), with its `GASpecificConfig()` (Table 4.1).
+/// 1.19), with its `GASpecificConfig()` (Table 4.1), alone or with SBR, or
+/// SBR and PS, signalled explicitly: hierarchically, by an audio object type
+/// of SBR or PS over AAC LC's, or after AAC LC's configuration, in a way
+/// backward compatible (clauses 1.6.5.2 and 1.6.6.2, signalling 2.A and
+/// 2.B).
 fn parse(bytes: &[u8]) -> Result<Parsed, ConfigError> {
     let mut r = BitReader::new(bytes);
-    let aot = audio_object_type(&mut r)?;
-    let index = r.read(4)?;
-    let sample_rate = match index {
-        0xf => r.read(24)?,
-        0xd | 0xe => return Err(ConfigError::Syntax),
-        index => SAMPLING_FREQUENCIES[index as usize],
-    };
-    // Spec reading: a frequency of 0, which the standard does not forbid,
-    // is no rate a track's timescale can be.
-    if sample_rate == 0 {
-        return Err(ConfigError::Syntax);
-    }
+    let mut aot = audio_object_type(&mut r)?;
+    let core_rate = sampling_frequency(&mut r)?;
     let channel_configuration = r.read(4)? as u8;
-    // Of the types whose configuration is GASpecificConfig(), AAC LC alone:
-    // 5 and 29, SBR and PS signalled hierarchically, are HE-AAC.
+    // Signalling 2.A: the extension's output rate, then the audio object
+    // type it extends.
+    let mut extension = None;
+    if aot == SBR || aot == PS {
+        extension = Some(Extension {
+            sample_rate: sampling_frequency(&mut r)?,
+            ps: aot == PS,
+        });
+        aot = audio_object_type(&mut r)?;
+    }
+    // Of the types whose configuration is GASpecificConfig(), AAC LC alone.
     if aot != AAC_LC {
         return Err(ConfigError::ObjectType(aot));
     }
     // GASpecificConfig()
-    let frame_samples = if r.read(1)? == 1 { 960 } else { 1024 }; // frameLengthFlag
+    let core_frame_samples = if r.read(1)? == 1 { 960 } else { 1024 }; // frameLengthFlag
     if r.read(1)? == 1 {
         // dependsOnCoreCoder
         r.read(14)?; // coreCoderDelay
@@ -274,13 +322,65 @@ fn parse(bytes: &[u8]) -> Result<Parsed, ConfigError> {
     };
     // AAC LC has no layerNr, of types 6 and 20, and no epConfig, of the
     // error resilient types.
-    extensions(&mut r)?;
+    let extension = match extensions(&mut r, extension.is_some())? {
+        Some(backward_compatible) => Some(backward_compatible),
+        None => extension,
+    };
+    let Some(Extension { sample_rate, ps }) = extension else {
+        return Ok(Parsed {
+            sample_rate: core_rate,
+            channels,
+            frame_samples: core_frame_samples,
+            ncc,
+        });
+    };
+    // Spec reading: SBR's output is at twice the core's sampling
+    // frequency, or at the core's where SBR is downsampled, which clause
+    // 1.6.5.4 runs "if the extensionSamplingFrequency is the same as the
+    // samplingFrequency"; a frame then decodes to twice the core's
+    // samples, or as many.
+    let frame_samples = if sample_rate == core_rate {
+        core_frame_samples
+    } else if Some(sample_rate) == core_rate.checked_mul(2) {
+        2 * core_frame_samples
+    } else {
+        return Err(ConfigError::Syntax);
+    };
+    // Parametric stereo makes two channels of a single channel element
+    // (clause 1.6.6.2): of channelConfiguration 1.
+    if ps && channel_configuration != 1 {
+        return Err(ConfigError::ParametricStereo);
+    }
     Ok(Parsed {
         sample_rate,
-        channels,
+        channels: if ps { 2 } else { channels },
         frame_samples,
         ncc,
     })
+}
+
+/// What SBR signalled explicitly gives: its output's sampling frequency,
+/// and whether PS makes two channels of one.
+struct Extension {
+    sample_rate: u32,
+    ps: bool,
+}
+
+/// Reads `samplingFrequencyIndex` and, after the escape, `samplingFrequency`,
+/// or their `extension` versions, which follow the same syntax.
+fn sampling_frequency(r: &mut BitReader) -> Result<u32, ConfigError> {
+    let index = r.read(4)?;
+    let sample_rate = match index {
+        0xf => r.read(24)?,
+        0xd | 0xe => return Err(ConfigError::Syntax),
+        index => SAMPLING_FREQUENCIES[index as usize],
+    };
+    // Spec reading: a frequency of 0, which the standard does not forbid,
+    // is no rate a track's timescale can be.
+    if sample_rate == 0 {
+        return Err(ConfigError::Syntax);
+    }
+    Ok(sample_rate)
 }
 
 /// `GetAudioObjectType()` (ISO/IEC 14496-3, Table 1.20).
@@ -377,35 +477,48 @@ fn program_config_element(r: &mut BitReader) -> Result<(u16, u32), ConfigError> 
 
 /// Reads the extensions that may follow AAC LC's configuration in an
 /// `AudioSpecificConfig()` (ISO/IEC 14496-3, Table 1.19), each after its
-/// `extensionIdentifier`, and refuses any that signals a tool present.
+/// `extensionIdentifier`: gives SBR, and PS, where signalled present in a
+/// way backward compatible (signalling 2.B), and refuses any other tool
+/// signalled present. Where SBR was signalled `hierarchically`, its
+/// identifier is passed over, as the syntax reads nothing after it.
 ///
 /// The syntax reads an identifier only where at least 11 bits are left,
 /// `bits_to_decode()`, the bits of the configuration not yet read, whose
 /// length the file conveys; bits that follow without an identifier it
 /// knows are not read, as by the syntax.
-fn extensions(r: &mut BitReader) -> Result<(), ConfigError> {
+fn extensions(r: &mut BitReader, hierarchically: bool) -> Result<Option<Extension>, ConfigError> {
     let mut identifier = None;
+    let mut extension = None;
     if r.left() >= 11 {
         identifier = Some(r.read(11)?);
     }
     if identifier == Some(0x2b7) {
         identifier = None;
-        // extensionAudioObjectType is 0 here, as audioObjectType was
-        // neither 5 nor 29.
-        if r.left() >= 5 {
+        // extensionAudioObjectType is 5 where SBR was signalled
+        // hierarchically, and the syntax reads no other.
+        if !hierarchically && r.left() >= 5 {
             match audio_object_type(r)? {
-                5 => {
+                SBR => {
                     // sbrPresentFlag: of 1, the stream is HE-AAC.
                     if r.read(1)? == 1 {
-                        return Err(ConfigError::Extension);
+                        extension = Some(Extension {
+                            sample_rate: sampling_frequency(r)?,
+                            ps: false,
+                        });
                     }
                     if r.left() >= 12 {
                         identifier = Some(r.read(11)?);
                         if identifier == Some(0x548) {
                             identifier = None;
+                            // psPresentFlag
                             if r.read(1)? == 1 {
-                                // psPresentFlag
-                                return Err(ConfigError::Extension);
+                                match &mut extension {
+                                    Some(extension) => extension.ps = true,
+                                    // Spec reading: PS extends SBR's
+                                    // output (clause 1.6.6.1), and is
+                                    // refused without it.
+                                    None => return Err(ConfigError::ParametricStereo),
+                                }
                             }
                         }
                     }
@@ -432,7 +545,7 @@ fn extensions(r: &mut BitReader) -> Result<(), ConfigError> {
             }
         }
     }
-    Ok(())
+    Ok(extension)
 }
 
 /// Reads bits most significant first, as the syntax's fields are.
@@ -627,29 +740,97 @@ mod tests {
         );
     }
 
+    /// The `AudioSpecificConfig()` of SBR, or PS where `ps`, signalled
+    /// hierarchically over AAC LC: from the core's `index` and
+    /// `configuration` to the output's `extension` index, then AAC LC's
+    /// type, up to its `extensionFlag`.
+    fn hierarchical(ps: bool, index: u32, configuration: u32, extension: u32) -> Bits {
+        Bits::default()
+            .put(if ps { 29 } else { 5 }, 5)
+            .put(index, 4)
+            .put(configuration, 4)
+            .put(extension, 4)
+            .put(2, 5)
+            .put(0, 3)
+    }
+
     #[test]
-    fn refuses_what_is_not_aac_lc_alone() {
+    fn reads_sbr_and_ps_signalled_either_way() {
+        let read = |bits: Bits| {
+            let config = Config::from_audio_specific_config(&bits.bytes(), Some(3587)).unwrap();
+            (
+                config.sample_rate(),
+                config.channels(),
+                config.frame_samples(),
+                config.stream.buffer_size,
+            )
+        };
+        // 24 to 48 kHz in stereo, and 22.05 to 44.1 kHz in mono with PS:
+        // as chelys writes them.
+        assert_eq!(
+            read(hierarchical(false, 6, 2, 3)),
+            (48_000, 2, 2048, 2 * 768)
+        );
+        assert_eq!(read(hierarchical(true, 7, 1, 4)), (44_100, 2, 2048, 768));
+        // Downsampled SBR: the output at the core's rate.
+        assert_eq!(read(hierarchical(false, 3, 1, 3)), (48_000, 1, 1024, 768));
+        // Backward compatible: sbrPresentFlag 1, and psPresentFlag 1.
+        let sbr = lc(6, 2).put(0x2b7, 11).put(5, 5).put(1, 1).put(3, 4);
+        assert_eq!(read(sbr), (48_000, 2, 2048, 2 * 768));
+        let ps = lc(7, 1)
+            .put(0x2b7, 11)
+            .put(5, 5)
+            .put(1, 1)
+            .put(4, 4)
+            .put(0x548, 11)
+            .put(1, 1);
+        assert_eq!(read(ps), (44_100, 2, 2048, 768));
+        // Frames of 960 lines.
+        let short = Bits::default()
+            .put(5, 5)
+            .put(6, 4)
+            .put(1, 4)
+            .put(3, 4)
+            .put(2, 5)
+            .put(0b100, 3);
+        assert_eq!(read(short), (48_000, 1, 1920, 768));
+        // The track's pre-roll: 1, or as set.
+        let config =
+            Config::from_audio_specific_config(&hierarchical(true, 7, 1, 4).bytes(), None).unwrap();
+        assert_eq!(config.track(None).roll_distance, Some(-1));
+        assert_eq!(
+            config.clone().pre_roll(11).track(None).roll_distance,
+            Some(-11)
+        );
+        assert_eq!(config.pre_roll(0).track(None).roll_distance, Some(-1));
+    }
+
+    #[test]
+    fn refuses_what_is_not_aac_lc_alone_or_with_sbr_and_ps() {
         let refused =
             |bits: Bits| Config::from_audio_specific_config(&bits.bytes(), None).unwrap_err();
-        // HE-AAC, signalled hierarchically: SBR (5) then AAC LC.
-        let he = Bits::default()
+        // SBR over another object type than AAC LC.
+        let over_main = Bits::default()
             .put(5, 5)
             .put(6, 4)
             .put(2, 4)
             .put(3, 4)
-            .put(2, 5);
-        assert_eq!(refused(he), ConfigError::ObjectType(5));
-        // Backward compatible SBR: 0x2b7, type 5 and sbrPresentFlag 1.
-        let sbr = lc(6, 2).put(0x2b7, 11).put(5, 5).put(1, 1).put(3, 4);
-        assert_eq!(refused(sbr), ConfigError::Extension);
-        // And PS after SBR signalled absent.
+            .put(1, 5);
+        assert_eq!(refused(over_main), ConfigError::ObjectType(1));
+        // SBR's output neither twice the core's rate nor the core's.
+        assert_eq!(refused(hierarchical(false, 6, 2, 4)), ConfigError::Syntax);
+        // PS over a pair, and PS without SBR.
+        assert_eq!(
+            refused(hierarchical(true, 7, 2, 4)),
+            ConfigError::ParametricStereo
+        );
         let ps = lc(3, 1)
             .put(0x2b7, 11)
             .put(5, 5)
             .put(0, 1)
             .put(0x548, 11)
             .put(1, 1);
-        assert_eq!(refused(ps), ConfigError::Extension);
+        assert_eq!(refused(ps), ConfigError::ParametricStereo);
         // MPEG Surround.
         let mps = lc(3, 2).put(0x76a, 11).put(1, 1).put(0, 8);
         assert_eq!(refused(mps), ConfigError::Extension);

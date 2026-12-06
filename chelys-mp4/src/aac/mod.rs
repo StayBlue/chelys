@@ -1,7 +1,8 @@
 // Copyright (c) 2026 StayBlue
 // SPDX-License-Identifier: MIT
 
-//! AAC-LC in MP4 files (ISO/IEC 14496-14): the raw frames of a stream as
+//! AAC in MP4 files (ISO/IEC 14496-14), AAC-LC alone or with SBR or SBR and
+//! PS, HE-AAC and HE-AAC v2: the raw frames of a stream as
 //! the samples of an `'mp4a'` track, which its `AudioSpecificConfig()`
 //! describes. The frames are either made by any encoder and given as they
 //! are, with their configuration ([`Config`]), to a
@@ -28,6 +29,17 @@ struct Stream {
     frame_samples: u32,
     buffer_size: u32,
     audio_specific_config: Vec<u8>,
+    /// The frames that a decoder decodes before a frame for the frame to
+    /// decode correctly: the track's pre-roll.
+    ///
+    /// Spec reading: where an enhancement such as SBR needs headers that
+    /// some packets carry, "the pre-roll indication should be large enough
+    /// to include enough information to enable the enhancements to be
+    /// operating correctly by the time the pre-roll is complete" (ISO/IEC
+    /// 14496-14, Annex A, informative): for chelys's HE-AAC, the frames to
+    /// the last SBR header and one before it (see `pre_roll` of
+    /// `chelys_aac::Encoder`).
+    pre_roll: u16,
 }
 
 impl Stream {
@@ -37,9 +49,9 @@ impl Stream {
     ///
     /// Spec reading: the objectTypeIndication is "Audio ISO/IEC 14496-3",
     /// 0x40, whose DecoderSpecificInfo is the AudioSpecificConfig() (ISO/IEC
-    /// 14496-3, clause 1.6.2.1), which names the stream AAC LC: with
-    /// perceptual noise substitution it is MPEG-4 AAC, and without it AAC LC
-    /// of either standard. That of ISO/IEC 13818-7's Low Complexity profile,
+    /// 14496-3, clause 1.6.2.1), which names the stream AAC LC, or SBR or PS
+    /// over it: with perceptual noise substitution, SBR or PS it is MPEG-4
+    /// AAC, and without them AAC LC of either standard. That of ISO/IEC 13818-7's Low Complexity profile,
     /// 0x67, would take an adif_header() as its DecoderSpecificInfo instead
     /// (ISO/IEC 14496-1, clause 6.2.6.7.2).
     ///
@@ -63,7 +75,7 @@ impl Stream {
             channels: self.channels,
             delay,
             default_duration: self.frame_samples,
-            roll_distance: Some(-1),
+            roll_distance: Some(-i16::try_from(self.pre_roll).unwrap_or(i16::MAX)),
         }
     }
 }

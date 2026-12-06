@@ -4,7 +4,7 @@
 //! Research audio encoders implemented from their specifications, one
 //! crate each, offered here as a module each behind a feature of the same
 //! name, the MP4 file format as `mp4`, which holds chelys's AAC, and
-//! FLAC, Opus, AAC-LC and ALAC packets from any encoder, and the Ogg format
+//! FLAC, Opus, AAC and ALAC packets from any encoder, and the Ogg format
 //! as `ogg`, which holds Opus packets from any encoder, and with `vorbis`
 //! too, chelys's Vorbis.
 //!

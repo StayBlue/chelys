@@ -7,18 +7,18 @@ use std::io::{self, Write};
 
 use chelys_aac::{Config, ConfigError, Finished, FrameSink, NonFiniteSample, Sample};
 
-use super::raw_encoder;
+use super::{edit_delay, raw_encoder};
 use crate::Unfinished;
 use crate::aac::Stream;
 use crate::bitrate::{avg_bitrate, max_bitrate};
 use crate::movie::AudioTrack;
 use crate::movie::progressive::write_file;
 
-/// Encodes PCM as AAC-LC, as [`chelys_aac::Encoder`] does, into an MP4
+/// Encodes PCM as AAC, as [`chelys_aac::Encoder`] does, into an MP4
 /// file, which [`finish`](Self::finish) writes whole.
 ///
 /// The file gives a player the input's exact length and place: its edit
-/// list leaves out the [`DELAY`](chelys_aac::DELAY) samples that a
+/// list leaves out the [delay](chelys_aac::Encoder::delay) that a
 /// decoder's output starts with, and the [`Finished::padding`] it ends
 /// with, as an ADTS stream cannot.
 ///
@@ -141,6 +141,7 @@ impl Encoder {
             mut frames,
         } = self;
         let stream = Stream::of(&encoder);
+        let delay = edit_delay(&encoder);
         let finished = encoder.finish(&mut frames);
         // Spec reading: avgBitrate "shall be set to zero" "For streams with
         // variable bitrate". A stream coded at a constant rate, the bit
@@ -153,7 +154,7 @@ impl Encoder {
         let track = stream.track(
             max_bitrate(&frames.sizes, frame_samples, sample_rate),
             if constant_rate { avg_bitrate } else { 0 },
-            Some(chelys_aac::DELAY as u32),
+            Some(delay),
         );
         let durations = vec![frame_samples; frames.sizes.len()];
         Encoded {
