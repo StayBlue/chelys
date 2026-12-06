@@ -44,21 +44,9 @@ pub fn energies(x: &[[Complex; 64]], grid: &Grid, bands: &BandTables) -> Vec<Vec
     band_sums(grid, bands, |i, k| x[i][k].norm_sqr())
 }
 
-/// The energies of each band of each envelope of a coupled pair (4.B.18.4):
-/// the mean of the channels' energies, and the ratio of the left's to the
-/// right's.
-pub fn coupled_energies(
-    left: &[[Complex; 64]],
-    right: &[[Complex; 64]],
-    grid: &Grid,
-    bands: &BandTables,
-) -> [Vec<Vec<f64>>; 2] {
-    couple(&energies(left, grid, bands), &energies(right, grid, bands))
-}
-
-/// The energies of a coupled pair, as [`coupled_energies`] gives them,
-/// from each channel's: the mean, and the ratio of the left's to the
-/// right's.
+/// The energies of each band of each envelope of a coupled pair, from each
+/// channel's at the decoder's scale (4.B.18.4): the mean, and the ratio of
+/// the left's to the right's.
 pub fn couple(l: &[Vec<f64>], r: &[Vec<f64>]) -> [Vec<Vec<f64>>; 2] {
     let mean = (l.iter().zip(r))
         .map(|(l, r)| l.iter().zip(r).map(|(l, r)| (l + r) / 2.0).collect())
@@ -78,7 +66,8 @@ pub fn couple(l: &[Vec<f64>], r: &[Vec<f64>]) -> [Vec<Vec<f64>>; 2] {
     [mean, ratio]
 }
 
-/// An energy far below 64, the least an envelope quantizes above zero.
+/// An energy far below 64, at the decoder's scale, the least an envelope
+/// quantizes above zero.
 const TINY: f64 = 1e-6;
 
 /// For each envelope of `grid` and each of its bands, the mean of `value`

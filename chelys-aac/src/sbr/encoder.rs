@@ -479,6 +479,25 @@ fn decoder_scale(e: f64) -> f64 {
     e * crate::filterbank::PCM_SCALE * crate::filterbank::PCM_SCALE
 }
 
+/// The quantized level and balance of each band of each envelope of a
+/// coupled pair, from the energies of its channels `left` and `right`,
+/// coupled at the decoder's scale.
+fn coupled_values(left: &[Vec<f64>], right: &[Vec<f64>], amp_res: bool) -> [Vec<Vec<i32>>; 2] {
+    let scaled = |e: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        (e.iter())
+            .map(|e| e.iter().map(|&e| decoder_scale(e)).collect())
+            .collect()
+    };
+    let [mean, ratio] = couple(&scaled(left), &scaled(right));
+    let level = (mean.iter())
+        .map(|e| e.iter().map(|&e| quantize_level(e, amp_res)).collect())
+        .collect();
+    let balance = (ratio.iter())
+        .map(|e| e.iter().map(|&r| quantize_balance(r, amp_res)).collect())
+        .collect();
+    [level, balance]
+}
+
 /// The coded values of a channel, delta coded from what `channel`'s
 /// decoder holds, where `continues` lets them be.
 #[allow(clippy::too_many_arguments)]
@@ -730,17 +749,7 @@ fn pair(
         let modes = noise::inverse_filtering(&analyses, &states, bands);
         let (el, ql, hl) = estimate(&channels[0], &analyses[0], left, &modes, grid, bands, flat);
         let (er, qr, hr) = estimate(&channels[1], &analyses[1], right, &modes, grid, bands, flat);
-        let [mean, ratio] = couple(&el, &er);
-        let level: Vec<Vec<i32>> = (mean.iter())
-            .map(|e| {
-                e.iter()
-                    .map(|&e| quantize_level(decoder_scale(e), amp_res))
-                    .collect()
-            })
-            .collect();
-        let balance: Vec<Vec<i32>> = (ratio.iter())
-            .map(|e| e.iter().map(|&r| quantize_balance(r, amp_res)).collect())
-            .collect();
+        let [level, balance] = coupled_values(&el, &er, amp_res);
         let noise_level: Vec<Vec<i32>> = (ql.iter().zip(&qr))
             .map(|(l, r)| {
                 l.iter()
@@ -912,5 +921,29 @@ mod tests {
         assert!(others.iter().all(|&i| e[0][i] == 1.0));
         // With Q = 1, the band of 4 gets (1 + 4 + 3) / 2 of 4: boost enough.
         assert_eq!(raised(1.0)[0][four], 1.0);
+    }
+
+    /// A band only in the left channel of a coupled pair is panned fully
+    /// left, however quiet, down to the least energy its level sends: the
+    /// epsilon of the ratio does not pull it to the middle.
+    #[test]
+    fn a_quiet_band_in_one_channel_is_panned_to_it() {
+        // Energies at the encoder's scale whose levels are 1, 6 and 13
+        // steps of 1.5 dB above the least sent.
+        let least = 64.0 / decoder_scale(1.0);
+        let left = vec![vec![
+            2.0 * 1.6 * least,
+            2.0 * 8.0 * least,
+            2.0 * 90.0 * least,
+        ]];
+        let right = vec![vec![0.0; 3]];
+        for amp_res in [false, true] {
+            let [level, balance] = coupled_values(&left, &right, amp_res);
+            assert!(level[0].iter().all(|&e| e > 0), "{level:?}");
+            let full = 2 * crate::sbr::envelope::pan_offset(amp_res);
+            assert!(balance[0].iter().all(|&b| b == full), "{balance:?}");
+            let [_, balance] = coupled_values(&right, &left, amp_res);
+            assert!(balance[0].iter().all(|&b| b == 0), "{balance:?}");
+        }
     }
 }
