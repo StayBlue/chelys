@@ -25,6 +25,8 @@
 //! difference as it would be without it; the scalefactor given for the
 //! band is not used.
 
+use std::ops::RangeInclusive;
+
 use chelys_core::__private::bitstream::BitWriter;
 
 use super::codebooks::{Codeword, SCALEFACTOR_CODEWORDS};
@@ -63,9 +65,19 @@ const NOISE_PCM_BITS: u32 = 9;
 /// 14496-3, clause 4.6.13.3).
 const NOISE_PCM_START: i32 = -NOISE_OFFSET - 256;
 
-/// The least noise energy that can be sent first, that of `global_gain`
-/// 0: no `global_gain` reaches one below it.
-pub const LEAST_NOISE_ENERGY: i32 = NOISE_PCM_START;
+/// The noise energies that can be sent first whatever `global_gain` is,
+/// from that of `global_gain` 255 at the least to that of `global_gain` 0
+/// at the most: -91 to 165, steps of 1.5 dB.
+///
+/// The first noise energy is sent within 9 bits of `global_gain -
+/// NOISE_OFFSET - 256` (ISO/IEC 14496-3, clause 4.6.13.3), and
+/// `global_gain` is the first scalefactor where a band sends lines (clause
+/// 11.3.2 of ISO/IEC 13818-7), which the loops choose for those lines,
+/// not for the noise. A first energy outside this range could be sent
+/// only at some `global_gain`s, and kept from the others, the scalefactors
+/// that a loud band's lines need.
+pub const FIRST_NOISE_ENERGIES: RangeInclusive<i32> =
+    u8::MAX as i32 + NOISE_PCM_START..=NOISE_PCM_START + (1 << NOISE_PCM_BITS) - 1;
 
 /// The `global_gain` of a channel that sends no scalefactor, whose first
 /// noise energy sent is `energy`: the one that sends it in the middle of

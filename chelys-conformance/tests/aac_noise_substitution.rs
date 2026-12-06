@@ -323,3 +323,73 @@ fn faad_alone_shares_a_pairs_noise_where_ms_used_is_set() {
         }
     }
 }
+
+/// A burst of a 1 kHz tone at 0.8, raised-sine shaped over 200 samples,
+/// in faint noise at `floor`: in a frame of short windows, the noise of
+/// the windows around the burst can be faint enough that only a
+/// `global_gain` near 0 sends its energy first.
+fn burst_in_faint_noise(len: usize, floor: f64, at: usize) -> Vec<f64> {
+    let faint = noise(len, 9);
+    (0..len)
+        .map(|t| {
+            let burst = if (at..at + 200).contains(&t) {
+                let shape = (std::f64::consts::PI * (t - at) as f64 / 200.0).sin();
+                0.8 * shape * (TAU * 1000.0 * t as f64 / f64::from(SAMPLE_RATE)).sin()
+            } else {
+                0.0
+            };
+            burst + 4.0 * floor * faint[t]
+        })
+        .collect()
+}
+
+/// The largest magnitude of `samples`.
+fn peak(samples: &[f64]) -> f64 {
+    samples.iter().fold(0.0, |peak, x| peak.max(x.abs()))
+}
+
+/// A loud burst in noise too faint to matter, coded in short windows with
+/// perceptual noise substitution, decodes in ffmpeg and FAAD2 with its
+/// peak in place, at every rate control, in mono and in stereo: the faint
+/// noise is not substituted where its energy would hold `global_gain`
+/// down below the burst's scalefactors.
+#[test]
+fn ffmpeg_and_faad_decode_a_burst_in_faint_noise() {
+    let len = 12 * 2048;
+    let constant = |bits_per_second| Rate::Constant { bits_per_second };
+    let variable = |noise_offset_db| Rate::Variable { noise_offset_db };
+    let mean = Rate::Mean {
+        bits_per_second: 48_000,
+    };
+    let rates = [
+        (1, constant(48_000)),
+        (2, constant(96_000)),
+        (1, mean),
+        (1, variable(6.0)),
+        (1, variable(10.0)),
+    ];
+    for floor in [1e-25, 1e-28, 1e-31] {
+        let input = burst_in_faint_noise(len, floor, 4950);
+        for (channels, rate) in rates {
+            let config = Config::new(SAMPLE_RATE, channels, rate).noise_substitution(true);
+            let mut encoder = Encoder::new(config).unwrap();
+            let mut stream = Vec::new();
+            let mut out = |frame: &[u8]| stream.extend_from_slice(frame);
+            let planar = vec![&input[..]; channels];
+            encoder.encode_planar(&planar, &mut out).unwrap();
+            encoder.finish(&mut out);
+            for (name, decode) in decoders() {
+                let decoded = decode(&stream);
+                assert_eq!(decoded.diagnostics, "", "{name}");
+                for c in 0..channels {
+                    let peak = peak(&channel(&decoded, channels, c));
+                    let level = 20.0 * (peak / 0.8).log10();
+                    assert!(
+                        level.abs() < 1.0,
+                        "{name}, floor {floor:e}, {rate:?}, channel {c}: the burst {level:.2} dB off"
+                    );
+                }
+            }
+        }
+    }
+}

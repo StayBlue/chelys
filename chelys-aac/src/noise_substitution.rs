@@ -15,7 +15,7 @@
 
 use crate::channel::FRAME_LINES;
 use crate::noiseless::codebooks::Codebook;
-use crate::noiseless::scalefactors::LEAST_NOISE_ENERGY;
+use crate::noiseless::scalefactors::FIRST_NOISE_ENERGIES;
 use crate::noiseless::sections::PseudoBands;
 use crate::psychoacoustic::Analysis;
 use crate::sampling_frequency::SamplingFrequency;
@@ -283,9 +283,14 @@ fn band_energy(bands: GroupBands, lines: &[f64], sfb: usize) -> Option<i16> {
 /// scalefactor codebook codes from -60 to 60, 90 dB either way, which do
 /// not reach every energy. A band whose energy lies beyond the reach of the
 /// band substituted before it is not substituted, and keeps its lines. Nor
-/// is one whose energy lies below [`LEAST_NOISE_ENERGY`], which no
-/// `global_gain` reaches, some 520 dB below a full-scale sine: such lines,
-/// as a resampler leaves in silence, quantize to zero.
+/// is one whose energy lies outside [`FIRST_NOISE_ENERGIES`], which not
+/// every `global_gain` sends first: lines below them, some 290 dB below a
+/// full-scale sine and 165 dB below the noise of rounding to 16 bits, as a
+/// resampler leaves in silence, quantize to zero; only samples near 65536
+/// times full scale reach above them. Substituted, such a band could
+/// keep the loops from the `global_gain` that the channel's loudest lines
+/// need, as in a frame of short windows whose burst lies beside windows of
+/// such faint noise, and leave them unsent.
 pub fn reachable(
     windows: Windows,
     sampling_frequency: SamplingFrequency,
@@ -300,7 +305,7 @@ pub fn reachable(
             let Some(index) = band_energy(bands, lines, sfb).map(i32::from) else {
                 continue;
             };
-            if index < LEAST_NOISE_ENERGY {
+            if !FIRST_NOISE_ENERGIES.contains(&index) {
                 continue;
             }
             if last.is_some_and(|last| (index - last).abs() > MAX_DIFFERENCE) {
@@ -343,9 +348,9 @@ pub fn substitute(
 /// where the channel drops them.
 ///
 /// Spec gap: an energy beyond the reach of the one before it is brought
-/// within it, the nearest it can be sent, as is one below
-/// [`LEAST_NOISE_ENERGY`]; a band without energy is given that of the band
-/// before it, or, the first, the least within reach of the next.
+/// within it, the nearest it can be sent, as is one outside
+/// [`FIRST_NOISE_ENERGIES`]; a band without energy is given that of the
+/// band before it, or, the first, the least within reach of the next.
 pub fn measure(
     windows: Windows,
     sampling_frequency: SamplingFrequency,
@@ -359,10 +364,12 @@ pub fn measure(
             measured.push((g, sfb, band_energy(bands, lines, sfb).map(i32::from)));
         }
     }
+    let sendable =
+        |index: i32| index.clamp(*FIRST_NOISE_ENERGIES.start(), *FIRST_NOISE_ENERGIES.end());
     let first = measured.iter().find_map(|&(_, _, index)| index);
-    let mut last = first.map_or(0, |first| first.max(LEAST_NOISE_ENERGY) - MAX_DIFFERENCE);
+    let mut last = first.map_or(0, |first| sendable(first) - MAX_DIFFERENCE);
     for (g, sfb, index) in measured {
-        let index = index.unwrap_or(last).max(LEAST_NOISE_ENERGY);
+        let index = sendable(index.unwrap_or(last));
         let index = index.clamp(last - MAX_DIFFERENCE, last + MAX_DIFFERENCE);
         noise.energies[g][sfb] = index as i16;
         last = index;
@@ -502,6 +509,33 @@ mod tests {
         let noise = substitute(windows, fs, &set, &mut spectrum);
         assert!(noise.is_noise(0, 40) && !noise.is_noise(0, 41) && noise.is_noise(0, 42));
         assert!(spectrum[band(41)].iter().all(|&x| x == 1.0e5));
+    }
+
+    /// A band whose energy not every `global_gain` sends first keeps its
+    /// lines, and the bands after it are substituted from the one before.
+    #[test]
+    fn a_band_too_faint_for_every_global_gain_keeps_its_lines() {
+        let fs = SamplingFrequency::Hz48000;
+        let windows = Windows::LONG_SINE;
+        let offsets = swb_offsets(fs, Transform::Long);
+        let band = |sfb: usize| usize::from(offsets[sfb])..usize::from(offsets[sfb + 1]);
+        let mut spectrum = [0.0; FRAME_LINES];
+        // Band 40 at noise energy -100, band 41 at the least that every
+        // global_gain sends first, band 42 a step of 3 dB below it.
+        let lines = |sfb: usize, index: i32| {
+            let width = band(sfb).len() as f64;
+            (2f64.powf(0.5 * f64::from(index)) / width).sqrt()
+        };
+        let least = *FIRST_NOISE_ENERGIES.start();
+        spectrum[band(40)].fill(lines(40, -100));
+        spectrum[band(41)].fill(lines(41, least));
+        spectrum[band(42)].fill(lines(42, least - 2));
+        let mut set = [0; SHORT_WINDOWS];
+        set[0] = (1 << 40) | (1 << 41) | (1 << 42);
+        let noise = substitute(windows, fs, &set, &mut spectrum);
+        assert!(!noise.is_noise(0, 40) && noise.is_noise(0, 41) && !noise.is_noise(0, 42));
+        assert_eq!(i32::from(noise.energies[0][41]), least);
+        assert!(spectrum[band(40)].iter().all(|&x| x == lines(40, -100)));
     }
 
     #[test]
