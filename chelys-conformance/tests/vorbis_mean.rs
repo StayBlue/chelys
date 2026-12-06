@@ -153,9 +153,9 @@ fn ffprobe_reads_the_nominal_bitrate_of_a_mean_rate() {
 /// after it, at a mean and a constant rate: the first long block, which
 /// holds the onset of the input's start, as it is never short, takes many
 /// times the bits of those after it, but the steering does not learn from
-/// them. A chord with a little noise, at full scale from the first sample,
-/// decodes over its first half second as near the input as over the next
-/// two seconds, within 3 dB.
+/// them. A chord with a little noise, with no silence before it, decodes
+/// over its first half second as near the input as over the next two
+/// seconds, within 3 dB.
 #[test]
 fn the_start_of_a_stream_is_coded_as_what_follows() {
     let (sample_rate, channels) = (44_100, 2);
