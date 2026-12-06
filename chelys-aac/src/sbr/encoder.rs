@@ -14,8 +14,8 @@ use super::bitstream::{
     ChannelData, ElementData, Grid, Header, RATE, TIME_SLOTS, write_extension_data,
 };
 use super::envelope::{
-    self, DeltaCoding, couple, energies, quantize_balance, quantize_level, quantize_noise,
-    quantize_noise_balance, quantize_noise_level, time_reference,
+    self, DeltaCoding, couple, energies, quantize_balance, quantize_level, quantize_mean,
+    quantize_noise, quantize_noise_balance, quantize_noise_level, time_reference,
 };
 use super::frequency::{BandParameters, BandTables};
 use super::noise::{self, ChannelAnalysis, InverseFiltering, LEAD, WINDOW};
@@ -510,7 +510,7 @@ fn coupled_values(left: &[Vec<f64>], right: &[Vec<f64>], amp_res: bool) -> [Vec<
     };
     let [mean, ratio] = couple(&scaled(left), &scaled(right));
     let level = (mean.iter())
-        .map(|e| e.iter().map(|&e| quantize_level(e, amp_res)).collect())
+        .map(|e| e.iter().map(|&e| quantize_mean(e, amp_res)).collect())
         .collect();
     let balance = (ratio.iter())
         .map(|e| e.iter().map(|&r| quantize_balance(r, amp_res)).collect())

@@ -14,7 +14,9 @@ use chelys_aac::internals::channel_configuration::ChannelConfiguration;
 use chelys_aac::internals::rate::Control;
 use chelys_aac::internals::raw_data_block::decoder::{adts_frame, raw_data_block};
 use chelys_aac::internals::sampling_frequency::SamplingFrequency;
-use chelys_aac::internals::sbr::bitstream::Header;
+use chelys_aac::internals::sbr::bitstream::{ElementData, Header};
+use chelys_aac::internals::sbr::decoder::{extension_payload, values};
+use chelys_aac::internals::sbr::envelope::time_reference;
 use chelys_aac::internals::sbr::frequency::{BandParameters, BandTables};
 use chelys_aac::internals::sbr::stream::{DELAY, SbrStreamEncoder, default_header};
 use chelys_aac::internals::{FRAME_SAMPLES, StreamConfig};
@@ -699,6 +701,116 @@ fn ffmpeg_and_faad_decode_a_tone_over_a_silent_core_at_its_level() {
             }
         }
     }
+}
+
+/// The largest exponents `x` of the energies `64 * 2^x` that the
+/// envelopes of `stream`, of `channels` at `fs` coded with `header` and
+/// `bands`, dequantize to (4.6.18.3.5): of channels coded alone, `E / a`,
+/// and of coupled pairs, `E_0 / a + 1`.
+fn exponents(
+    stream: &[u8],
+    fs: u32,
+    channels: usize,
+    header: Header,
+    bands: &BandTables,
+) -> [f64; 2] {
+    let mut most = [f64::NEG_INFINITY; 2];
+    let mut held: Vec<Option<(Vec<i32>, bool)>> = vec![None; channels];
+    for frame in frames(stream) {
+        let block = raw_data_block(adts_frame(frame).raw_data_block, core(fs));
+        let fill = &block.fills[0];
+        let (read, _, _) = extension_payload(
+            &fill.payload,
+            fill.payload.len(),
+            channels == 2,
+            fs,
+            Some(&header),
+        );
+        if read.header.is_some() {
+            held = vec![None; channels];
+        }
+        let (grids, data, coupled) = match &read.data {
+            ElementData::Single(g, c) => (vec![g], vec![c], false),
+            ElementData::Coupled(g, [c0, c1]) => (vec![g, g], vec![c0, c1], true),
+            ElementData::Independent([g0, g1], [c0, c1]) => (vec![g0, g1], vec![c0, c1], false),
+        };
+        for (ch, (grid, c)) in grids.iter().zip(data).enumerate() {
+            let delta = if coupled && ch == 1 { 2 } else { 1 };
+            let previous = (held[ch].clone())
+                .map(|(v, high)| time_reference(&v, high, grid.freq_res(0), bands));
+            let envelopes = values(&c.envelopes, &c.df_env, delta, previous, |p, l| {
+                time_reference(p, grid.freq_res(l - 1), grid.freq_res(l), bands)
+            });
+            let last = envelopes.len() - 1;
+            held[ch] = Some((envelopes[last].clone(), grid.freq_res(last)));
+            if coupled && ch == 1 {
+                continue;
+            }
+            let a = if header.amp_res && !grid.forces_fine_steps() {
+                1.0
+            } else {
+                2.0
+            };
+            for &e in envelopes.iter().flatten() {
+                let x = f64::from(e) / a + if coupled { 1.0 } else { 0.0 };
+                let kind = usize::from(coupled);
+                most[kind] = most[kind].max(x);
+            }
+        }
+    }
+    most
+}
+
+/// Noise at 65536 times full scale, the loudest input the encoder takes,
+/// in bursts, mono and stereo, alike in both channels or in one only, at
+/// steps of 1.5 and 3.0 dB, decodes in ffmpeg and FAAD2 without
+/// diagnostics: its envelopes are sent at an exponent of 60 at the most,
+/// which they reach, alone and coupled.
+#[test]
+fn ffmpeg_and_faad_decode_envelopes_of_the_loudest_input() {
+    let fs = 44_100;
+    let (header, bands) = header(fs, 0.12 * f64::from(fs));
+    let len = fs as usize;
+    let white = noise(len, 3);
+    let period = fs as usize / 5;
+    let loud: Vec<f64> = (white.iter().enumerate())
+        .map(|(t, x)| 65536.0 * x * if t % period < period / 4 { 1.0 } else { 0.5 })
+        .collect();
+    let silent = vec![0.0; len];
+    let mut reached = [false; 2];
+    for amp_res in [false, true] {
+        let header = Header { amp_res, ..header };
+        for input in [
+            vec![loud.clone()],
+            vec![loud.clone(), loud.clone()],
+            vec![loud.clone(), silent.clone()],
+        ] {
+            let bits_per_second = 32_000 * input.len() as u32;
+            let stream = encode(&input, fs, bits_per_second, header);
+            let most = exponents(&stream, fs, input.len(), header, &bands);
+            for (kind, x) in most.into_iter().enumerate() {
+                assert!(
+                    x <= 60.0,
+                    "amp_res {amp_res}, {} channels: {most:?}",
+                    input.len()
+                );
+                reached[kind] |= x == 60.0;
+            }
+            for (name, decode) in [
+                ("ffmpeg", ffmpeg_decode as fn(&[u8]) -> _),
+                ("faad", faad_decode),
+            ] {
+                let (decoded, _, _) = decode(&stream);
+                assert_eq!(
+                    decoded.diagnostics,
+                    "",
+                    "{name}, amp_res {amp_res}, {} channels",
+                    input.len()
+                );
+            }
+        }
+    }
+    assert_eq!(reached, [true; 2]);
 }
 
 /// A loud burst of a tone in the core's band, after faint noise or a tail

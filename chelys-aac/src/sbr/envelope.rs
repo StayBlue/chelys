@@ -102,13 +102,37 @@ fn int(x: f64) -> i32 {
     x.trunc() as i32
 }
 
-/// `E_Q` of an energy of a single channel, of a pair's channel without
-/// coupling, or of a coupled pair's mean (4.B.18.6):
-/// `INT(a * max(log2(E / 64), 0) + 0.5)`, within the start value's range.
+/// `E_Q` of an energy of a single channel or of a pair's channel without
+/// coupling (4.B.18.6): `INT(a * max(log2(E / 64), 0) + 0.5)`, at most
+/// [`MOST_EXPONENT`] times `a`.
 pub fn quantize_level(energy: f64, amp_res: bool) -> i32 {
-    let max = if amp_res { 63 } else { 127 };
-    int(steps(amp_res) * (energy / 64.0).log2().max(0.0) + 0.5).min(max)
+    quantize_up_to(energy, amp_res, MOST_EXPONENT)
 }
+
+/// `E_Q` of a coupled pair's mean energy, as [`quantize_level`] gives it,
+/// but at most [`MOST_EXPONENT`] less 1 times `a`: the dequantization of
+/// a coupled pair raises it by a factor of 2 (4.6.18.3.5).
+pub fn quantize_mean(energy: f64, amp_res: bool) -> i32 {
+    quantize_up_to(energy, amp_res, MOST_EXPONENT - 1)
+}
+
+fn quantize_up_to(energy: f64, amp_res: bool, exponent: i32) -> i32 {
+    let a = steps(amp_res);
+    int(a * (energy / 64.0).log2().max(0.0) + 0.5).min(exponent * a as i32)
+}
+
+/// The largest exponent `x` of the energies `64 * 2^x` that the
+/// envelopes sent dequantize to (4.6.18.3.5): `E / a` of a channel coded
+/// alone, and `E_0 / a + 1` of a coupled pair, before its balance divides
+/// it.
+///
+/// Spec gap: the standard bounds an envelope's values only by the bits of
+/// its start value, 7 at steps of 1.5 dB and 6 at 3.0 dB, and the range of
+/// the Huffman tables of its deltas (4.6.18.3.6), which allow exponents up
+/// to 63.5. An exponent of 60 is some 90 dB above what full-scale white
+/// noise gives a band, which only samples tens of thousands of times full
+/// scale reach; an energy above it is sent at it.
+pub const MOST_EXPONENT: i32 = 60;
 
 /// `E_Q` of the second channel of a coupled pair, of a ratio of energies
 /// (4.B.18.6), an even number within `[0, 2 * panOffset]`.
@@ -364,6 +388,14 @@ mod tests {
             let energy = dequantize_level(e, false);
             assert_eq!(quantize_level(energy * 1.01, false), e);
         }
+        // At most an exponent of 60, and of 59 for a coupled pair's mean,
+        // which the decoder doubles.
+        let loud = 64.0 * 2f64.powi(70);
+        assert_eq!(quantize_level(loud, false), 120);
+        assert_eq!(quantize_level(loud, true), 60);
+        assert_eq!(quantize_mean(loud, false), 118);
+        assert_eq!(quantize_mean(loud, true), 59);
+        assert_eq!(quantize_mean(64.0 * 32.0, false), 10);
     }
 
     #[test]
