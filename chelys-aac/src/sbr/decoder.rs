@@ -14,6 +14,8 @@ use super::tables::{
     T_NOISE_BAL_3_0DB,
 };
 use crate::noiseless::decoder::BitReader;
+use crate::ps::bitstream::{Config, EXTENSION_ID_PS, PsData};
+use crate::ps::decoder::ps_data;
 
 /// Reads a codeword of `table` bit by bit, and gives its value.
 fn huffman(r: &mut BitReader, table: &HuffmanTable) -> i32 {
@@ -197,6 +199,23 @@ pub fn data(
     bands: &BandTables,
     header_amp_res: bool,
 ) -> ElementData {
+    let (data, ps) = data_with_ps(r, pair, bands, header_amp_res, None);
+    assert!(ps.is_none(), "no ps_data()");
+    data
+}
+
+/// Reads the `sbr_data()` of an element as [`data`] does, and the
+/// `ps_data()` its extended data carries, if any, with the PS
+/// configuration `ps_previous` in force where it has no PS header; checks
+/// that the extension is of `EXTENSION_ID_PS` only, its `bs_fill_bits`
+/// zero.
+pub fn data_with_ps(
+    r: &mut BitReader,
+    pair: bool,
+    bands: &BandTables,
+    header_amp_res: bool,
+    ps_previous: Option<Config>,
+) -> (ElementData, Option<PsData>) {
     assert_eq!(r.read(1), 0, "bs_data_extra");
     let data = if !pair {
         let g = grid(r);
@@ -292,8 +311,25 @@ pub fn data(
             ],
         )
     };
-    assert_eq!(r.read(1), 0, "bs_extended_data");
-    data
+    if r.read(1) == 0 {
+        return (data, None); // bs_extended_data
+    }
+    let mut cnt = r.read(4) as usize;
+    if cnt == 15 {
+        cnt += r.read(8) as usize;
+    }
+    let end = r.position() + 8 * cnt;
+    let mut ps = None;
+    while end - r.position() > 7 {
+        assert_eq!(r.read(2), EXTENSION_ID_PS, "bs_extension_id");
+        assert!(ps.is_none(), "one ps_data()");
+        ps = Some(ps_data(r, ps_previous));
+        assert!(r.position() <= end, "ps_data() past its extension");
+    }
+    while r.position() < end {
+        assert_eq!(r.read(1), 0, "bs_fill_bits");
+    }
+    (data, ps)
 }
 
 /// An `sbr_extension_data()` as read: its header, if it has one, and its
@@ -302,6 +338,7 @@ pub fn data(
 pub struct ExtensionData {
     pub header: Option<Header>,
     pub data: ElementData,
+    pub ps: Option<PsData>,
 }
 
 /// Reads the `extension_payload()` of `cnt` bytes at the start of
@@ -316,6 +353,20 @@ pub fn extension_payload(
     fs_sbr: u32,
     previous: Option<&Header>,
 ) -> (ExtensionData, Header, BandTables) {
+    extension_payload_with_ps(payload, cnt, pair, fs_sbr, previous, None)
+}
+
+/// Reads an `extension_payload()` as [`extension_payload`] does, with the
+/// PS configuration `ps_previous` in force for a `ps_data()` without a PS
+/// header.
+pub fn extension_payload_with_ps(
+    payload: &[u8],
+    cnt: usize,
+    pair: bool,
+    fs_sbr: u32,
+    previous: Option<&Header>,
+    ps_previous: Option<Config>,
+) -> (ExtensionData, Header, BandTables) {
     let mut r = BitReader::new(payload);
     assert_eq!(r.read(4), 0b1101, "EXT_SBR_DATA");
     let header = (r.read(1) == 1).then(|| header(&mut r));
@@ -324,7 +375,7 @@ pub fn extension_payload(
         .or(previous)
         .expect("a header before the data");
     let bands = BandTables::new(fs_sbr, current.bands).expect("tables of the header");
-    let data = data(&mut r, pair, &bands, current.amp_res);
+    let (data, ps) = data_with_ps(&mut r, pair, &bands, current.amp_res, ps_previous);
     assert!(data.fits(&bands));
     let end = 8 * cnt;
     assert!(
@@ -340,7 +391,7 @@ pub fn extension_payload(
     while r.position() < end {
         assert_eq!(r.read(1), 0, "bs_fill_bits");
     }
-    (ExtensionData { header, data }, current, bands)
+    (ExtensionData { header, data, ps }, current, bands)
 }
 
 /// The values a decoder takes from those sent of a channel's envelopes or
@@ -382,6 +433,7 @@ mod tests {
     use chelys_core::__private::bitstream::BitWriter;
 
     use super::*;
+    use crate::ps::bitstream::Envelope;
     use crate::raw_data_block::fill::SbrFill;
     use crate::sbr::bitstream::write_extension_data;
 
@@ -500,6 +552,44 @@ mod tests {
 
     /// What the encoder writes, the reader reads back, at any bit of a
     /// block, with or without a header.
+    /// No parametric stereo; a hold; a `ps_data()` with a header, of
+    /// envelopes in frequency and in time; and one of more than 15 bytes,
+    /// whose extension's size is escaped.
+    fn ps_cases() -> Vec<Option<PsData>> {
+        let coarse = Config {
+            iid_mode: 0,
+            icc_mode: 1,
+        };
+        let fine = Config {
+            iid_mode: 4,
+            icc_mode: 0,
+        };
+        let iid: Vec<i32> = (0..10).map(|b| b % 15 - 7).collect();
+        let icc: Vec<i32> = (0..20).map(|b| b % 8).collect();
+        let small = PsData {
+            config: coarse,
+            header: true,
+            iid: vec![
+                Envelope::of(&iid, None, false),
+                Envelope::of(&iid, Some(&[0; 10]), true),
+            ],
+            icc: vec![
+                Envelope::of(&icc, None, false),
+                Envelope::of(&icc, Some(&[7; 20]), true),
+            ],
+        };
+        let wide: Vec<i32> = (0..20).map(|b| if b % 2 == 0 { -15 } else { 15 }).collect();
+        let large = PsData {
+            config: fine,
+            header: false,
+            iid: vec![Envelope::of(&wide, None, false); 4],
+            icc: vec![Envelope::of(&icc[..10], None, false); 4],
+        };
+        assert!(small.is_valid() && large.is_valid());
+        assert!(large.bits() > 8 * 15);
+        vec![None, Some(PsData::hold(coarse)), Some(small), Some(large)]
+    }
+
     #[test]
     fn payloads_read_back() {
         let header = header();
@@ -563,9 +653,13 @@ mod tests {
         {
             assert!(data.fits(&bands));
             assert!(data.amp_res_is_unambiguous(header.amp_res));
-            for send in [false, true] {
+            let ps_cases = if pair { vec![None] } else { ps_cases() };
+            for (send, ps) in [false, true]
+                .into_iter()
+                .flat_map(|send| ps_cases.iter().map(move |ps| (send, ps.as_ref())))
+            {
                 let mut w = BitWriter::new();
-                write_extension_data(&mut w, send.then_some(&header), header.amp_res, &data)
+                write_extension_data(&mut w, send.then_some(&header), header.amp_res, &data, ps)
                     .unwrap();
                 let len = w.bit_len();
                 let fill = SbrFill::new(w.into_bytes(), len);
@@ -583,11 +677,19 @@ mod tests {
                         cnt += r.read(8) as usize - 1;
                     }
                     let payload: Vec<u8> = (0..cnt).map(|_| r.read(8) as u8).collect();
-                    let (read, current, _) =
-                        extension_payload(&payload, cnt, pair, 48_000, Some(&header));
+                    let previous = ps.map(|ps| ps.config);
+                    let (read, current, _) = extension_payload_with_ps(
+                        &payload,
+                        cnt,
+                        pair,
+                        48_000,
+                        Some(&header),
+                        previous,
+                    );
                     assert_eq!(read.header, send.then_some(header));
                     assert_eq!(current, header);
                     assert_eq!(read.data, data);
+                    assert_eq!(read.ps.as_ref(), ps);
                 }
             }
         }

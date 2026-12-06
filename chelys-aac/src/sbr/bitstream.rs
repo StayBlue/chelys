@@ -14,6 +14,7 @@ use super::tables::{
     HuffmanTable, T_ENV_1_5DB, T_ENV_3_0DB, T_ENV_BAL_1_5DB, T_ENV_BAL_3_0DB, T_NOISE_3_0DB,
     T_NOISE_BAL_3_0DB,
 };
+use crate::ps::bitstream::{EXTENSION_ID_PS, PsData};
 
 /// `numTimeSlots` of a frame of 1024 samples (4.6.18.2.6).
 pub const TIME_SLOTS: usize = 16;
@@ -597,16 +598,22 @@ impl ElementData {
     }
 
     /// Writes `sbr_data()`, of the envelopes coded in steps of 3.0 dB
-    /// where the header's `amp_res` is set.
+    /// where the header's `amp_res` is set, its extended data carrying `ps`
+    /// where given.
     ///
     /// # Panics
     ///
     /// If `bs_amp_res` would not be [unambiguous](Self::amp_res_is_unambiguous),
-    /// or a grid is not [valid](Grid::is_valid): a caller's error.
-    pub fn write(&self, w: &mut BitWriter, header_amp_res: bool) {
+    /// a grid is not [valid](Grid::is_valid), `ps` is given for a pair or
+    /// takes more than [`MAX_PS_BITS`]: a caller's error.
+    pub fn write(&self, w: &mut BitWriter, header_amp_res: bool, ps: Option<&PsData>) {
         assert!(
             self.amp_res_is_unambiguous(header_amp_res),
             "a pair without coupling whose grids disagree on bs_amp_res"
+        );
+        assert!(
+            ps.is_none() || matches!(self, Self::Single(..)),
+            "parametric stereo in a pair"
         );
         let amp_res = self.amp_res(header_amp_res);
         w.write_bool(false); // bs_data_extra
@@ -659,7 +666,10 @@ impl ElementData {
                 c1.write_sinusoids(w);
             }
         }
-        w.write_bool(false); // bs_extended_data
+        match ps {
+            Some(ps) => write_ps_extension(w, ps),
+            None => w.write_bool(false), // bs_extended_data
+        }
     }
 
     /// Checks that the data fits the tables of `bands`: [valid](Grid::is_valid)
@@ -693,6 +703,46 @@ impl ElementData {
     }
 }
 
+/// The most bits of `ps_data()` an `sbr_extension()` holds: of
+/// `bs_extension_size` 15 and `bs_esc_count` 255, 270 bytes, less
+/// `bs_extension_id`'s 2 bits.
+pub const MAX_PS_BITS: u32 = 8 * (15 + 255) - 2;
+
+/// The bits of the extended data that carries `ps` (Table 4.70): its flag
+/// `bs_extended_data`, `bs_extension_size`, and `bs_esc_count` where the
+/// size needs it, then `bs_extension_id` `EXTENSION_ID_PS`, `ps_data()`
+/// and the `bs_fill_bits` that fill its bytes.
+pub fn ps_extension_bits(ps: &PsData) -> u32 {
+    let cnt = (2 + ps.bits()).div_ceil(8);
+    1 + 4 + if cnt >= 15 { 8 } else { 0 } + 8 * cnt
+}
+
+/// Writes the extended data that carries `ps` (see [`ps_extension_bits`]).
+///
+/// Spec reading: an extension of `cnt` bytes holds a `ps_data()` of
+/// `8 * cnt - 2` bits at most, and of more than `8 * cnt - 10`, so that no
+/// more than 7 bits are left after it: a decoder that reads `sbr_extension()`
+/// while more than 7 are left (Table 4.70) reads no other.
+fn write_ps_extension(w: &mut BitWriter, ps: &PsData) {
+    let bits = 2 + ps.bits();
+    assert!(bits - 2 <= MAX_PS_BITS, "a ps_data() of {bits} bits");
+    let cnt = bits.div_ceil(8);
+    w.write_bool(true); // bs_extended_data
+    if cnt >= 15 {
+        w.write(15, 4);
+        w.write(cnt - 15, 8);
+    } else {
+        w.write(cnt, 4);
+    }
+    w.write(EXTENSION_ID_PS, 2);
+    let start = w.bit_len();
+    ps.write(w);
+    debug_assert_eq!(w.bit_len() - start, ps.bits() as usize);
+    for _ in bits..8 * cnt {
+        w.write_bool(false); // bs_fill_bits
+    }
+}
+
 /// `extension_type` `EXT_SBR_DATA` (Table 4.127).
 pub const EXT_SBR_DATA: u32 = 0b1101;
 
@@ -710,13 +760,15 @@ pub enum AmpResError {
 /// Writes the bits of `sbr_extension_data()` without a CRC, for an
 /// element of `data`, with `header` where one is sent, up to the
 /// `bs_fill_bits` that align it: `bs_header_flag`, `sbr_header()` and
-/// `sbr_data()`. `amp_res` is that of the header in force, which a header
-/// sent sets; or why it cannot be written, with nothing written.
+/// `sbr_data()`, with `ps` in its extended data where given. `amp_res` is
+/// that of the header in force, which a header sent sets; or why it cannot
+/// be written, with nothing written.
 pub fn write_extension_data(
     w: &mut BitWriter,
     header: Option<&Header>,
     amp_res: bool,
     data: &ElementData,
+    ps: Option<&PsData>,
 ) -> Result<(), AmpResError> {
     if header.is_some_and(|h| h.amp_res != amp_res) {
         return Err(AmpResError::NotTheHeaders);
@@ -728,7 +780,7 @@ pub fn write_extension_data(
     if let Some(header) = header {
         header.write(w);
     }
-    data.write(w, amp_res);
+    data.write(w, amp_res, ps);
     Ok(())
 }
 
@@ -1007,7 +1059,7 @@ mod tests {
         };
         let write = |header: Option<&Header>, amp_res, data: &ElementData| {
             let mut w = BitWriter::new();
-            let written = write_extension_data(&mut w, header, amp_res, data);
+            let written = write_extension_data(&mut w, header, amp_res, data, None);
             (written, w.bit_len())
         };
         let (fine, coarse) = (header(false), header(true));

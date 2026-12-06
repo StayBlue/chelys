@@ -14,7 +14,9 @@ use super::bitstream::Header;
 use super::encoder::{ElementEncoder, SUBBAND_SAMPLES};
 use super::frequency::{BandError, BandParameters, BandTables};
 use super::qmf::DOWNSAMPLER_DELAY;
-use crate::channel_configuration::ElementKind;
+use crate::channel_configuration::{ChannelConfiguration, ElementKind};
+use crate::ps::bitstream::Config as PsConfig;
+use crate::ps::encoder::Encoder as PsEncoder;
 use crate::raw_data_block::fill::SbrFill;
 use crate::stream::{FRAME_SAMPLES, FrameSink, StreamConfig, StreamEncoder, StreamEnd};
 
@@ -66,6 +68,10 @@ pub enum ConfigError {
     /// The bitrate does not bring each frame the bits of the shortest SBR
     /// payloads, with a header, besides the core's shortest frame.
     Bitrate,
+    /// Parametric stereo is asked of a core that is not mono, in a
+    /// configuration outside the baseline version, or of other than 1, 2
+    /// or 4 envelopes a frame.
+    ParametricStereo,
 }
 
 /// The header with which an [`SbrStreamEncoder`] codes the AAC core
@@ -240,6 +246,9 @@ pub struct SbrStreamEncoder {
     header: Header,
     bands: BandTables,
     elements: Vec<ElementEncoder>,
+    /// The parametric stereo of a pair of channels coded as the mono core's
+    /// one, if any.
+    ps: Option<PsEncoder>,
     /// The bits of fill element each element's payload may take in a
     /// frame (see [`Self::new`]).
     budgets: Vec<u32>,
@@ -281,6 +290,34 @@ impl SbrStreamEncoder {
     /// [`ElementEncoder::frame`]); a rate whose shares cannot carry the
     /// flat payloads with a header is refused.
     pub fn new(core: StreamConfig, header: Header) -> Result<Self, ConfigError> {
+        Self::with_ps(core, header, None)
+    }
+
+    /// A stream of HE-AAC v2 (ISO/IEC 14496-3, Annex 8.A): a pair of
+    /// channels coded as the mono AAC core `core` with SBR, as
+    /// [`Self::new`] codes it, of their mono signal, and the parametric
+    /// stereo of `config` with `envelopes` envelopes a frame, its PS header
+    /// sent with each SBR header; or why there can be none.
+    pub fn new_parametric_stereo(
+        core: StreamConfig,
+        header: Header,
+        config: PsConfig,
+        envelopes: usize,
+    ) -> Result<Self, ConfigError> {
+        if core.channel_configuration != ChannelConfiguration::Mono
+            || !config.is_baseline()
+            || !matches!(envelopes, 1 | 2 | 4)
+        {
+            return Err(ConfigError::ParametricStereo);
+        }
+        Self::with_ps(core, header, Some(PsEncoder::new(config, envelopes)))
+    }
+
+    fn with_ps(
+        core: StreamConfig,
+        header: Header,
+        ps: Option<PsEncoder>,
+    ) -> Result<Self, ConfigError> {
         let core = StreamConfig {
             sbr_core: true,
             ..core
@@ -315,9 +352,10 @@ impl SbrStreamEncoder {
                     .min(SbrFill::MAX_BITS),
             })
             .collect();
-        if (kinds.iter().zip(&budgets))
-            .any(|(&kind, &budget)| ElementEncoder::flat_bits(kind, &header, &bands) > budget)
-        {
+        if (kinds.iter().zip(&budgets)).any(|(&kind, &budget)| {
+            let ps = ps.as_ref().map(PsEncoder::config);
+            ElementEncoder::flat_bits(kind, &header, &bands, ps) > budget
+        }) {
             return Err(ConfigError::Bitrate);
         }
         // The core codes no line above kx's: the decoder replaces the
@@ -332,7 +370,11 @@ impl SbrStreamEncoder {
                 .map(|&kind| ElementEncoder::new(kind))
                 .collect(),
             budgets,
-            pending: vec![Vec::with_capacity(SUBBAND_SAMPLES); channels],
+            pending: vec![
+                Vec::with_capacity(SUBBAND_SAMPLES);
+                if ps.is_some() { 2 } else { channels }
+            ],
+            ps,
             core_pending: vec![Vec::new(); channels],
             queued: 0,
             samples: 0,
@@ -355,8 +397,9 @@ impl SbrStreamEncoder {
     }
 
     /// Takes `channels`, the next samples of each channel at full scale
-    /// 1.0, in the order of the elements that carry them, and gives `out`
-    /// the frames they complete.
+    /// 1.0, in the order of the elements that carry them, or the left and
+    /// right channels of parametric stereo, and gives `out` the frames they
+    /// complete.
     ///
     /// # Panics
     ///
@@ -394,12 +437,19 @@ impl SbrStreamEncoder {
     /// Analyzes the pending block of [`SUBBAND_SAMPLES`] of each channel.
     fn analyze_pending(&mut self) {
         let kx = self.bands.kx();
-        let mut c = 0;
-        for element in &mut self.elements {
-            let n = element.kind().channels();
-            let input: Vec<&[f64]> = self.pending[c..c + n].iter().map(Vec::as_slice).collect();
-            element.push(&input, kx, &mut self.core_pending[c..c + n]);
-            c += n;
+        if let Some(ps) = &mut self.ps {
+            let block =
+                |c: &Vec<f64>| -> [f64; 64] { c.as_slice().try_into().expect("64 samples") };
+            let m = ps.push(&block(&self.pending[0]), &block(&self.pending[1]));
+            self.elements[0].push_subbands(&[m], kx, &mut self.core_pending[..1]);
+        } else {
+            let mut c = 0;
+            for element in &mut self.elements {
+                let n = element.kind().channels();
+                let input: Vec<&[f64]> = self.pending[c..c + n].iter().map(Vec::as_slice).collect();
+                element.push(&input, kx, &mut self.core_pending[c..c + n]);
+                c += n;
+            }
         }
         for pending in &mut self.pending {
             pending.clear();
@@ -414,11 +464,24 @@ impl SbrStreamEncoder {
 
     /// Queues the SBR payloads of the frames that can be estimated.
     fn queue_ready(&mut self) {
-        while self.elements.iter().all(|e| e.ready(self.queued)) {
-            let send = self.queued % super::encoder::HEADER_INTERVAL == 0;
+        while self.elements.iter().all(|e| e.ready(self.queued))
+            && self.ps.as_ref().is_none_or(|ps| ps.ready(self.queued))
+        {
+            let n = self.queued;
+            let send = n % super::encoder::HEADER_INTERVAL == 0;
+            let ps = self.ps.as_ref().map(|ps| ps.estimate(n, send));
+            let mut sent = None;
             let payloads = (self.elements.iter_mut().zip(&self.budgets))
-                .map(|(e, &budget)| e.frame(self.queued, &self.header, &self.bands, send, budget))
+                .map(|(e, &budget)| {
+                    let (fill, ps) =
+                        e.frame(n, &self.header, &self.bands, send, budget, ps.as_ref())?;
+                    sent = sent.take().or(ps);
+                    Some(fill)
+                })
                 .collect();
+            if let Some(ps) = &mut self.ps {
+                ps.sent(n, sent.as_ref().expect("the ps_data() sent"));
+            }
             self.core.push_sbr(payloads);
             self.queued += 1;
         }
@@ -470,8 +533,16 @@ impl SbrStreamEncoder {
         while self.queued < core_frames {
             self.queue_ready();
             if self.queued < core_frames {
-                for element in &mut self.elements {
-                    element.push_silence();
+                match &mut self.ps {
+                    Some(ps) => {
+                        let m = ps.push(&[0.0; 64], &[0.0; 64]);
+                        self.elements[0].push_subbands_only(&[m]);
+                    }
+                    None => {
+                        for element in &mut self.elements {
+                            element.push_silence();
+                        }
+                    }
                 }
             }
         }

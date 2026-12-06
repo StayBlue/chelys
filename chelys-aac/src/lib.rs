@@ -69,6 +69,9 @@ mod filterbank;
 mod loops;
 mod noise_substitution;
 mod noiseless;
+// Only `internals` reaches it until the public API selects HE-AAC v2.
+#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
+mod ps;
 mod psychoacoustic;
 mod rate;
 mod raw_data_block;
@@ -120,6 +123,7 @@ pub mod internals {
         loops,
         noise_substitution,
         noiseless,
+        ps,
         psychoacoustic,
         rate,
         raw_data_block,

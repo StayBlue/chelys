@@ -21,6 +21,7 @@ use super::frequency::{BandParameters, BandTables};
 use super::noise::{self, ChannelAnalysis, InverseFiltering, LEAD, WINDOW};
 use super::qmf::{Analysis, Complex, DownsampledSynthesis};
 use crate::channel_configuration::ElementKind;
+use crate::ps::bitstream::{Config, PsData};
 use crate::raw_data_block::fill::SbrFill;
 
 /// The input samples of a QMF subband sample.
@@ -141,22 +142,34 @@ impl ElementEncoder {
     /// sampling frequency that its lower subbands, up to the SBR range's
     /// `kx`, give; all of them for a low frequency enhancement channel.
     pub fn push(&mut self, input: &[&[f64]], kx: usize, core: &mut [Vec<f64>]) {
+        let x: Vec<[Complex; 64]> = (self.channels.iter_mut().zip(input))
+            .map(|(channel, input)| {
+                let mut x = [Complex::default(); 64];
+                let block: &[f64; 64] = (*input).try_into().expect("64 samples");
+                channel.analysis.analyze(block, &mut x);
+                x
+            })
+            .collect();
+        self.push_subbands(&x, kx, core);
+    }
+
+    /// Takes `x`, the next subband sample of each channel, analyzed
+    /// elsewhere, and appends to each channel's `core` the samples at half
+    /// the sampling frequency they give, as [`Self::push`] does.
+    pub fn push_subbands(&mut self, x: &[[Complex; 64]], kx: usize, core: &mut [Vec<f64>]) {
         let kx = if self.kind == ElementKind::Lfe {
             32
         } else {
             kx
         };
-        for ((channel, input), core) in self.channels.iter_mut().zip(input).zip(core) {
-            let mut x = [Complex::default(); 64];
-            let block: &[f64; 64] = (*input).try_into().expect("64 samples");
-            channel.analysis.analyze(block, &mut x);
+        for ((channel, x), core) in self.channels.iter_mut().zip(x).zip(core) {
             let mut low = [Complex::default(); 32];
             low[..kx].copy_from_slice(&x[..kx]);
             let mut half = [0.0; 32];
             channel.downsampler.synthesize(&low, &mut half);
             core.extend_from_slice(&half);
             if self.kind != ElementKind::Lfe {
-                channel.history.push_back(x);
+                channel.history.push_back(*x);
             }
         }
         self.analyzed += 1;
@@ -165,11 +178,23 @@ impl ElementEncoder {
     /// Analyzes the next [`SUBBAND_SAMPLES`] of silence of each channel,
     /// for the frames to come only.
     pub fn push_silence(&mut self) {
-        for channel in &mut self.channels {
-            let mut x = [Complex::default(); 64];
-            channel.analysis.analyze(&[0.0; 64], &mut x);
-            if self.kind != ElementKind::Lfe {
-                channel.history.push_back(x);
+        let x: Vec<[Complex; 64]> = (self.channels.iter_mut())
+            .map(|channel| {
+                let mut x = [Complex::default(); 64];
+                channel.analysis.analyze(&[0.0; 64], &mut x);
+                x
+            })
+            .collect();
+        self.push_subbands_only(&x);
+    }
+
+    /// Takes `x`, the next subband sample of each channel, analyzed
+    /// elsewhere, for the frames to come only, as [`Self::push_silence`]
+    /// does.
+    pub fn push_subbands_only(&mut self, x: &[[Complex; 64]]) {
+        if self.kind != ElementKind::Lfe {
+            for (channel, x) in self.channels.iter_mut().zip(x) {
+                channel.history.push_back(*x);
             }
         }
         self.analyzed += 1;
@@ -183,13 +208,16 @@ impl ElementEncoder {
 
     /// The SBR payload of frame `n`, the next, with `header` where `send`
     /// is set, of at most `budget` bits of fill element (see
-    /// [`SbrFill::bits`]): none for a low frequency enhancement channel.
+    /// [`SbrFill::bits`]), carrying `ps` where given, and the `ps_data()`
+    /// it carries: none for a low frequency enhancement channel.
     ///
     /// A payload estimated as the signal asks that takes more than
     /// `budget`, or more than one fill element holds, is estimated again
     /// with one envelope of low resolution, and, if that takes more too,
     /// made [flat](Self::flat_bits), whose bits do not depend on the
-    /// signal. The caller keeps `budget` at or above those bits.
+    /// signal, with a `ps_data()` that [holds](PsData::hold) the parameters
+    /// before in place of `ps`. The caller keeps `budget` at or above those
+    /// bits.
     ///
     /// # Panics
     ///
@@ -201,7 +229,8 @@ impl ElementEncoder {
         bands: &BandTables,
         send: bool,
         budget: u32,
-    ) -> Option<SbrFill> {
+        ps: Option<&PsData>,
+    ) -> Option<(SbrFill, Option<PsData>)> {
         assert!(self.ready(n), "frame {n} before its subband samples");
         if self.kind == ElementKind::Lfe {
             return None;
@@ -220,7 +249,7 @@ impl ElementEncoder {
         }
         self.take_bands(header.bands);
         let chosen: Vec<Grid> = windows.iter().map(|x| choose_grid(x, bands)).collect();
-        let mut plan = self.plan(&windows, chosen, header, bands, send, false);
+        let mut plan = self.plan(&windows, chosen, header, bands, send, false, ps);
         if plan.bits() > budget {
             plan = self.plan(
                 &windows,
@@ -229,6 +258,7 @@ impl ElementEncoder {
                 bands,
                 send,
                 false,
+                ps,
             );
         }
         if plan.bits() > budget {
@@ -239,6 +269,7 @@ impl ElementEncoder {
                 bands,
                 send,
                 true,
+                ps,
             );
             debug_assert!(plan.bits() <= budget, "a flat payload over its budget");
         }
@@ -255,7 +286,7 @@ impl ElementEncoder {
             let drop = (keep_from - first).clamp(0, channel.history.len() as i64);
             channel.history.drain(..drop as usize);
         }
-        Some(SbrFill::new(plan.bytes, plan.len))
+        Some((SbrFill::new(plan.bytes, plan.len), plan.ps))
     }
 
     /// Takes the band parameters of a frame's header, `bands`: where they
@@ -275,9 +306,11 @@ impl ElementEncoder {
     }
 
     /// The payload of the frame of `windows` with `grids`, its values
-    /// [flat](Self::flat_bits) where `flat`, and what a decoder holds of
-    /// each channel after it; of a pair, with or without coupling,
-    /// whichever takes fewer bits.
+    /// [flat](Self::flat_bits) where `flat`, carrying `ps`, or a hold in
+    /// its place where `flat`, and what a decoder holds of each channel
+    /// after it; of a pair, with or without coupling, whichever takes
+    /// fewer bits.
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         &self,
         windows: &[Vec<[Complex; 64]>],
@@ -286,7 +319,15 @@ impl ElementEncoder {
         bands: &BandTables,
         send: bool,
         flat: bool,
+        ps: Option<&PsData>,
     ) -> Plan {
+        let ps = ps.map(|ps| {
+            if flat {
+                PsData::hold(ps.config)
+            } else {
+                ps.clone()
+            }
+        });
         let (data, states, coupled) = match windows {
             [x] => {
                 let (data, state) = single(&self.channels[0], x, &grids[0], header, bands, flat);
@@ -321,14 +362,21 @@ impl ElementEncoder {
         };
         debug_assert!(data.fits(bands));
         let mut w = BitWriter::new();
-        write_extension_data(&mut w, send.then_some(header), header.amp_res, &data)
-            .expect("a header's amp_res, unambiguous");
+        write_extension_data(
+            &mut w,
+            send.then_some(header),
+            header.amp_res,
+            &data,
+            ps.as_ref(),
+        )
+        .expect("a header's amp_res, unambiguous");
         let len = w.bit_len();
         Plan {
             bytes: w.into_bytes(),
             len,
             states,
             coupled,
+            ps,
         }
     }
 
@@ -336,16 +384,24 @@ impl ElementEncoder {
     /// with `header`, where it is sent: of one envelope of low resolution
     /// and one noise floor, each coded in frequency, its values the same in
     /// every band, so that each band after the first takes the codeword of
-    /// a difference of 0. They do not depend on the signal: the most
-    /// [`Self::frame`] takes of a budget at least as large.
-    pub fn flat_bits(kind: ElementKind, header: &Header, bands: &BandTables) -> u32 {
+    /// a difference of 0; with a `ps_data()` that holds the parameters
+    /// before, where it carries parametric stereo of `ps`. They do not
+    /// depend on the signal: the most [`Self::frame`] takes of a budget at
+    /// least as large.
+    pub fn flat_bits(
+        kind: ElementKind,
+        header: &Header,
+        bands: &BandTables,
+        ps: Option<Config>,
+    ) -> u32 {
         if kind == ElementKind::Lfe {
             return 0;
         }
         let encoder = Self::new(kind);
         let silence = vec![vec![[Complex::default(); 64]; WINDOW]; kind.channels()];
         let grids = one_envelope(kind.channels());
-        (encoder.plan(&silence, grids, header, bands, true, true)).bits()
+        let ps = ps.map(PsData::hold);
+        (encoder.plan(&silence, grids, header, bands, true, true, ps.as_ref())).bits()
     }
 }
 
@@ -357,6 +413,8 @@ struct Plan {
     states: Vec<ChannelState>,
     /// Of a pair, whether it is coded with coupling.
     coupled: Option<bool>,
+    /// The `ps_data()` it carries.
+    ps: Option<PsData>,
 }
 
 impl Plan {
@@ -463,7 +521,7 @@ fn choose_grid(x: &[[Complex; 64]], bands: &BandTables) -> Grid {
 /// it.
 fn payload_bits(header: &Header, send: bool, data: &ElementData) -> usize {
     let mut w = BitWriter::new();
-    write_extension_data(&mut w, send.then_some(header), header.amp_res, data)
+    write_extension_data(&mut w, send.then_some(header), header.amp_res, data, None)
         .expect("a header's amp_res, unambiguous");
     w.bit_len()
 }
