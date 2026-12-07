@@ -175,6 +175,20 @@ impl Encoder {
     /// frame before, and refuse the frame.
     ///
     /// [`Config::independent_frames_every`]: super::Config::independent_frames_every
+    //
+    // Settled by decoding with ffmpeg and FAAD2 (black box), with the core
+    // coded without perceptual noise substitution, so that it could be
+    // compared too, in blocks of 256 samples: the low band by its
+    // difference, the high band by its energy, and the image by the share
+    // of the side signal. From a frame chosen, the output was unlike for
+    // 2560 samples under HE-AAC, in mono and stereo, in both, and under
+    // HE-AAC v2 for 3328 in ffmpeg and 3584 in FAAD2. From the frame
+    // before, the frame's was unlike for 512 under HE-AAC, in both, and
+    // for 2048 under HE-AAC v2 in ffmpeg; FAAD2 decoded that segment of
+    // HE-AAC v2 in ADTS as mono, and stopped at the frame chosen with
+    // "Invalid number of channels". The conformance test is
+    // `segments_differ_from_the_whole_stream_at_their_start_only` in
+    // `chelys-conformance`'s `aac_segments`.
     pub fn pre_roll(&self) -> usize {
         match &self.stream {
             Stream::Lc(_) => 1,

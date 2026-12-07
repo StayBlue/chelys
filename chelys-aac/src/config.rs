@@ -451,6 +451,17 @@ impl Config {
     /// In [`Profile::Lc`], the option changes nothing: every frame of
     /// AAC-LC carries all a decoder needs to start at it but the frame
     /// before, whose window it overlaps.
+    //
+    // Settled by decoding with ffmpeg and FAAD2 (black box): segments of
+    // HE-AAC, in mono and stereo, and of HE-AAC v2, in ADTS, at a constant
+    // and a mean rate, cut at the frames chosen, none of them every 10th,
+    // decode with nothing logged, with the high band at the whole stream's
+    // level, and under HE-AAC v2 in a stereo image, within 2560 and 3584
+    // samples of their start; cut at the same frames without the option,
+    // both decode AAC-LC alone until the next header, and FAAD2 takes a
+    // segment of HE-AAC v2 for mono and stops there with an error. The
+    // conformance test is `segments_decode_sbr_and_ps_from_their_start` in
+    // `chelys-conformance`'s `aac_segments`.
     pub fn independent_frames_every(mut self, samples: Option<NonZeroU32>) -> Self {
         self.independent_frames_every = samples;
         self
