@@ -187,14 +187,21 @@ impl Encoder {
     /// headers in every frame, with
     /// `independent_frames_every(NonZeroU32::new(2048))`, which takes about
     /// 1.2 kbit/s of the rate from AAC-LC at 44.1 kHz, and less at the
-    /// lowest rates, and whose pre-roll is 2.
+    /// lowest rates, and so gives about the quality of a stream that much
+    /// lower in rate, and whose pre-roll is 2.
     ///
     /// [`Config::independent_frames_every`]: super::Config::independent_frames_every
     //
     // Measured on 9 tracks of the tuning set, of HE-AAC v2 at 44.1 kHz at
     // constant rates: the headers in every frame took 54 to 59 bits a frame
     // more of SBR at 16 to 48 kbit/s (1.16 to 1.26 kbit/s), 38 at 8 kbit/s
-    // (0.82) and 35 at the lowest rate, 4996 bit/s (0.75).
+    // (0.82) and 35 at the lowest rate, 4996 bit/s (0.75). Graded with PEAQ
+    // on the 51 tracks of the tuning set at 44.1 kHz and constant rates,
+    // they cost 0.047 to 0.066 ODG on average under HE-AAC v2 at 24 and 32
+    // kbit/s and HE-AAC in stereo at 32 and 48 and in mono at 24, every
+    // track graded lower, through the noise measures and not bandwidth;
+    // the default at 1.2 kbit/s less graded within 0.002 to 0.011 of that
+    // in stereo and 0.033 lower in mono.
     //
     // Spec reading: a decoder is to give two channels of HE-AAC v2 wherever
     // it starts. With implicit signalling, as a stream in ADTS, which
