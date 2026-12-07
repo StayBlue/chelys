@@ -58,7 +58,7 @@ pub const FRAME_SUBBAND_SAMPLES: usize = RATE * TIME_SLOTS;
 /// [`DOWNSAMPLER_DELAY`]: super::qmf::DOWNSAMPLER_DELAY
 pub const FRAME_OFFSET: i64 = -47;
 
-/// The frames between those that carry an `sbr_header()`, so that a
+/// The most frames between those that carry an `sbr_header()`, so that a
 /// decoder that starts within the stream finds one within half a second
 /// at a core of 22.05 kHz: "SBR extension data elements with an SBR header
 /// part are typically sent twice per second" (4.5.2.8.2.1).

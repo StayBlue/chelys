@@ -69,6 +69,12 @@ impl std::error::Error for EncodeError {}
 /// constant rate the rate asked for as an estimate of the average, where an
 /// [`Encoder`]'s gives both as measured on the frames.
 ///
+/// Under HE-AAC and HE-AAC v2, each fragment starts with a frame that
+/// carries the header of SBR, and under HE-AAC v2 that of parametric
+/// stereo, where the configuration's
+/// [`independent_frames_every`](chelys_aac::Config::independent_frames_every)
+/// is given the fragments' duration in samples.
+///
 /// ```
 /// use chelys_aac::{Config, Rate};
 /// use chelys_mp4::FragmentOptions;

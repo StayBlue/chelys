@@ -97,8 +97,8 @@ impl Encoder {
                 }
                 Stream::Lc(stream)
             }
-            Some((header, ps)) => Stream::Sbr(
-                match ps {
+            Some((header, ps)) => {
+                let mut stream = match ps {
                     None => SbrStreamEncoder::new(lowered.stream, header),
                     Some((ps, envelopes)) => SbrStreamEncoder::new_parametric_stereo(
                         lowered.stream,
@@ -107,8 +107,12 @@ impl Encoder {
                         envelopes,
                     ),
                 }
-                .expect("a configuration checked"),
-            ),
+                .expect("a configuration checked");
+                if let Some(samples) = config.independent_period() {
+                    stream = stream.with_independent_frames(samples);
+                }
+                Stream::Sbr(stream)
+            }
         };
         Ok(Self {
             stream,
@@ -153,10 +157,24 @@ impl Encoder {
     /// The frames that a decoder decodes before a frame for the frame to
     /// decode correctly, as when it starts from the frame, or seeks to it:
     /// 1 in AAC-LC, the frame before, whose window the frame's overlaps;
-    /// under HE-AAC and HE-AAC v2, 11, as every 10th frame carries the
-    /// header of SBR, and of parametric stereo, without which a decoder
-    /// decodes AAC-LC alone, and the frame before the one with the header
-    /// is decoded too.
+    /// under HE-AAC and HE-AAC v2, 11, as no more than 10 frames apart
+    /// carry the header of SBR, and of parametric stereo, without which a
+    /// decoder decodes AAC-LC alone, and the frame before the one with the
+    /// header is decoded too.
+    ///
+    /// The frames that [`Config::independent_frames_every`] chooses carry
+    /// the headers themselves. A decoder that starts at one decodes SBR,
+    /// and parametric stereo, from its start, but as its filter banks start
+    /// empty, its output was measured to differ from the whole stream's, in
+    /// the level of its bands or in its stereo image, for its first 2560
+    /// samples or so under HE-AAC, and 3584 under HE-AAC v2. A decoder that
+    /// starts at the frame before one, which carries no headers, gives the
+    /// frame's output unlike the whole stream's for its first 512 samples
+    /// or so under HE-AAC; under HE-AAC v2, for its first 2048, and a
+    /// decoder of a stream in ADTS may take the stream for mono from the
+    /// frame before, and refuse the frame.
+    ///
+    /// [`Config::independent_frames_every`]: super::Config::independent_frames_every
     pub fn pre_roll(&self) -> usize {
         match &self.stream {
             Stream::Lc(_) => 1,

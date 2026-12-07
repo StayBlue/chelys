@@ -10,8 +10,12 @@
 //! those of the AAC core, at half the sampling frequency, and a decoder of
 //! the HE AAC profile finds the SBR payloads in its frames.
 
+use std::num::NonZeroU32;
+
+use chelys_core::__private::independent;
+
 use super::bitstream::Header;
-use super::encoder::{ElementEncoder, SUBBAND_SAMPLES};
+use super::encoder::{ElementEncoder, HEADER_INTERVAL, SUBBAND_SAMPLES};
 use super::frequency::{BandError, BandParameters, BandTables};
 use super::qmf::DOWNSAMPLER_DELAY;
 use crate::audio_specific_config;
@@ -261,6 +265,11 @@ pub struct SbrStreamEncoder {
     core_pending: Vec<Vec<f64>>,
     /// The frames whose SBR payloads are queued.
     queued: u64,
+    /// About how many samples apart frames carry the headers whatever the
+    /// frames before (see [`Self::with_independent_frames`]).
+    independent_period: Option<NonZeroU32>,
+    /// The last frame queued that carried the headers.
+    last_header: u64,
     /// The samples each channel was given.
     samples: u64,
     /// The samples at half the sampling frequency given to the core.
@@ -403,11 +412,41 @@ impl SbrStreamEncoder {
             ps,
             core_pending: vec![Vec::new(); channels],
             queued: 0,
+            independent_period: None,
+            last_header: 0,
             samples: 0,
             core_samples: 0,
             #[cfg(test)]
             held: (0, 0),
         })
+    }
+
+    /// Has the frame whose start is nearest each multiple of `samples` of
+    /// the output, the later where two are as near, carry the SBR header,
+    /// and the PS header, if any, as
+    /// [`Config::independent_frames_every`](crate::Config::independent_frames_every)
+    /// asks: frame `n` decodes to the output's samples from `2048 n`.
+    pub fn with_independent_frames(mut self, samples: NonZeroU32) -> Self {
+        self.independent_period = Some(samples);
+        self
+    }
+
+    /// Whether frame `n` carries the headers: the first, those
+    /// [chosen](Self::with_independent_frames), and any [`HEADER_INTERVAL`]
+    /// frames after the last that carried them.
+    //
+    // Spec gap: 14496-3 says only that "SBR extension data elements with an
+    // SBR header part are typically sent twice per second" (4.5.2.8.2.1),
+    // and leaves which frames carry it to the encoder. A frame chosen for a
+    // decoder to start at carries it, and the count of HEADER_INTERVAL
+    // frames to the next starts again from the last that carried it, so
+    // that the count adds none right after a chosen frame, and none are
+    // more than HEADER_INTERVAL frames apart; the count may still fall
+    // right before a chosen frame. Without chosen frames, it is every
+    // HEADER_INTERVAL frames from the first.
+    fn sends_header(&self, n: u64) -> bool {
+        independent::starts_independent(n, 2 * FRAME_SAMPLES as u32, self.independent_period)
+            || n - self.last_header >= HEADER_INTERVAL
     }
 
     /// The `AudioSpecificConfig()` that describes the stream: of SBR, or of
@@ -517,7 +556,10 @@ impl SbrStreamEncoder {
             && self.ps.as_ref().is_none_or(|ps| ps.ready(self.queued))
         {
             let n = self.queued;
-            let send = n % super::encoder::HEADER_INTERVAL == 0;
+            let send = self.sends_header(n);
+            if send {
+                self.last_header = n;
+            }
             let ps = self.ps.as_ref().map(|ps| ps.estimate(n, send));
             let mut sent = None;
             let payloads = (self.elements.iter_mut().zip(&self.budgets))
@@ -637,7 +679,6 @@ mod tests {
     use crate::sampling_frequency::SamplingFrequency;
     use crate::sbr::bitstream::{ChannelData, ElementData, Grid};
     use crate::sbr::decoder::{extension_payload, extension_payload_with_ps, values};
-    use crate::sbr::encoder::HEADER_INTERVAL;
     use crate::sbr::envelope::time_reference;
     use crate::sbr::frequency::BandParameters;
     use crate::scalefactor_bands::Transform;
@@ -1336,6 +1377,282 @@ mod tests {
             if pair {
                 assert!(max_cnt >= 15, "{max_cnt}");
                 assert_eq!(coupled, [true, true], "independent and coupled frames");
+            }
+        }
+    }
+
+    /// The frames of `channels` coded as the core `config` with SBR, and
+    /// parametric stereo of `ps`, if given, with the headers sent about
+    /// every `period` samples, if given.
+    fn encode_independent(
+        channels: &[Vec<f64>],
+        config: StreamConfig,
+        ps: Option<(PsConfig, usize)>,
+        period: Option<u32>,
+    ) -> Vec<Vec<u8>> {
+        let mut encoder = match ps {
+            None => SbrStreamEncoder::new(config, header()),
+            Some((ps, envelopes)) => {
+                SbrStreamEncoder::new_parametric_stereo(config, header(), ps, envelopes)
+            }
+        }
+        .unwrap();
+        if let Some(period) = period {
+            encoder = encoder.with_independent_frames(NonZeroU32::new(period).unwrap());
+        }
+        let mut frames = Vec::new();
+        let mut sink = |frame: &[u8]| frames.push(frame.to_vec());
+        let channels: Vec<&[f64]> = channels.iter().map(Vec::as_slice).collect();
+        for start in (0..channels[0].len()).step_by(1001) {
+            let piece: Vec<&[f64]> = (channels.iter())
+                .map(|c| &c[start..(start + 1001).min(c.len())])
+                .collect();
+            encoder.encode(&piece, &mut sink);
+        }
+        encoder.finish(&mut sink);
+        frames
+    }
+
+    /// Each frame's SBR payload, read with the headers before it, and
+    /// whether it codes anything in time: an envelope or noise floor of
+    /// SBR, or IID or ICC of parametric stereo.
+    fn read_independent(frames: &[Vec<u8>], pair: bool) -> Vec<(ExtensionDataRead, bool)> {
+        let (mut sbr_header, mut ps_config) = (None, None);
+        (frames.iter())
+            .map(|frame| {
+                let block =
+                    raw_data_block(adts_frame(frame).raw_data_block, SamplingFrequency::Hz22050);
+                let fill = &block.fills[0];
+                let (read, current, _) = extension_payload_with_ps(
+                    &fill.payload,
+                    fill.payload.len(),
+                    pair,
+                    44_100,
+                    sbr_header.as_ref(),
+                    ps_config,
+                );
+                sbr_header = Some(current);
+                if let Some(ps) = &read.ps {
+                    ps_config = Some(ps.config);
+                }
+                let channels: Vec<&ChannelData> = match &read.data {
+                    ElementData::Single(_, c) => vec![c],
+                    ElementData::Coupled(_, c) | ElementData::Independent(_, c) => {
+                        c.iter().collect()
+                    }
+                };
+                // The first envelope and noise floor, and the first IID
+                // and ICC: those after them in the frame may be coded in
+                // time from them.
+                let in_time = (channels.iter())
+                    .any(|c| c.df_env.first() == Some(&true) || c.df_noise.first() == Some(&true))
+                    || (read.ps.iter()).any(|ps| {
+                        ps.iid.first().is_some_and(|e| e.dt) || ps.icc.first().is_some_and(|e| e.dt)
+                    });
+                let read = ExtensionDataRead {
+                    sbr_header: read.header.is_some(),
+                    ps_header: read.ps.as_ref().map(|ps| ps.header),
+                };
+                (read, in_time)
+            })
+            .collect()
+    }
+
+    /// What [`read_independent`] keeps of a payload's headers.
+    #[derive(Debug)]
+    struct ExtensionDataRead {
+        sbr_header: bool,
+        /// Whether a `ps_data()` carries a PS header, if there is one.
+        ps_header: Option<bool>,
+    }
+
+    /// The frames chosen, the first and that nearest each multiple of the
+    /// period, the later at a tie, in frames of 2048 samples.
+    fn chosen(period: u32, frames: usize) -> Vec<usize> {
+        (0..frames)
+            .filter(|&j| independent::starts_independent(j as u64, 2048, NonZeroU32::new(period)))
+            .collect()
+    }
+
+    /// With a period, in mono, stereo and with parametric stereo, each
+    /// frame chosen, at ties too, carries the SBR header, and the PS header
+    /// where there is parametric stereo, and codes nothing in time from the
+    /// frames before; the count to the next header starts again from each
+    /// header, so that the count adds none right after a chosen frame, and
+    /// none are more than HEADER_INTERVAL apart. The count can still fall
+    /// right before a chosen frame.
+    #[test]
+    fn chosen_frames_carry_the_headers_and_code_nothing_in_time() {
+        let len = 44_100 * 3;
+        let mono = vec![signal(len, 21, 0)];
+        let stereo = vec![signal(len, 21, 0), signal(len, 22, 7000)];
+        let ps = Some((
+            PsConfig {
+                iid_mode: 1,
+                icc_mode: 0,
+            },
+            1,
+        ));
+        // 11.78 frames: chosen frames 12, 24, 35 and 47, the count
+        // between them at 10, 22, 34 and 45, the one at 34 right before
+        // 35. 9 frames: chosen frames 9, 18 and 27, and no count, where a
+        // count from the first frame would fall right after 9 and 18. 2.5
+        // frames: ties, to 3, 5, 8 and 10.
+        for period in [11 * 2048 + 1600, 9 * 2048, 5 * 1024] {
+            for (channels, ps) in [(&mono, None), (&stereo, None), (&stereo, ps)] {
+                let what = format!(
+                    "{} channels, ps {}, period {period}",
+                    channels.len(),
+                    ps.is_some()
+                );
+                let pair = channels.len() == 2 && ps.is_none();
+                let core = config(
+                    if ps.is_some() { 1 } else { channels.len() },
+                    32_000,
+                    Control::Constant,
+                );
+                let frames = encode_independent(channels, core, ps, Some(period));
+                let read = read_independent(&frames, pair);
+                let headers: Vec<usize> = (read.iter().enumerate())
+                    .filter(|(_, (r, _))| r.sbr_header)
+                    .map(|(n, _)| n)
+                    .collect();
+                for &n in &chosen(period, frames.len()) {
+                    let (r, in_time) = &read[n];
+                    assert!(r.sbr_header, "{what}: frame {n} without the SBR header");
+                    assert!(!in_time, "{what}: frame {n} coded in time");
+                    if ps.is_some() {
+                        assert_eq!(r.ps_header, Some(true), "{what}: frame {n}");
+                    }
+                }
+                for (n, (r, _)) in read.iter().enumerate() {
+                    if ps.is_some() {
+                        assert_eq!(r.ps_header, Some(r.sbr_header), "{what}: frame {n}");
+                    }
+                }
+                // The headers are the chosen frames and those
+                // HEADER_INTERVAL after the last header.
+                let mut expected = Vec::new();
+                let chosen = chosen(period, frames.len());
+                for n in 0..frames.len() {
+                    if chosen.contains(&n)
+                        || expected
+                            .last()
+                            .is_some_and(|&l| n - l >= HEADER_INTERVAL as usize)
+                    {
+                        expected.push(n);
+                    }
+                }
+                assert_eq!(headers, expected, "{what}");
+                let gaps: Vec<usize> = headers.windows(2).map(|w| w[1] - w[0]).collect();
+                assert!(
+                    gaps.iter().all(|&g| g <= HEADER_INTERVAL as usize),
+                    "{what}"
+                );
+                let first: &[usize] = match period {
+                    24_128 => &[0, 10, 12, 22, 24, 34, 35, 45, 47, 57, 59],
+                    18_432 => &[0, 9, 18, 27, 36, 45, 54, 63],
+                    _ => &[0, 3, 5, 8, 10, 13, 15, 18, 20],
+                };
+                assert_eq!(headers[..first.len()], *first, "{what}");
+            }
+        }
+    }
+
+    /// Without a period, the stream is the same as before the option: a
+    /// header every HEADER_INTERVAL frames from the first; and a period of
+    /// HEADER_INTERVAL frames gives the same stream.
+    #[test]
+    fn without_a_period_the_stream_is_unchanged() {
+        let len = 44_100 * 2;
+        let stereo = vec![signal(len, 23, 0), signal(len, 24, 3000)];
+        let core = config(2, 48_000, Control::Constant);
+        let without = encode_independent(&stereo, core, None, None);
+        let (plain, _) = encode_with(&stereo, core, header(), 1001);
+        assert!(without == plain);
+        let every_ten = encode_independent(&stereo, core, None, Some(10 * 2048));
+        assert!(without == every_ten);
+        let read = read_independent(&without, true);
+        for (n, (r, _)) in read.iter().enumerate() {
+            assert_eq!(r.sbr_header, n as u64 % HEADER_INTERVAL == 0, "frame {n}");
+        }
+    }
+
+    /// At the lowest rates accepted, in mono, stereo and with parametric
+    /// stereo, at a constant and a mean rate, a header in every frame is
+    /// coded within the budgets, and the rate holds: at the constant rate
+    /// every frame is one the bit reservoir allows, and at the mean, over
+    /// 12 seconds, the stream is within a few percent of the mean and of
+    /// the stream without the option. The steering learns the headers' cost
+    /// as it learns the content's: the stream ran over the mean by up to
+    /// 5.2% over 12 seconds, against 2.3% without the option, by 1.1 to
+    /// 1.8% over 40, and by 0.4 to 0.7% over 120.
+    #[test]
+    fn headers_in_every_frame_keep_the_lowest_rates() {
+        let len = 44_100 * 12;
+        let mono = vec![signal(len, 25, 0)];
+        let stereo = vec![signal(len, 25, 0), signal(len, 26, 7000)];
+        let ps = Some((
+            PsConfig {
+                iid_mode: 1,
+                icc_mode: 0,
+            },
+            1,
+        ));
+        for (channels, ps) in [(&mono, None), (&stereo, None), (&stereo, ps)] {
+            let pair = channels.len() == 2 && ps.is_none();
+            let core_channels = if ps.is_some() { 1 } else { channels.len() };
+            let new = |bits| match ps {
+                None => {
+                    SbrStreamEncoder::new(config(core_channels, bits, Control::Constant), header())
+                }
+                Some((ps, envelopes)) => SbrStreamEncoder::new_parametric_stereo(
+                    config(core_channels, bits, Control::Constant),
+                    header(),
+                    ps,
+                    envelopes,
+                ),
+            };
+            let rates: Vec<u32> = (1..200_000).collect();
+            let min = rates[rates.partition_point(|&bits| new(bits).is_err())];
+            for control in [Control::Constant, Control::Mean] {
+                let what = format!("{core_channels} channels, ps {}, {control:?}", ps.is_some());
+                let core = config(core_channels, min, control);
+                // The mean, over 12 seconds; the constant rate, over 4.
+                let seconds = if control == Control::Mean { 12 } else { 4 };
+                let channels: Vec<Vec<f64>> = (channels.iter())
+                    .map(|c| c[..44_100 * seconds].to_vec())
+                    .collect();
+                let channels = &channels;
+                let every = encode_independent(channels, core, ps, Some(1));
+                let read = read_independent(&every, pair);
+                assert!(
+                    read.iter().all(|(r, in_time)| r.sbr_header && !in_time),
+                    "{what}"
+                );
+                let bytes = |frames: &[Vec<u8>]| frames.iter().map(Vec::len).sum::<usize>();
+                let mean = f64::from(min) * 1024.0 / 22_050.0 / 8.0;
+                let of_mean = |f: &[Vec<u8>]| bytes(f) as f64 / (f.len() as f64 * mean);
+                match control {
+                    Control::Constant => {
+                        let sbr_core = StreamConfig {
+                            sbr_core: true,
+                            ..core
+                        };
+                        let mut reservoir = sbr_core.reservoir().unwrap();
+                        for frame in &every {
+                            reservoir.spend(frame.len());
+                        }
+                        let ratio = of_mean(&every);
+                        assert!(ratio <= 1.0, "{what}: {ratio}");
+                    }
+                    _ => {
+                        let without = encode_independent(channels, core, ps, None);
+                        let (ratio, before) = (of_mean(&every), of_mean(&without));
+                        assert!((0.97..1.07).contains(&ratio), "{what}: {ratio}");
+                        assert!(ratio - before < 0.04, "{what}: {ratio} against {before}");
+                    }
+                }
             }
         }
     }

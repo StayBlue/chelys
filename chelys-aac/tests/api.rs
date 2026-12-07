@@ -4,6 +4,7 @@
 //! The public API: what it accepts, and that its ways of giving the same
 //! input give the same stream.
 
+use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use chelys_aac::{
@@ -651,6 +652,36 @@ fn the_audio_specific_config_names_sbr_and_ps() {
             );
             assert_eq!(field(17, 5), 2, "audioObjectType");
             assert_eq!(field(22, 10), 0);
+        }
+    }
+}
+
+/// Frames that a decoder can start at are taken under every profile; in
+/// AAC-LC they change nothing, and without a period, or with one longer
+/// than the stream, nothing under HE-AAC and HE-AAC v2 either, while a
+/// shorter period changes their streams.
+#[test]
+fn independent_frames_are_taken_under_every_profile() {
+    let lc = Config::new(44_100, 2, constant(128_000));
+    for config in [
+        lc,
+        he(44_100, 1, 24_000),
+        he(44_100, 2, 48_000),
+        he_v2(44_100, 32_000),
+    ] {
+        let input = pcm(44_100 * 2, Encoder::new(config).unwrap().channels());
+        let plain = encode_whole(config, &input);
+        assert_eq!(config.independent_frames_every(None), config);
+        for samples in [1, 1000, 30_000, 264_600, u32::MAX] {
+            let config = config.independent_frames_every(NonZeroU32::new(samples));
+            assert_eq!(config.check(), Ok(()));
+            let stream = encode_whole(config, &input);
+            // Two seconds: 44 frames under HE-AAC, from frame 0 to 43.
+            if config == lc.independent_frames_every(NonZeroU32::new(samples)) || samples > 90_000 {
+                assert!(stream == plain, "{config:?}");
+            } else {
+                assert!(stream != plain, "{config:?}");
+            }
         }
     }
 }

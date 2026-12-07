@@ -6,6 +6,7 @@
 //! the encoder could write is one the standard allows.
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use super::adts::Flags;
 use super::calibration;
@@ -196,6 +197,7 @@ pub struct Config {
     /// As asked, or the profile's default.
     noise_substitution: Option<bool>,
     data_stream_bytes_per_frame: usize,
+    independent_frames_every: Option<NonZeroU32>,
 }
 
 /// A [`Config`] lowered to what codes it: the configuration of the AAC
@@ -299,6 +301,7 @@ impl Config {
             crc: false,
             noise_substitution: None,
             data_stream_bytes_per_frame: 0,
+            independent_frames_every: None,
         }
     }
 
@@ -409,6 +412,50 @@ impl Config {
         self
     }
 
+    /// Under [`Profile::He`] and [`Profile::HeV2`], has a frame carry the
+    /// header of SBR, and under HE-AAC v2 that of parametric stereo, about
+    /// every `samples` samples of each channel, so that a decoder that
+    /// starts at the frame decodes SBR, and parametric stereo, from its
+    /// start, as where a stream is cut into segments that a decoder may
+    /// start at. `None`, the default, has every 10th frame from the first
+    /// carry them.
+    ///
+    /// The frames counted are those of audio, from the stream's start, and
+    /// their samples are those they decode to, at the sample rate,
+    /// [`delay`](super::Encoder::delay) included: frame `n` decodes to the
+    /// samples from `2048 n` to `2048 (n + 1)`. The frame that carries the
+    /// headers is the one whose start is nearest each multiple of
+    /// `samples`, the later where two are as near, as `chelys-mp4` ends
+    /// fragments of a duration in samples: at 44.1 kHz, a period of six
+    /// seconds, 264600 samples, is mostly 129 frames, and 130 every fifth
+    /// period or so, and stays in step with the multiples. A period of `k`
+    /// frames is `k` times 2048.
+    ///
+    /// Such a frame codes nothing in time from the frames before it: its
+    /// first envelope and noise floor of SBR, and its parameters of
+    /// parametric stereo, are coded in frequency. The headers every 10 frames go on,
+    /// counted from the last frame that carried them, so that the frames
+    /// that carry them are no more than 10 apart; the count may still reach
+    /// the frame right before a chosen one. The headers, and the values
+    /// coded in frequency, take some of the bits of each such frame from
+    /// AAC-LC, and the rate still holds: at a constant rate frame by frame,
+    /// and at a mean rate as its steering learns their cost, as it learns
+    /// the content's.
+    ///
+    /// A decoder that starts at such a frame still starts with its filter
+    /// banks, and the state of its SBR and parametric stereo, empty: the
+    /// frame is independent of the bytes before it, not of the audio, and
+    /// the start of its output is not the whole stream's (see
+    /// [`Encoder::pre_roll`](super::Encoder::pre_roll)).
+    ///
+    /// In [`Profile::Lc`], the option changes nothing: every frame of
+    /// AAC-LC carries all a decoder needs to start at it but the frame
+    /// before, whose window it overlaps.
+    pub fn independent_frames_every(mut self, samples: Option<NonZeroU32>) -> Self {
+        self.independent_frames_every = samples;
+        self
+    }
+
     /// Whether [`Encoder::new`] takes this configuration.
     ///
     /// # Errors
@@ -426,6 +473,10 @@ impl Config {
 
     pub(super) fn data_stream_bytes(&self) -> usize {
         self.data_stream_bytes_per_frame
+    }
+
+    pub(super) fn independent_period(&self) -> Option<NonZeroU32> {
+        self.independent_frames_every
     }
 
     /// What codes the stream, if it is one that can be coded.

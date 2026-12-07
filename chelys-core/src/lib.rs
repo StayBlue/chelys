@@ -11,6 +11,7 @@ mod bitstream;
 mod calibration;
 mod crc;
 mod fft;
+mod independent;
 mod mdct;
 mod psychoacoustic;
 pub mod quality;
@@ -23,6 +24,7 @@ pub use sink::FrameSink;
 
 /// The code that chelys's encoders share beyond their APIs: the bit writer
 /// their bitstreams are written with, the CRC-16 that protects them, the
+/// frames a decoder can start at where a caller asks for them, the
 /// conversion of samples, the FFT of their psychoacoustic models and
 /// filterbanks, the MDCT of their filterbanks, the partitions and spreading
 /// function of their psychoacoustic models, the calibration of their
@@ -44,6 +46,7 @@ pub mod __private {
         calibration,
         crc,
         fft,
+        independent,
         mdct,
         psychoacoustic,
         sample,

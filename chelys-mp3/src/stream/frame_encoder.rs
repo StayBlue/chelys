@@ -15,6 +15,7 @@ use crate::header::{Bitrate, PaddingSchedule, Version};
 use crate::rate::{MeanRateSchedule, StreamRate, VariableRate, VariableTarget};
 use crate::reservoir::Reservoir;
 use crate::{filterbank, rate, scalefactor_bands};
+use chelys_core::__private::independent;
 use chelys_core::FrameSink;
 use std::num::NonZeroU32;
 
@@ -319,22 +320,13 @@ impl<C: Coding> FrameEncoder<C> {
     /// Whether the frame `index` begins its main data in itself: the first,
     /// and, with [`Self::independent_period`], the frame whose start is
     /// nearest each multiple of the period, the later where two are as
-    /// near: frame `j` if some `n` has `(j - 1/2) f <= n p < (j + 1/2) f`,
-    /// for frames of `f` samples and a period of `p`.
+    /// near (see [`independent::starts_independent`]).
     pub(super) fn starts_independent(&self, index: u64) -> bool {
-        let Some(period) = self.independent_period else {
-            return index == 0;
-        };
-        if index == 0 {
-            return true;
-        }
-        let (f, p, j) = (
-            self.samples_per_frame() as u128,
-            u128::from(period.get()),
-            u128::from(index),
-        );
-        let n = ((2 * j - 1) * f).div_ceil(2 * p);
-        2 * n * p < (2 * j + 1) * f
+        independent::starts_independent(
+            index,
+            self.samples_per_frame() as u32,
+            self.independent_period,
+        )
     }
 
     /// Whether the frame being coded is the last before one that begins its
