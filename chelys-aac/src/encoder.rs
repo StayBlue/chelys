@@ -160,17 +160,24 @@ impl Encoder {
     /// under HE-AAC and HE-AAC v2, 11, as no more than 10 frames apart
     /// carry the header of SBR, and of parametric stereo, without which a
     /// decoder decodes AAC-LC alone, and the frame before the one with the
-    /// header is decoded too.
+    /// header is decoded too; and 2 where every frame carries the headers,
+    /// as [`Config::independent_frames_every`] has them with a period of at
+    /// most 2048 samples.
     ///
     /// The frames that [`Config::independent_frames_every`] chooses carry
     /// the headers themselves. A decoder that starts at one decodes SBR,
     /// and parametric stereo, from its start, but as its filter banks start
     /// empty, its output was measured to differ from the whole stream's, in
     /// the level of its bands or in its stereo image, for its first 2560
-    /// samples or so under HE-AAC, and 3584 under HE-AAC v2. A decoder that
+    /// samples or so under HE-AAC, and 3840 under HE-AAC v2. A decoder that
     /// starts at the frame before one, which carries no headers, gives the
     /// frame's output unlike the whole stream's for its first 512 samples
-    /// or so under HE-AAC, and for its first 2048 under HE-AAC v2.
+    /// or so under HE-AAC, and for its first 2048 under HE-AAC v2. Where
+    /// every frame carries the headers, a decoder that starts at the frame
+    /// before gives the frame's output unlike the whole stream's for its
+    /// first 768 samples or so under HE-AAC, and 1536 under HE-AAC v2, and
+    /// one that starts at the frame before that gives it like the whole
+    /// stream's.
     ///
     /// Under HE-AAC v2, a decoder that starts at any frame without the
     /// headers may take the stream for mono, and then, in ADTS, refuse the
@@ -180,7 +187,7 @@ impl Encoder {
     /// headers in every frame, with
     /// `independent_frames_every(NonZeroU32::new(2048))`, which takes about
     /// 1.2 kbit/s of the rate from AAC-LC at 44.1 kHz, and less at the
-    /// lowest rates.
+    /// lowest rates, and whose pre-roll is 2.
     ///
     /// [`Config::independent_frames_every`]: super::Config::independent_frames_every
     //
@@ -206,6 +213,14 @@ impl Encoder {
     // "can any time be inserted" (4.5.2.8.2.1). So the stream keeps them
     // every 10 frames by default, and the pre-roll stays 11, at no cost to
     // a decoder that follows these clauses.
+    //
+    // Spec gap: ISO/IEC 14496-3 gives no count of the frames that a decoder
+    // of SBR, and of parametric stereo, decodes before a frame for the
+    // frame's output to be the whole stream's, where the headers are in
+    // every frame: the decoder's filter banks start empty wherever it
+    // starts, and their delays, and the decoder's SBR and parametric
+    // stereo, reach into the output of the frames before. The pre-roll is
+    // then the count measured to be enough, 2, where 1 was not.
     //
     // Settled by decoding with ffmpeg and FAAD2 (black box), with the core
     // coded without perceptual noise substitution, so that it could be
@@ -236,6 +251,7 @@ impl Encoder {
     pub fn pre_roll(&self) -> usize {
         match &self.stream {
             Stream::Lc(_) => 1,
+            Stream::Sbr(stream) if stream.every_frame_carries_the_headers() => 2,
             Stream::Sbr(_) => HEADER_INTERVAL as usize + 1,
         }
     }

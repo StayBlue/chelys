@@ -6,7 +6,9 @@
 //! ffmpeg and FAAD2 decode each segment on its own; and the fragments of
 //! `chelys-mp4` of the same duration, which start at them. And HE-AAC v2
 //! started at frames without the headers, in ADTS and MP4, which FAAD2
-//! takes for mono and ffmpeg does not.
+//! takes for mono and ffmpeg does not. And streams whose every frame
+//! carries the headers, started at the frames before a frame, in ADTS and
+//! MP4, to find the pre-roll.
 //!
 //! A segment's output is compared with the whole stream's block by block:
 //! the noise that SBR adds is drawn afresh wherever a decoder starts, and
@@ -151,8 +153,11 @@ fn decodes_all(channels: usize, output: &Output) -> bool {
 /// `decode`'s output of `frames`, which is to be every frame's samples in
 /// as many channels as the whole stream's.
 fn decode(decode: Decode, frames: &[Vec<u8>]) -> Output {
-    let decoded = decode(&frames.concat());
-    let per_channel = frames.len() * FRAME;
+    output(decode(&frames.concat()), frames.len() * FRAME)
+}
+
+/// The channels of `decoded`, which is to be `per_channel` samples of each.
+fn output(decoded: Decoded, per_channel: usize) -> Output {
     let channels = decoded.samples.len() / per_channel;
     let channels = if channels > 0 && decoded.samples.len() == channels * per_channel {
         channels
@@ -229,8 +234,9 @@ fn lines(lo: f64, hi: f64) -> std::ops::Range<usize> {
 /// How a block of a segment's output is unlike the whole stream's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Unlike {
-    /// The low band, from 100 Hz to 5 kHz, all within the AAC core: its
-    /// difference from the whole stream's is less than 20 dB under it.
+    /// The low band, from 100 Hz to 4 kHz, all within the AAC core, below
+    /// where SBR starts in every case: its difference from the whole
+    /// stream's is less than 20 dB under it.
     low: bool,
     /// The high band, from 8 to 16 kHz, all within SBR's: its energy is
     /// more than 6 dB from the whole stream's. SBR's noise, and the noise
@@ -252,7 +258,7 @@ fn unlike(part: &Output, at: usize, whole: &Output, whole_at: usize) -> Unlike {
     for (p, w) in part.channels.iter().zip(&whole.channels) {
         let (pr, pi) = spectrum(p, at);
         let (wr, wi) = spectrum(w, whole_at);
-        for k in lines(100.0, 5000.0) {
+        for k in lines(100.0, 4000.0) {
             difference += (pr[k] - wr[k]).powi(2) + (pi[k] - wi[k]).powi(2);
             low += wr[k].powi(2) + wi[k].powi(2);
         }
@@ -322,12 +328,12 @@ fn any(u: Unlike) -> bool {
 
 /// The most samples at the start of a segment from a frame chosen whose
 /// output is unlike the whole stream's, as its decoder's filter banks start
-/// empty: a frame and a quarter under HE-AAC, and three quarters of a frame
-/// more under HE-AAC v2, whose parametric stereo's take longer to fill.
+/// empty: a frame and a quarter under HE-AAC, and a frame and seven
+/// eighths under HE-AAC v2, whose parametric stereo's take longer to fill.
 fn start_unlike(profile: Profile) -> usize {
     match profile {
         Profile::He => 2560,
-        _ => 3584,
+        _ => 3840,
     }
 }
 
@@ -698,6 +704,94 @@ fn hev2_from_frames_without_the_headers() {
             let side: f64 = first.clone().map(|i| (left[i] - right[i]).powi(2)).sum();
             let total: f64 = first.map(|i| left[i].powi(2) + right[i].powi(2)).sum();
             assert!(side > 0.05 * total, "{what}: stereo from the start");
+        }
+    }
+}
+
+/// Where every frame carries the headers, the frames a decoder decodes
+/// before a frame for its output to be the whole stream's, as
+/// `Encoder::pre_roll` gives them: 2.
+const EVERY_FRAME_PRE_ROLL: usize = 2;
+
+/// With the headers in every frame, and the core coded without perceptual
+/// noise substitution, a decoder that starts [`EVERY_FRAME_PRE_ROLL`]
+/// frames before a frame gives the frame's output like the whole stream's
+/// over the 10 frames from it, and one that starts a frame later does not:
+/// its first 512 to 768 samples are unlike under HE-AAC, and 512 to 1536
+/// under HE-AAC v2. In ffmpeg and FAAD2, in ADTS and in an MP4 file of
+/// `chelys-mp4`'s; FAAD2 leaves out the output of an MP4 file's first
+/// frame, which has no edit list.
+#[test]
+fn two_frames_before_suffice_where_every_frame_carries_the_headers() {
+    let mp4 = |frames: &[Vec<u8>], asc: &[u8]| {
+        let config = Mp4Config::from_audio_specific_config(asc, None).unwrap();
+        let mut writer = Writer::new(config.pre_roll(EVERY_FRAME_PRE_ROLL as u16));
+        for frame in frames {
+            writer.push(frame).unwrap();
+        }
+        let mut file = Vec::new();
+        writer.finish(None, &mut file).unwrap();
+        file
+    };
+    // Each decoder, whether it reads an MP4 file, and the frames whose
+    // output it leaves out.
+    let decoders: [(&str, Decode, bool, usize); 4] = [
+        ("ffmpeg, ADTS", ffmpeg::decode_aac, false, 0),
+        ("FAAD2, ADTS", faad::decode_aac, false, 0),
+        ("ffmpeg, MP4", ffmpeg::decode_mp4, true, 0),
+        ("FAAD2, MP4", faad::decode_mp4, true, 1),
+    ];
+    let inputs = [input(1), input(2)];
+    for (profile, channels, rate) in CASES {
+        let pcm = &inputs[channels - 1][..channels * 4 * FS as usize];
+        let config = Config::new(FS, channels, rate)
+            .profile(profile)
+            .noise_substitution(false)
+            .independent_frames_every(NonZeroU32::new(FRAME as u32));
+        let encoder = Encoder::new(config).unwrap();
+        assert_eq!(encoder.pre_roll(), EVERY_FRAME_PRE_ROLL);
+        let raw = config.framing(Framing::Raw);
+        let asc = Encoder::new(raw).unwrap().audio_specific_config();
+        let (adts, raw) = (frames(config, pcm), frames(raw, pcm));
+        for (name, decoder, in_mp4, dropped) in decoders {
+            let case = format!("{name}, {profile:?}, {channels} channels, {rate:?}");
+            let decode = |from: usize| {
+                let decoded = match in_mp4 {
+                    true => decoder(&mp4(&raw[from..], &asc)),
+                    false => decoder(&adts[from..].concat()),
+                };
+                output(decoded, (adts.len() - from - dropped) * FRAME)
+            };
+            let whole = decode(0);
+            assert_eq!(whole.diagnostics, "", "{case}");
+            assert!(decodes_all(channels, &whole), "{case}");
+            for j in [20, 41, 67] {
+                for k in [EVERY_FRAME_PRE_ROLL - 1, EVERY_FRAME_PRE_ROLL] {
+                    let from = j - k;
+                    let part = decode(from);
+                    assert_eq!(part.diagnostics, "", "{case}: from frame {from}");
+                    assert_eq!(part.channels.len(), whole.channels.len(), "{case}");
+                    // Frame j's output, in each, past what was left out.
+                    let into = (k - dropped) * FRAME;
+                    let unlike_for = (0..BLOCKS)
+                        .filter(|&b| {
+                            let at = into + b * BLOCK;
+                            any(unlike(&part, at, &whole, from * FRAME + at))
+                        })
+                        .map(|b| (b + 1) * BLOCK)
+                        .max()
+                        .unwrap_or(0);
+                    let what = format!("{case}: frame {j} from frame {from}");
+                    let most = match profile {
+                        Profile::He => 768,
+                        _ => 1536,
+                    };
+                    match k {
+                        EVERY_FRAME_PRE_ROLL => assert_eq!(unlike_for, 0, "{what}"),
+                        _ => assert!((512..=most).contains(&unlike_for), "{what}: {unlike_for}"),
+                    }
+                }
+            }
         }
     }
 }

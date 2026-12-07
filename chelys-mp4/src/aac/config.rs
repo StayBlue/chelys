@@ -209,12 +209,15 @@ impl Config {
     /// that the track's `roll_distance` holds, and 1 by default: 0 is
     /// taken as 1, and a number above 32 767 as 32 767.
     ///
-    /// A stream with SBR or PS whose packets do not each carry their
-    /// headers, `sbr_header()` and the PS header, needs more: those to the
-    /// last packet with the headers, so that a decoder decodes SBR and PS
-    /// from the packet on, and the one before, as ISO/IEC 14496-14 advises
-    /// (Annex A); 11 for chelys's own, whose every 10th packet carries
-    /// them. Only the stream's encoder knows how often they come.
+    /// A stream with SBR or PS needs more. Where its packets do not each
+    /// carry their headers, `sbr_header()` and the PS header, it needs
+    /// those to the last packet with the headers, so that a decoder decodes
+    /// SBR and PS from the packet on, and the one before, as ISO/IEC
+    /// 14496-14 advises (Annex A); where they do, those over which a
+    /// decoder's filter banks fill. chelys's own needs 11, as its every 10th
+    /// packet carries the headers, or 2 where every packet does (see
+    /// [`chelys_aac::Encoder::pre_roll`]). Only the stream's encoder knows
+    /// how often they come.
     pub fn pre_roll(mut self, packets: u16) -> Self {
         self.stream.pre_roll = packets.clamp(1, i16::MAX as u16);
         self

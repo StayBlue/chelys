@@ -429,9 +429,10 @@ impl Config {
     /// fragments of a duration in samples: at 44.1 kHz, a period of six
     /// seconds, 264600 samples, is mostly 129 frames, and 130 every fifth
     /// period or so, and stays in step with the multiples. A period of `k`
-    /// frames is `k` times 2048, and a period of 2048 has every frame carry
-    /// the headers, so that a decoder can start at any frame (see
-    /// [`Encoder::pre_roll`](super::Encoder::pre_roll)).
+    /// frames is `k` times 2048, and a period of 2048 or less has every
+    /// frame carry the headers, so that a decoder can start at any frame,
+    /// and the [pre-roll](super::Encoder::pre_roll) is 2 frames instead of
+    /// 11.
     ///
     /// Such a frame codes nothing in time from the frames before it: its
     /// first envelope and noise floor of SBR, and its parameters of

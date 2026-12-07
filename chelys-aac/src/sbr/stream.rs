@@ -431,6 +431,14 @@ impl SbrStreamEncoder {
         self
     }
 
+    /// Whether every frame carries the headers: whether the period of
+    /// [`Self::with_independent_frames`] is at most a frame's 2048 samples,
+    /// as each frame's start is then within half a frame of a multiple.
+    pub fn every_frame_carries_the_headers(&self) -> bool {
+        self.independent_period
+            .is_some_and(|p| p.get() <= 2 * FRAME_SAMPLES as u32)
+    }
+
     /// Whether frame `n` carries the headers: the first, those
     /// [chosen](Self::with_independent_frames), and any [`HEADER_INTERVAL`]
     /// frames after the last that carried them.
@@ -1556,6 +1564,25 @@ mod tests {
                 };
                 assert_eq!(headers[..first.len()], *first, "{what}");
             }
+        }
+    }
+
+    /// Every frame carries the headers exactly where every frame is chosen:
+    /// with a period of at most a frame's 2048 samples.
+    #[test]
+    fn every_frame_carries_the_headers_up_to_a_period_of_a_frame() {
+        let core = config(1, 32_000, Control::Constant);
+        let encoder = || SbrStreamEncoder::new(core, header()).unwrap();
+        assert!(!encoder().every_frame_carries_the_headers());
+        for period in [1, 1000, 2047, 2048, 2049, 3072, 4096, 264_600] {
+            let encoder = encoder().with_independent_frames(NonZeroU32::new(period).unwrap());
+            let every = chosen(period, 10_000).len() == 10_000;
+            assert_eq!(every, period <= 2048, "period {period}");
+            assert_eq!(
+                encoder.every_frame_carries_the_headers(),
+                every,
+                "period {period}"
+            );
         }
     }
 

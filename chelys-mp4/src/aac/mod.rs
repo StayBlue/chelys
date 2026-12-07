@@ -37,7 +37,8 @@ struct Stream {
     /// to include enough information to enable the enhancements to be
     /// operating correctly by the time the pre-roll is complete" (ISO/IEC
     /// 14496-14, Annex A, informative): for chelys's HE-AAC, the frames to
-    /// the last SBR header and one before it (see `pre_roll` of
+    /// the last SBR header and one before it, or, where every frame carries
+    /// the headers, the two before the frame (see `pre_roll` of
     /// `chelys_aac::Encoder`).
     pre_roll: u16,
 }

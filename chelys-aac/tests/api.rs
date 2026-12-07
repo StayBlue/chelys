@@ -685,3 +685,30 @@ fn independent_frames_are_taken_under_every_profile() {
         }
     }
 }
+
+/// The pre-roll is 1 frame in AAC-LC, whatever the period; under HE-AAC and
+/// HE-AAC v2, 2 where every frame carries the headers, with a period of at
+/// most 2048 samples, and 11 otherwise.
+#[test]
+fn pre_roll_follows_the_period() {
+    let lc = Config::new(44_100, 2, constant(128_000));
+    let he = [
+        he(44_100, 1, 24_000),
+        he(44_100, 2, 48_000),
+        he_v2(44_100, 32_000),
+    ];
+    let pre_roll = |config: Config, samples| {
+        let config = config.independent_frames_every(NonZeroU32::new(samples));
+        Encoder::new(config).unwrap().pre_roll()
+    };
+    for samples in [0, 1, 1000, 2047, 2048, 2049, 4096, 264_600] {
+        assert_eq!(pre_roll(lc, samples), 1, "{samples}");
+        for config in he {
+            let expected = match samples {
+                1..=2048 => 2,
+                _ => 11,
+            };
+            assert_eq!(pre_roll(config, samples), expected, "{config:?}, {samples}");
+        }
+    }
+}

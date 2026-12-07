@@ -62,3 +62,41 @@ impl Stream {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use chelys_aac::{Config, Profile, Rate};
+
+    use super::*;
+
+    /// The track's roll distance is the encoder's pre-roll: 1 frame in
+    /// AAC-LC, and under HE-AAC and HE-AAC v2 11, or 2 where every frame
+    /// carries the headers.
+    #[test]
+    fn the_roll_distance_follows_the_pre_roll() {
+        let rate = Rate::Constant {
+            bits_per_second: 48_000,
+        };
+        let lc = Config::new(44_100, 2, rate);
+        let he = lc.profile(Profile::He);
+        let v2 = lc.profile(Profile::HeV2);
+        let cases = [
+            (lc, 0, -1),
+            (lc, 2048, -1),
+            (he, 0, -11),
+            (he, 4096, -11),
+            (he, 2048, -2),
+            (he, 1, -2),
+            (v2, 0, -11),
+            (v2, 2048, -2),
+        ];
+        for (config, samples, roll) in cases {
+            let config = config.independent_frames_every(NonZeroU32::new(samples));
+            let encoder = raw_encoder(config).unwrap();
+            let track = Stream::of(&encoder).track(0, 0, None);
+            assert_eq!(track.roll_distance, Some(roll), "{config:?}");
+        }
+    }
+}
