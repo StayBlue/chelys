@@ -19,7 +19,7 @@ default-members = ["chelys", "chelys-aac", "chelys-cli", "chelys-core", "chelys-
 [workspace.package]
 # Raise the versions of the published crates under `workspace.dependencies`
 # with this one, as crates.io resolves them by these versions, not by path.
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 # The rustc of Debian stable, which is also the first with edition 2024.
 rust-version = "1.85"
@@ -29,18 +29,18 @@ readme = "README.md"
 categories = ["multimedia::audio", "multimedia::encoding"]
 
 [workspace.dependencies]
-chelys = { path = "chelys", version = "0.0.2" }
-chelys-aac = { path = "chelys-aac", version = "0.0.2" }
+chelys = { path = "chelys", version = "0.0.3" }
+chelys-aac = { path = "chelys-aac", version = "0.0.3" }
 # Exactly this version: the codec crates share its hidden `__private`
 # module, which is not part of its API and may change in any release.
-chelys-core = { path = "chelys-core", version = "=0.0.2" }
-chelys-mp3 = { path = "chelys-mp3", version = "0.0.2" }
+chelys-core = { path = "chelys-core", version = "=0.0.3" }
+chelys-mp3 = { path = "chelys-mp3", version = "0.0.3" }
 # Without chelys's AAC encoder, for MP4 files of packets from any encoder;
 # `chelys`'s `aac` feature turns it on.
-chelys-mp4 = { path = "chelys-mp4", version = "0.0.2", default-features = false }
+chelys-mp4 = { path = "chelys-mp4", version = "0.0.3", default-features = false }
 # Without chelys's Vorbis encoder, for Ogg streams of Opus packets from any
 # encoder; `chelys`'s `vorbis` feature turns it on.
-chelys-ogg = { path = "chelys-ogg", version = "0.0.2", default-features = false }
-chelys-vorbis = { path = "chelys-vorbis", version = "0.0.2" }
+chelys-ogg = { path = "chelys-ogg", version = "0.0.3", default-features = false }
+chelys-vorbis = { path = "chelys-vorbis", version = "0.0.3" }
 # Not published.
 chelys-conformance = { path = "chelys-conformance" }
