@@ -220,6 +220,19 @@ impl Encoder {
     // "Invalid number of channels". The conformance test is
     // `segments_differ_from_the_whole_stream_at_their_start_only` in
     // `chelys-conformance`'s `aac_segments`.
+    //
+    // Settled by decoding with ffmpeg and FAAD2 (black box): of HE-AAC v2
+    // started at frames without the headers, ffmpeg gave two channels, the
+    // same until the next frame with the headers, then a stereo image, in
+    // ADTS and in an MP4 file of `chelys-mp4`'s. FAAD2 gave one channel:
+    // in ADTS, up to the next frame with the headers, from which it
+    // refused every frame with "Invalid number of channels"; in the MP4
+    // file, logging nothing, the frames up to it, then the later frames'
+    // two channels interleaved, in a WAV file of one channel. With the
+    // headers in every frame, both gave two channels with nothing logged
+    // from every start, in both. The conformance test is
+    // `hev2_from_frames_without_the_headers` in `chelys-conformance`'s
+    // `aac_segments`.
     pub fn pre_roll(&self) -> usize {
         match &self.stream {
             Stream::Lc(_) => 1,
