@@ -459,7 +459,7 @@ impl Config {
     // HE-AAC, in mono and stereo, and of HE-AAC v2, in ADTS, at a constant
     // and a mean rate, cut at the frames chosen, none of them every 10th,
     // decode with nothing logged, with the high band at the whole stream's
-    // level, and under HE-AAC v2 in a stereo image, within 2560 and 3584
+    // level, and under HE-AAC v2 in a stereo image, within 2560 and 3840
     // samples of their start; cut at the same frames without the option,
     // both decode AAC-LC alone until the next header, and FAAD2 takes a
     // segment of HE-AAC v2 for mono and stops there with an error. The

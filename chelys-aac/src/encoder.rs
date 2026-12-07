@@ -228,7 +228,7 @@ impl Encoder {
     // difference, the high band by its energy, and the image by the share
     // of the side signal. From a frame chosen, the output was unlike for
     // 2560 samples under HE-AAC, in mono and stereo, in both, and under
-    // HE-AAC v2 for 3328 in ffmpeg and 3584 in FAAD2. From the frame
+    // HE-AAC v2 for 3328 in ffmpeg and 3840 in FAAD2. From the frame
     // before, the frame's was unlike for 512 under HE-AAC, in both, and
     // for 2048 under HE-AAC v2 in ffmpeg; FAAD2 decoded that segment of
     // HE-AAC v2 in ADTS as mono, and stopped at the frame chosen with
@@ -248,6 +248,19 @@ impl Encoder {
     // from every start, in both. The conformance test is
     // `hev2_from_frames_without_the_headers` in `chelys-conformance`'s
     // `aac_segments`.
+    //
+    // Settled by decoding with ffmpeg and FAAD2 (black box), with the
+    // headers in every frame and the core coded without perceptual noise
+    // substitution, of HE-AAC in mono and stereo and of HE-AAC v2, at a
+    // constant and a mean rate, in ADTS and in an MP4 file of
+    // `chelys-mp4`'s, compared as above over the 10 frames from a frame:
+    // started at the frame before, the frame's output was unlike for 512 to
+    // 768 samples under HE-AAC, and 512 to 1536 under HE-AAC v2, and at the
+    // frame two before, for none, in both, in both containers. FAAD2 leaves
+    // out the output of the first frame of a file without an edit list,
+    // which the comparison allows for. The conformance test is
+    // `two_frames_before_suffice_where_every_frame_carries_the_headers` in
+    // `chelys-conformance`'s `aac_segments`.
     pub fn pre_roll(&self) -> usize {
         match &self.stream {
             Stream::Lc(_) => 1,
