@@ -429,18 +429,20 @@ impl Config {
     /// fragments of a duration in samples: at 44.1 kHz, a period of six
     /// seconds, 264600 samples, is mostly 129 frames, and 130 every fifth
     /// period or so, and stays in step with the multiples. A period of `k`
-    /// frames is `k` times 2048.
+    /// frames is `k` times 2048, and a period of 2048 has every frame carry
+    /// the headers, so that a decoder can start at any frame (see
+    /// [`Encoder::pre_roll`](super::Encoder::pre_roll)).
     ///
     /// Such a frame codes nothing in time from the frames before it: its
     /// first envelope and noise floor of SBR, and its parameters of
-    /// parametric stereo, are coded in frequency. The headers every 10 frames go on,
-    /// counted from the last frame that carried them, so that the frames
-    /// that carry them are no more than 10 apart; the count may still reach
-    /// the frame right before a chosen one. The headers, and the values
-    /// coded in frequency, take some of the bits of each such frame from
-    /// AAC-LC, and the rate still holds: at a constant rate frame by frame,
-    /// and at a mean rate as its steering learns their cost, as it learns
-    /// the content's.
+    /// parametric stereo, are coded in frequency. The headers every 10
+    /// frames go on, counted from the last frame that carried them, so that
+    /// the frames that carry them are no more than 10 apart; the count may
+    /// still reach the frame right before a chosen one. The headers, and
+    /// the values coded in frequency, take some of the bits of each such
+    /// frame from AAC-LC, and the rate still holds: at a constant rate frame
+    /// by frame, and at a mean rate as its steering learns their cost, as it
+    /// learns the content's.
     ///
     /// A decoder that starts at such a frame still starts with its filter
     /// banks, and the state of its SBR and parametric stereo, empty: the

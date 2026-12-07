@@ -4,7 +4,9 @@
 //! HE-AAC and HE-AAC v2 streams in ADTS with independent frames
 //! (`Config::independent_frames_every`), cut into segments at them, as
 //! ffmpeg and FAAD2 decode each segment on its own; and the fragments of
-//! `chelys-mp4` of the same duration, which start at them.
+//! `chelys-mp4` of the same duration, which start at them. And HE-AAC v2
+//! started at frames without the headers, in ADTS and MP4, which FAAD2
+//! takes for mono and ffmpeg does not.
 //!
 //! A segment's output is compared with the whole stream's block by block:
 //! the noise that SBR adds is drawn afresh wherever a decoder starts, and
@@ -17,11 +19,13 @@ use std::f64::consts::TAU;
 use std::num::NonZeroU32;
 
 use chelys::mp4::FragmentOptions;
+use chelys::mp4::Writer;
+use chelys::mp4::aac::Config as Mp4Config;
 use chelys::mp4::aac::encode::FragmentedEncoder;
 use chelys_aac::internals::raw_data_block::decoder::{adts_frame, raw_data_block_of};
 use chelys_aac::internals::sampling_frequency::SamplingFrequency;
 use chelys_aac::internals::sbr::decoder::extension_payload_with_ps;
-use chelys_aac::{Config, Encoder, Profile, Rate};
+use chelys_aac::{Config, Encoder, Framing, Profile, Rate};
 use chelys_conformance::{Decoded, faad, ffmpeg};
 
 const FS: u32 = 44_100;
@@ -334,7 +338,8 @@ fn start_unlike(profile: Profile) -> usize {
 /// mono. Cut at the same frames, a stream without the option decodes
 /// AAC-LC alone until the next frame that carries the headers, the high
 /// band missing; FAAD2, which takes a segment of HE-AAC v2 that starts so
-/// for mono, stops with an error at that frame.
+/// for mono, stops with an error at that frame (see
+/// [`hev2_from_frames_without_the_headers`]).
 #[test]
 fn segments_decode_sbr_and_ps_from_their_start() {
     for (profile, channels, rate) in CASES {
@@ -412,7 +417,8 @@ fn segments_decode_sbr_and_ps_from_their_start() {
 /// carries no headers, the frame's output is unlike the whole stream's for
 /// its first 512 samples at most under HE-AAC, in both decoders, and 2048
 /// under HE-AAC v2 in ffmpeg; FAAD2 takes that segment of HE-AAC v2 for
-/// mono, and stops with an error at the frame chosen.
+/// mono, and stops with an error at the frame chosen (see
+/// [`hev2_from_frames_without_the_headers`]).
 #[test]
 fn segments_differ_from_the_whole_stream_at_their_start_only() {
     for (profile, channels, rate) in CASES {
@@ -522,5 +528,176 @@ fn fragments_of_the_period_start_with_the_headers() {
         assert_eq!(starts, expected, "{profile:?}");
         let headers = headers(&frames, channels == 2 && profile == Profile::He);
         assert!(starts.iter().all(|&j| headers[j]), "{profile:?}");
+    }
+}
+
+/// The frames of HE-AAC v2 in ADTS and raw, the latter in an MP4 file
+/// written by `chelys-mp4` from frame `from` on, at 32 kbit/s, of three
+/// seconds of the input, with the headers in every frame where `every`.
+struct V2Cut {
+    adts: Vec<u8>,
+    mp4: Vec<u8>,
+    /// The frames from `from` on.
+    frames: usize,
+}
+
+fn v2_cuts(every: bool, starts: &[usize]) -> Vec<V2Cut> {
+    let pcm = &input(2)[..2 * 3 * FS as usize];
+    let config = Config::new(
+        FS,
+        2,
+        Rate::Constant {
+            bits_per_second: 32_000,
+        },
+    )
+    .profile(Profile::HeV2)
+    .independent_frames_every(every.then(|| NonZeroU32::new(2048).unwrap()));
+    let raw_config = config.framing(Framing::Raw);
+    let (adts, raw) = (frames(config, pcm), frames(raw_config, pcm));
+    let asc = Encoder::new(raw_config).unwrap().audio_specific_config();
+    (starts.iter())
+        .map(|&from| {
+            let track = Mp4Config::from_audio_specific_config(&asc, None).unwrap();
+            let mut writer = Writer::new(track);
+            for frame in &raw[from..] {
+                writer.push(frame).unwrap();
+            }
+            let mut mp4 = Vec::new();
+            writer.finish(None, &mut mp4).unwrap();
+            V2Cut {
+                adts: adts[from..].concat(),
+                mp4,
+                frames: adts.len() - from,
+            }
+        })
+        .collect()
+}
+
+/// The correlation of `a` and `b`.
+fn correlation(a: &[f64], b: &[f64]) -> f64 {
+    let ab: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let aa: f64 = a.iter().map(|x| x * x).sum();
+    let bb: f64 = b.iter().map(|x| x * x).sum();
+    ab / (aa * bb).sqrt()
+}
+
+/// Every other of `samples` from `first`.
+fn every_other(samples: &[f32], first: usize) -> Vec<f64> {
+    (samples.iter().skip(first).step_by(2))
+        .map(|&s| f64::from(s))
+        .collect()
+}
+
+/// Under HE-AAC v2, a decoder that starts at a frame without the headers,
+/// the default's frames but every 10th, is to give two channels from the
+/// start, the mono signal in both until the first PS header (ISO/IEC
+/// 14496-3, 1.6.6.3, Table 1.33 and 8.6.6.2). ffmpeg does, in ADTS and in
+/// MP4. FAAD2 takes the stream for mono: in ADTS, it gives one channel up
+/// to the next frame with the headers, and refuses every frame from it
+/// with "Invalid number of channels"; in MP4, it logs nothing, but gives
+/// one channel: the frames up to the next with the headers, then the
+/// frames from it in two channels interleaved, as one channel of twice
+/// their samples. With the headers in every frame, both give two channels
+/// from every start, in both, and log nothing. Of an MP4 file, which has
+/// no edit list here, FAAD2 gives a frame's samples fewer than the frames
+/// decode to.
+#[test]
+fn hev2_from_frames_without_the_headers() {
+    let starts = [1, 5, 13];
+    for (&from, cut) in starts.iter().zip(v2_cuts(false, &starts)) {
+        let n = cut.frames;
+        // The frames before the next with the headers.
+        let mono = from.next_multiple_of(HEADER_INTERVAL) - from;
+        let what = format!("from frame {from}");
+        for (container, decoded) in [
+            ("ADTS", ffmpeg::decode_aac(&cut.adts)),
+            ("MP4", ffmpeg::decode_mp4(&cut.mp4)),
+        ] {
+            let what = format!("ffmpeg, {container}, {what}");
+            assert_eq!(decoded.diagnostics, "", "{what}");
+            assert_eq!(decoded.samples.len(), 2 * FRAME * n, "{what}");
+            let (left, right) = (
+                every_other(&decoded.samples, 0),
+                every_other(&decoded.samples, 1),
+            );
+            assert!(
+                left[..mono * FRAME] == right[..mono * FRAME],
+                "{what}: mono first"
+            );
+            let next = mono * FRAME..(mono + 1) * FRAME;
+            let side: f64 = next.clone().map(|i| (left[i] - right[i]).powi(2)).sum();
+            let total: f64 = next.map(|i| left[i].powi(2) + right[i].powi(2)).sum();
+            assert!(side > 0.05 * total, "{what}: stereo after");
+        }
+        let decoded = faad::decode_aac(&cut.adts);
+        let what = format!("FAAD2, ADTS, {what}");
+        assert_eq!(faad::channels(&cut.adts), 1, "{what}");
+        assert_eq!(decoded.samples.len(), mono * FRAME, "{what}");
+        let refusals = decoded.diagnostics.lines().collect::<Vec<_>>();
+        assert_eq!(refusals.len(), n - mono, "{what}");
+        assert!(
+            refusals
+                .iter()
+                .all(|&line| line == "Error: Invalid number of channels"),
+            "{what}: {refusals:?}"
+        );
+        // In MP4: the mono frames, a frame's samples fewer, then the rest
+        // interleaved, which follow ffmpeg's two channels where taken as
+        // pairs, and not as one channel.
+        let decoded = faad::decode_mp4(&cut.mp4);
+        let what = format!("FAAD2, MP4, from frame {from}");
+        assert_eq!(decoded.diagnostics, "", "{what}");
+        assert_eq!(faad::channels_mp4(&cut.mp4), 1, "{what}");
+        let at = (mono - 1) * FRAME;
+        assert_eq!(decoded.samples.len(), at + 2 * FRAME * (n - mono), "{what}");
+        let stereo = &decoded.samples[at..];
+        let ffmpeg = ffmpeg::decode_aac(&cut.adts).samples;
+        let ffmpeg = &ffmpeg[2 * mono * FRAME..];
+        // Two frames in, past where the starts differ.
+        let span = 2 * FRAME..stereo.len() / 2;
+        let [left, right] = [0, 1].map(|c| every_other(stereo, c)[span.clone()].to_vec());
+        let [ff_left, ff_right] = [0, 1].map(|c| every_other(ffmpeg, c)[span.clone()].to_vec());
+        let one: Vec<f64> = stereo[span.clone()].iter().map(|&s| f64::from(s)).collect();
+        let (l, r, one) = (
+            correlation(&left, &ff_left),
+            correlation(&right, &ff_right),
+            correlation(&one, &ff_left),
+        );
+        assert!(
+            l > 0.5 && r > 0.5 && one.abs() < 0.1,
+            "{what}: {l}, {r}, {one}"
+        );
+    }
+    for (&from, cut) in starts.iter().zip(v2_cuts(true, &starts)) {
+        let n = cut.frames;
+        for (name, decoded, channels, frames) in [
+            ("ffmpeg, ADTS", ffmpeg::decode_aac(&cut.adts), 2, n),
+            ("ffmpeg, MP4", ffmpeg::decode_mp4(&cut.mp4), 2, n),
+            (
+                "FAAD2, ADTS",
+                faad::decode_aac(&cut.adts),
+                faad::channels(&cut.adts),
+                n,
+            ),
+            (
+                "FAAD2, MP4",
+                faad::decode_mp4(&cut.mp4),
+                faad::channels_mp4(&cut.mp4),
+                n - 1,
+            ),
+        ] {
+            let what = format!("{name}, headers in every frame, from frame {from}");
+            assert_eq!(decoded.diagnostics, "", "{what}");
+            assert_eq!(channels, 2, "{what}");
+            assert_eq!(decoded.samples.len(), 2 * FRAME * frames, "{what}");
+            let (left, right) = (
+                every_other(&decoded.samples, 0),
+                every_other(&decoded.samples, 1),
+            );
+            let first = FRAME..2 * FRAME;
+            let side: f64 = first.clone().map(|i| (left[i] - right[i]).powi(2)).sum();
+            let total: f64 = first.map(|i| left[i].powi(2) + right[i].powi(2)).sum();
+            assert!(side > 0.05 * total, "{what}: stereo from the start");
+        }
     }
 }

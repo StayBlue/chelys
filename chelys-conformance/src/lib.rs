@@ -128,6 +128,18 @@ impl Drop for TempFile {
 
 /// The sampling frequency in the `fmt ` chunk of a WAV file.
 fn wav_sample_rate(wav: &[u8]) -> u32 {
+    let fmt = wav_fmt(wav);
+    u32::from_le_bytes(fmt[4..8].try_into().unwrap())
+}
+
+/// The number of channels in the `fmt ` chunk of a WAV file.
+fn wav_channels(wav: &[u8]) -> u16 {
+    let fmt = wav_fmt(wav);
+    u16::from_le_bytes(fmt[2..4].try_into().unwrap())
+}
+
+/// The body of the `fmt ` chunk of a WAV file.
+fn wav_fmt(wav: &[u8]) -> &[u8] {
     assert!(
         wav.starts_with(b"RIFF") && wav.get(8..12) == Some(b"WAVE"),
         "not a WAV file"
@@ -136,7 +148,7 @@ fn wav_sample_rate(wav: &[u8]) -> u32 {
     while let Some(header) = wav.get(chunk..chunk + 8) {
         let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
         if &header[..4] == b"fmt " {
-            return u32::from_le_bytes(wav[chunk + 12..chunk + 16].try_into().unwrap());
+            return &wav[chunk + 8..chunk + 8 + len];
         }
         chunk += 8 + len + len % 2;
     }

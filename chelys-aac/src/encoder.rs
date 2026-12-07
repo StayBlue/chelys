@@ -170,11 +170,42 @@ impl Encoder {
     /// samples or so under HE-AAC, and 3584 under HE-AAC v2. A decoder that
     /// starts at the frame before one, which carries no headers, gives the
     /// frame's output unlike the whole stream's for its first 512 samples
-    /// or so under HE-AAC; under HE-AAC v2, for its first 2048, and a
-    /// decoder of a stream in ADTS may take the stream for mono from the
-    /// frame before, and refuse the frame.
+    /// or so under HE-AAC, and for its first 2048 under HE-AAC v2.
+    ///
+    /// Under HE-AAC v2, a decoder that starts at any frame without the
+    /// headers may take the stream for mono, and then, in ADTS, refuse the
+    /// frames from the next with the headers, or, in an MP4 file, give the
+    /// later frames' two channels interleaved in an output it gives as one.
+    /// A stream that such a decoder is to start anywhere carries the
+    /// headers in every frame, with
+    /// `independent_frames_every(NonZeroU32::new(2048))`, which takes about
+    /// 1.2 kbit/s of the rate from AAC-LC at 44.1 kHz, and less at the
+    /// lowest rates.
     ///
     /// [`Config::independent_frames_every`]: super::Config::independent_frames_every
+    //
+    // Measured on 9 tracks of the tuning set, of HE-AAC v2 at 44.1 kHz at
+    // constant rates: the headers in every frame took 54 to 59 bits a frame
+    // more of SBR at 16 to 48 kbit/s (1.16 to 1.26 kbit/s), 38 at 8 kbit/s
+    // (0.82) and 35 at the lowest rate, 4996 bit/s (0.75).
+    //
+    // Spec reading: a decoder is to give two channels of HE-AAC v2 wherever
+    // it starts. With implicit signalling, as a stream in ADTS, which
+    // carries no AudioSpecificConfig(), is taken to be, "the HE AAC v2
+    // Profile decoder shall assume that PS data is available and decide the
+    // number of output channels to be two for a single channel element
+    // containing SBR data" (ISO/IEC 14496-3, 1.6.6.3; Table 1.33, note a);
+    // with explicit signalling, as an MP4 file's AudioSpecificConfig()
+    // gives it, the "Number of output channels is two for a single channel
+    // element containing AAC+SBR+PS data" (Table 1.33, note c; 1.6.6.4).
+    // Until the first ps_data() with a PS header, "A conformant decoder that
+    // receives PS data shall output the mono signal in the two output
+    // channels" (8.6.6.2), read as applying to the parametric stereo of
+    // Annex 8.A, whose ps_data() it names. How often the headers are sent
+    // is the encoder's to choose: "typically sent twice per second", and
+    // "can any time be inserted" (4.5.2.8.2.1). So the stream keeps them
+    // every 10 frames by default, and the pre-roll stays 11, at no cost to
+    // a decoder that follows these clauses.
     //
     // Settled by decoding with ffmpeg and FAAD2 (black box), with the core
     // coded without perceptual noise substitution, so that it could be

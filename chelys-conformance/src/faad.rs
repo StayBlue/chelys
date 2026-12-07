@@ -35,7 +35,7 @@
 
 use std::process::Command;
 
-use crate::{Decoded, TempFile, run, wav_sample_rate};
+use crate::{Decoded, TempFile, run, wav_channels, wav_sample_rate};
 
 /// Decodes an AAC stream in ADTS to 32-bit float PCM.
 pub fn decode_aac(stream: &[u8]) -> Decoded {
@@ -76,9 +76,26 @@ pub fn decode_mp4(file: &[u8]) -> Decoded {
 
 /// The sampling frequency in Hz of the WAV file faad decodes a stream to.
 pub fn sample_rate(stream: &[u8]) -> u32 {
-    let file = TempFile::new("aac", stream);
-    let output = run(Command::new("faad").args(["-q", "-w"]).arg(file.path()));
-    wav_sample_rate(&output.stdout)
+    wav_sample_rate(&wav(stream, "aac"))
+}
+
+/// The number of channels of the WAV file faad decodes an AAC stream in
+/// ADTS to, as its header gives it, whatever the samples after it hold.
+pub fn channels(stream: &[u8]) -> u16 {
+    wav_channels(&wav(stream, "aac"))
+}
+
+/// The number of channels of the WAV file faad decodes the AAC track of
+/// an MP4 file to, as its header gives it.
+pub fn channels_mp4(file: &[u8]) -> u16 {
+    wav_channels(&wav(file, "mp4"))
+}
+
+/// The WAV file faad decodes AAC in a file of the format that `extension`
+/// names to.
+fn wav(stream: &[u8], extension: &str) -> Vec<u8> {
+    let file = TempFile::new(extension, stream);
+    run(Command::new("faad").args(["-q", "-w"]).arg(file.path())).stdout
 }
 
 /// What faad wrote to standard error besides its banner, between lines of
