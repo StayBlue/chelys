@@ -4,14 +4,16 @@
 //! `chelys aac` run as a program: its help, its errors, and the ADTS
 //! stream it writes from raw PCM on stdin.
 
+use std::fs::File;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use chelys::aac::{Config, DELAY, Encoder, Profile, Rate};
 use chelys::mp4::FragmentOptions;
-use chelys::mp4::aac::encode::FragmentedEncoder;
+use chelys::mp4::aac::encode::{FragmentedEncoder, StreamingEncoder};
 
 /// Runs `chelys` with `args`, `stdin` as its input.
 fn chelys(args: &[&str], stdin: &[u8]) -> Output {
@@ -237,10 +239,9 @@ fn encodes_he_aac_and_he_aac_v2_as_the_library_does() {
 
         let output = chelys(&[&args[..], &["--mp4"]].concat(), &le_bytes(&pcm));
         assert!(output.status.success(), "{}", text(&output.stderr));
-        let mut encoder = chelys::mp4::aac::encode::Encoder::new(config).unwrap();
+        let mut encoder = StreamingEncoder::new(config, Vec::new()).unwrap();
         encoder.encode_interleaved(&pcm).unwrap();
-        let mut expected = Vec::new();
-        encoder.finish(&mut expected).unwrap();
+        let (_, expected) = encoder.finish().unwrap();
         assert!(output.stdout == expected, "{flag}: the library's file");
     }
 }
@@ -508,4 +509,50 @@ fn writes_each_fragment_while_the_input_goes_on() {
     encoder.encode_interleaved(&pcm, &mut expected).unwrap();
     encoder.finish(&mut expected).unwrap();
     assert!(stdout == expected, "the library's file");
+}
+
+/// Runs `chelys` with `args`, `stdin` as its input, and stdout `file`,
+/// whose bytes it gives once chelys has ended.
+fn chelys_to_file(args: &[&str], stdin: &[u8], path: &Path, file: File) -> Vec<u8> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chelys"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(file)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("chelys runs");
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let output = child.wait_with_output().expect("chelys ends");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stderr), "");
+    std::fs::read(path).unwrap()
+}
+
+/// With `--mp4`, the file the library writes with an `mdat` for each
+/// second, whether stdout is a pipe or a file.
+#[test]
+fn writes_the_mp4_file_the_library_writes_for_stdout() {
+    let args = ["aac", "--mp4", "--sample-rate", "44100", "--channels", "2"];
+    let config = Config::new(
+        44_100,
+        2,
+        Rate::Constant {
+            bits_per_second: 128_000,
+        },
+    );
+    let pcm = stereo_tone(44_100, 2.5);
+    let mut encoder = StreamingEncoder::new(config, Vec::new()).unwrap();
+    encoder.encode_interleaved(&pcm).unwrap();
+    let (_, expected) = encoder.finish().unwrap();
+
+    let output = chelys(&args, &le_bytes(&pcm));
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(output.stdout == expected, "a pipe");
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let path = dir.join("chelys-aac-mp4-stdout.mp4");
+    let file = File::create(&path).unwrap();
+    let written = chelys_to_file(&args, &le_bytes(&pcm), &path, file);
+    std::fs::remove_file(&path).unwrap();
+    assert!(written == expected, "a file");
 }

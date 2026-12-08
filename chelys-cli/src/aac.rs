@@ -3,13 +3,11 @@
 
 //! `chelys aac`: AAC-LC, HE-AAC or HE-AAC v2, in ADTS or in an MP4 file.
 
-use std::io::Write;
-
 use chelys::aac::quality::MAX_LEVEL;
 use chelys::aac::{Config, ConfigError, Encoder, Framing, Profile, Rate};
 use chelys::mp4;
 use chelys::mp4::FragmentOptions;
-use chelys::mp4::aac::encode::EncodeError;
+use chelys::mp4::aac::encode::{EncodeError, StreamingEncodeError, StreamingEncoder};
 
 use crate::output::Output;
 use crate::{pcm, value};
@@ -133,9 +131,13 @@ which tells a player the input's exact length.
   --mp4              write an MP4 file (ISO/IEC 14496-14) of the stream
                      instead of ADTS; the four options above set fields of
                      ADTS headers, which an MP4 file does not have, and are
-                     refused with it; the file is written once the input
-                     has ended, so it is held in memory until then, about
-                     the bitrate times the duration
+                     refused with it; the frames are written as they are
+                     coded, about a second of them at a time, and the
+                     file's tables, which a player needs, once the input
+                     has ended, so that the file plays only then; 4 bytes
+                     for each frame and up to about a second of frames,
+                     at most 1 MiB, are held in memory, and at the end
+                     the tables too
   --fragmented       with --mp4, write a fragmented MP4 file as the input
                      arrives: the file's header at once, then a fragment of
                      about a second of the stream as each is coded, so that
@@ -410,8 +412,7 @@ fn describe(error: ConfigError, options: &Options) -> String {
     }
 }
 
-/// Encodes stdin to stdout as it arrives, or with `--mp4` writes the file
-/// once stdin has ended, unless it is `--fragmented`.
+/// Encodes stdin to stdout as it arrives.
 pub fn encode(options: &Options) -> Result<(), String> {
     match (options.mp4, options.fragmented) {
         (true, false) => return encode_mp4(options),
@@ -430,19 +431,22 @@ pub fn encode(options: &Options) -> Result<(), String> {
     output.flush()
 }
 
-/// Encodes stdin into an MP4 file, which is written to stdout whole once
-/// stdin has ended: its sample tables, which come first, describe every
-/// frame. Written in one pass, it needs no seekable stdout.
+/// Encodes stdin into an MP4 file, its frames written to stdout as they
+/// are coded, in an `mdat` for each second of frames, and its sample
+/// tables once stdin has ended. Written in one pass, it needs no seekable
+/// stdout.
 fn encode_mp4(options: &Options) -> Result<(), String> {
-    let mut encoder =
-        mp4::aac::encode::Encoder::new(options.config()).map_err(|e| e.to_string())?;
-    pcm::read(encoder.channels(), |samples| {
-        Ok(encoder.encode_interleaved(samples)?)
-    })?;
-    let mut stdout = std::io::stdout().lock();
+    let stdout = std::io::stdout().lock();
+    let mut encoder = StreamingEncoder::new(options.config(), stdout).map_err(|e| e.to_string())?;
     let error = |e: &dyn std::fmt::Display| format!("writing stdout: {e}");
-    encoder.finish(&mut stdout).map_err(|e| error(&e))?;
-    stdout.flush().map_err(|e| error(&e))
+    pcm::read(encoder.channels(), |samples| {
+        match encoder.encode_interleaved(samples) {
+            Ok(()) => Ok(()),
+            Err(StreamingEncodeError::NonFiniteSample(e)) => Err(e.into()),
+            Err(e) => Err(error(&e).into()),
+        }
+    })?;
+    encoder.finish().map(drop).map_err(|e| error(e.error()))
 }
 
 /// Encodes stdin into a fragmented MP4 file, written to stdout as it is
