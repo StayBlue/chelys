@@ -19,8 +19,8 @@
 use std::num::NonZeroU32;
 
 use super::{
-    AudioTrack, Durations, TRACK_ID, common_size, file_type_box, movie_box, put_sized, version,
-    write_roll_description, write_roll_mapping, write_sample_tables,
+    AudioTrack, Durations, Samples, TRACK_ID, common_size, file_type_box, movie_box, put_sized,
+    version, write_roll_description, write_roll_mapping, write_sample_tables,
 };
 use crate::boxes::{self, write_box, write_full_box};
 
@@ -457,7 +457,7 @@ pub fn init_segment(track: &AudioTrack, length: Option<u64>) -> Vec<u8> {
         media: 0,
     };
     let sample_tables = |out: &mut Vec<u8>| {
-        write_sample_tables(out, &[], &[], 0);
+        write_sample_tables(out, &Samples::<std::iter::Empty<u64>>::default());
         let Some(roll_distance) = track.roll_distance else {
             return;
         };

@@ -7,10 +7,7 @@
 
 use std::io::{self, Write};
 
-use super::{
-    AudioTrack, Durations, count, file_type_box, movie_box, write_roll_description,
-    write_roll_mapping, write_sample_tables,
-};
+use super::{AudioTrack, Samples, count, file_type_box, runs, whole_movie_box};
 use crate::boxes;
 
 /// Writes the file of `track`, whose samples, of `sizes` and `durations`,
@@ -28,12 +25,13 @@ use crate::boxes;
 /// `MovieBox`, such as a `UserDataBox` with song tags, would only move the
 /// offset.
 ///
-/// The `MovieBox`'s durations are the input's `length`, which its edit
-/// presents, and with it the track's and the movie's, and the media's,
-/// "the largest composition timestamp plus the duration of that sample"
-/// (clause 8.4.2.3), that of all the samples. A track without an edit list
-/// presents the media's samples, all of them: its duration is theirs, and
-/// `length` is not used.
+/// The `MovieBox` is that of [`whole_movie_box`], of one chunk of every
+/// sample.
+///
+/// Spec gap: the standard leaves how samples are grouped into chunks to
+/// the writer. The track's samples lie one after another in the
+/// `MediaDataBox`, and there is no other track to interleave them with, so
+/// they are one chunk, whose offset is all the `ChunkOffsetBox` gives.
 ///
 /// Spec reading, of AAC: an input of no samples is coded in one frame, as
 /// the stream of an encoder that ends at once, and its edit has an
@@ -60,10 +58,7 @@ use crate::boxes;
 ///
 /// # Panics
 ///
-/// If the `MovieBox` reaches 4 GiB, which a `ChunkLargeOffsetBox` would
-/// not mend, as the box's own compact size could not hold it: about a
-/// billion frames, whose sizes take 4 bytes each, months of audio. The
-/// panic is left in place of handling a case no music reaches.
+/// As [`whole_movie_box`].
 ///
 /// # Errors
 ///
@@ -76,33 +71,28 @@ pub fn write_file<W: Write + ?Sized>(
     media_data: &[u8],
     out: &mut W,
 ) -> io::Result<()> {
+    debug_assert_eq!(sizes.len(), durations.len());
     let file_type = file_type_box(&track.brands);
     let media_data_header = boxes::media_data_header(media_data.len() as u64);
-    let media = durations.iter().map(|&d| u64::from(d)).sum();
-    let edit = track.delay.map(|_| length);
-    let durations_of_movie = Durations {
-        edit,
-        // "the sum of the durations of all of the track's edits" (clause
-        // 8.3.2.3), of the one edit, or without one the media's.
-        track: edit.unwrap_or(media),
-        media,
-    };
-    let movie = |chunk_offset: u32| {
-        let sample_tables = |out: &mut Vec<u8>| {
-            write_sample_tables(out, sizes, durations, chunk_offset);
-            if let Some(roll_distance) = track.roll_distance {
-                write_roll_mapping(out, count(sizes));
-                // Its flags are 0, as the two flags it may have in a
-                // SampleTableBox concern movie fragments, which the file
-                // has none of.
-                write_roll_description(out, roll_distance, 0);
-            }
+    let durations = runs(durations);
+    let count = count(sizes);
+    let chunks: &[(u32, u32)] = if count > 0 { &[(1, count)] } else { &[] };
+    let movie = |chunk_offset: u64| {
+        let samples = Samples {
+            durations: &durations,
+            sizes,
+            chunks,
+            chunk_offsets: std::iter::once(chunk_offset).take(chunks.len()),
         };
-        movie_box(track, durations_of_movie, sample_tables, |_| {})
+        whole_movie_box(track, &samples, length)
     };
     let movie_len = movie(0).len();
     let offset = file_type.len() + movie_len + media_data_header.len();
-    let movie = movie(u32::try_from(offset).expect("a MovieBox under 4 GiB"));
+    let movie = movie(
+        u32::try_from(offset)
+            .expect("a MovieBox under 4 GiB")
+            .into(),
+    );
     debug_assert_eq!(movie.len(), movie_len);
     out.write_all(&file_type)?;
     out.write_all(&movie)?;

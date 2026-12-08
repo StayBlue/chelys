@@ -13,9 +13,13 @@ use std::fmt;
 /// before the call; `aac::encode::Encoder::finish`, whose output failed
 /// once it had ended the stream, gives back the stream it coded,
 /// `aac::encode::Encoded`, which writes the file again.
+/// [`StreamingWriter::finish`] gives the writer back as it was where the
+/// stream cannot end as asked, and where its output failed, a writer that
+/// only gives the output back.
 ///
 /// [`Writer::finish`]: crate::Writer::finish
 /// [`FragmentedWriter::finish`]: crate::FragmentedWriter::finish
+/// [`StreamingWriter::finish`]: crate::StreamingWriter::finish
 pub struct Unfinished<W, E> {
     // Boxed, as a writer is large for the `Err` of a `Result`.
     writer: Box<W>,
@@ -35,7 +39,8 @@ impl<W, E> Unfinished<W, E> {
         &self.error
     }
 
-    /// The writer, as it was before the call.
+    /// The writer, as it was before the call, or what `finish` gives back
+    /// in its place.
     pub fn into_writer(self) -> W {
         *self.writer
     }

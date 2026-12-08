@@ -11,9 +11,11 @@
 
 mod fragmented;
 mod progressive;
+mod streaming;
 
 pub use fragmented::{FragmentedWriter, PushError};
 pub use progressive::{FinishError, Writer};
+pub use streaming::{StreamingPushError, StreamingWriter};
 
 use std::fmt;
 
@@ -227,6 +229,64 @@ impl Track {
     /// wholly past the input's end (see [`Track::end`]).
     pub(crate) fn held_packets(&self) -> usize {
         if self.sbr_delay() > 0 { 2 } else { 1 }
+    }
+
+    /// The track of a file written whole of packets of `sizes`, which
+    /// decode to `total` samples, the last `last`, and the samples it
+    /// presents after its delay: `length`, if given, and otherwise every
+    /// sample after the delay (see [`Track::end`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Track::end`].
+    pub(crate) fn presentation(
+        &self,
+        length: Option<u64>,
+        total: u64,
+        last: Option<u32>,
+        sizes: &[u32],
+    ) -> Result<(AudioTrack, u64), EndError> {
+        let end = self.end(length, total, last)?;
+        let mut audio = self.audio_track(Some(sizes));
+        let presented = match last {
+            // Spec reading: the Opus mapping has the last sample last only
+            // to the input's end, "the duration of the last Opus sample of an
+            // Opus bitstream is given by multiplying the number of the valid
+            // samples by the value produced by dividing the value of the
+            // timescale field in the Media Header Box by 48000" (clause
+            // 4.3.4); but its example keeps the last sample's whole duration,
+            // 18 samples of 1920 and a media of 34560, and ends the
+            // presentation with the edit alone, of `segment_duration` 33600
+            // from `media_time` 312 (clause 4.7). The file written whole
+            // follows the example, as AAC's does: its edit gives the end. The
+            // last sample's duration is what clause 4.4 offers where the edit
+            // cannot give the end, "in the case producing movie fragments on
+            // the fly", which the fragmented file does (see
+            // `FragmentedWriter::finish`).
+            //
+            // Settled by decoding with ffmpeg and GStreamer (`qtdemux`,
+            // `opusdec`, `audiosegmentclip`; black box): both present
+            // the files of the example's form from the pre-skip to the
+            // input's end, to the sample, as ffmpeg presents the Ogg Opus
+            // files the packets came in, though ffmpeg n9.1 presents
+            // nothing of an input no longer than the pre-skip; ffmpeg
+            // decodes them to exactly the samples of the Ogg Opus files,
+            // and GStreamer, whose libopus decodes otherwise, to within
+            // 2^-11 of them. The
+            // conformance tests are
+            // `ffmpeg_decodes_opus_in_mp4_files_as_the_ogg_opus_files` and
+            // `gstreamer_decodes_opus_in_mp4_files_as_the_ogg_opus_files`.
+            Some(_) => end - self.delay(),
+            // Spec reading: a stream of no packets is a track of no samples,
+            // which needs no edit to present nothing; the Opus mapping's
+            // edit list, which "shall be present", leaves out priming
+            // samples that such a track does not have.
+            None => {
+                audio.delay = None;
+                0
+            }
+        };
+        Ok((audio, presented))
     }
 
     /// The end of the presentation on the media's timeline, of a stream

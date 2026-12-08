@@ -10,6 +10,7 @@
 
 pub mod fragmented;
 pub mod progressive;
+pub mod streaming;
 
 use super::boxes::{FourCc, write_box, write_full_box};
 
@@ -417,33 +418,100 @@ fn count(sizes: &[u32]) -> u32 {
     u32::try_from(sizes.len()).expect("fewer than 2^32 samples")
 }
 
-/// The sample tables of the samples of `sizes` and `durations`, one chunk
-/// of them at `chunk_offset`, after the `SampleDescriptionBox`, in the
+/// What the sample tables of a `MovieBox` give of its samples: their
+/// durations, sizes, and the chunks they are grouped into, each run of
+/// chunks of as many samples, and where each chunk starts.
+#[derive(Clone, Default)]
+pub struct Samples<'a, O> {
+    /// The runs of samples that last as long, each its length and the
+    /// duration: the `sample_count` and `sample_delta` of the entries of a
+    /// `TimeToSampleBox`.
+    pub durations: &'a [(u32, u32)],
+    pub sizes: &'a [u32],
+    /// The runs of chunks of as many samples, each the index of its first
+    /// chunk, from 1, and the samples of each: the `first_chunk` and
+    /// `samples_per_chunk` of the entries of a `SampleToChunkBox`.
+    pub chunks: &'a [(u32, u32)],
+    /// Where each chunk starts, from the file's start, in order: each
+    /// after the one before, so that the last is the furthest.
+    pub chunk_offsets: O,
+}
+
+impl<O> Samples<'_, O> {
+    /// The samples' duration: that of the media (clause 8.4.2.3).
+    fn duration(&self) -> u64 {
+        (self.durations.iter())
+            .map(|&(count, delta)| u64::from(count) * u64::from(delta))
+            .sum()
+    }
+}
+
+/// The `MovieBox` of `track`, whose sample tables describe `samples`, the
+/// file's every sample, which decode to `length` samples after the track's
+/// delay: that of a file whose media data `samples` describes whole, where
+/// it is.
+///
+/// The `MovieBox`'s durations are the input's `length`, which its edit
+/// presents, and with it the track's and the movie's, and the media's,
+/// "the largest composition timestamp plus the duration of that sample"
+/// (clause 8.4.2.3), that of all the samples. A track without an edit list
+/// presents the media's samples, all of them: its duration is theirs, and
+/// `length` is not used.
+///
+/// # Panics
+///
+/// If the `MovieBox` reaches 4 GiB, which a `ChunkLargeOffsetBox` would
+/// not mend, as the box's own compact size could not hold it: about a
+/// billion frames, whose sizes take 4 bytes each, months of audio. The
+/// panic is left in place of handling a case no music reaches.
+fn whole_movie_box<O>(track: &AudioTrack, samples: &Samples<O>, length: u64) -> Vec<u8>
+where
+    O: Iterator<Item = u64> + Clone,
+{
+    let media = samples.duration();
+    let edit = track.delay.map(|_| length);
+    let durations = Durations {
+        edit,
+        // "the sum of the durations of all of the track's edits" (clause
+        // 8.3.2.3), of the one edit, or without one the media's.
+        track: edit.unwrap_or(media),
+        media,
+    };
+    let sample_tables = |out: &mut Vec<u8>| {
+        write_sample_tables(out, samples);
+        if let Some(roll_distance) = track.roll_distance {
+            write_roll_mapping(out, count(samples.sizes));
+            // Its flags are 0, as the two flags it may have in a
+            // SampleTableBox concern movie fragments, which the file has
+            // none of.
+            write_roll_description(out, roll_distance, 0);
+        }
+    };
+    movie_box(track, durations, sample_tables, |_| {})
+}
+
+/// The sample tables of `samples`, after the `SampleDescriptionBox`, in the
 /// order clause 7.3.4 recommends: `TimeToSampleBox`, `SampleToChunkBox`,
-/// `SampleSizeBox` and `ChunkOffsetBox`. Without samples, each has no
-/// entries.
-fn write_sample_tables(out: &mut Vec<u8>, sizes: &[u32], durations: &[u32], chunk_offset: u32) {
-    debug_assert_eq!(sizes.len(), durations.len());
-    let count = count(sizes);
+/// `SampleSizeBox` and `ChunkOffsetBox`, or `ChunkLargeOffsetBox`. Without
+/// samples, each has no entries.
+fn write_sample_tables<O>(out: &mut Vec<u8>, samples: &Samples<O>)
+where
+    O: Iterator<Item = u64> + Clone,
+{
+    let count = count(samples.sizes);
     // The TimeToSampleBox (clause 8.6.1.2): an entry for each run of
     // samples that last as long.
     write_full_box(out, b"stts", 0, 0, |out| {
-        put_entries(out, &runs(durations));
+        put_entries(out, samples.durations);
     });
-    // The SampleToChunkBox (clause 8.7.4): one chunk of every sample,
-    // described by the one sample entry.
-    //
-    // Spec gap: the standard leaves how samples are grouped into chunks
-    // to the writer. The track's samples lie one after another in the
-    // MediaDataBox, and there is no other track to interleave them
-    // with, so they are one chunk, whose offset is all the
-    // ChunkOffsetBox gives.
+    // The SampleToChunkBox (clause 8.7.4): an entry for each run of chunks
+    // of as many samples, all described by the one sample entry.
     write_full_box(out, b"stsc", 0, 0, |out| {
-        let chunks = u32::from(count > 0);
-        out.extend_from_slice(&chunks.to_be_bytes()); // entry_count
-        if count > 0 {
-            out.extend_from_slice(&1u32.to_be_bytes()); // first_chunk
-            out.extend_from_slice(&count.to_be_bytes()); // samples_per_chunk
+        let entries = u32::try_from(samples.chunks.len()).expect("fewer than 2^32 chunks");
+        out.extend_from_slice(&entries.to_be_bytes());
+        for &(first_chunk, samples_per_chunk) in samples.chunks {
+            out.extend_from_slice(&first_chunk.to_be_bytes());
+            out.extend_from_slice(&samples_per_chunk.to_be_bytes());
             out.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index
         }
     });
@@ -452,36 +520,55 @@ fn write_sample_tables(out: &mut Vec<u8>, sizes: &[u32], durations: &[u32], chun
     // (clauses 8.7.3.1 and 8.7.3.3); with one sample_size where every
     // sample is as long.
     write_full_box(out, b"stsz", 0, 0, |out| {
-        let sample_size = common_size(sizes).unwrap_or(0);
+        let sample_size = common_size(samples.sizes).unwrap_or(0);
         out.extend_from_slice(&sample_size.to_be_bytes());
         out.extend_from_slice(&count.to_be_bytes()); // sample_count
         if sample_size == 0 {
-            for &size in sizes {
+            for &size in samples.sizes {
                 out.extend_from_slice(&size.to_be_bytes()); // entry_size
             }
         }
     });
-    // The ChunkOffsetBox (clause 8.7.5): the one chunk's offset from
-    // the file's start.
-    write_full_box(out, b"stco", 0, 0, |out| {
-        let chunks = u32::from(count > 0);
-        out.extend_from_slice(&chunks.to_be_bytes()); // entry_count
-        if count > 0 {
-            out.extend_from_slice(&chunk_offset.to_be_bytes());
-        }
-    });
+    // The ChunkOffsetBox (clause 8.7.5), each chunk's offset from the
+    // file's start, or where an offset needs more than 32 bits, the
+    // ChunkLargeOffsetBox, whose offsets take 64: "At most one of these
+    // variants will occur".
+    let offsets = samples.chunk_offsets.clone();
+    let (entries, last) =
+        (offsets.clone()).fold((0u64, 0), |(entries, _), offset| (entries + 1, offset));
+    let entries = u32::try_from(entries).expect("fewer than 2^32 chunks");
+    if u32::try_from(last).is_ok() {
+        write_full_box(out, b"stco", 0, 0, |out| {
+            out.extend_from_slice(&entries.to_be_bytes());
+            for offset in offsets {
+                out.extend_from_slice(&(offset as u32).to_be_bytes());
+            }
+        });
+    } else {
+        write_full_box(out, b"co64", 0, 0, |out| {
+            out.extend_from_slice(&entries.to_be_bytes());
+            for offset in offsets {
+                out.extend_from_slice(&offset.to_be_bytes());
+            }
+        });
+    }
 }
 
-/// The runs of equal values in `durations`, each its length and the
-/// value: the `sample_count` and `sample_delta` of the entries of a
-/// `TimeToSampleBox`.
+/// Appends `duration` to `runs`, the runs of equal values before it, each
+/// its length and the value: the `sample_count` and `sample_delta` of the
+/// entries of a `TimeToSampleBox`.
+fn push_run(runs: &mut Vec<(u32, u32)>, duration: u32) {
+    match runs.last_mut() {
+        Some((count, delta)) if *delta == duration => *count += 1,
+        _ => runs.push((1, duration)),
+    }
+}
+
+/// The runs of equal values in `durations`, as [`push_run`] makes them.
 fn runs(durations: &[u32]) -> Vec<(u32, u32)> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for &duration in durations {
-        match runs.last_mut() {
-            Some((count, delta)) if *delta == duration => *count += 1,
-            _ => runs.push((1, duration)),
-        }
+        push_run(&mut runs, duration);
     }
     runs
 }

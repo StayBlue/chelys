@@ -4,10 +4,10 @@
 //! MP4 files (ISO/IEC 14496-14:2020) of one audio track, implemented from
 //! their specifications: packets of FLAC ([`flac`]), Opus ([`opus`]),
 //! AAC ([`aac`]: AAC-LC, HE-AAC and HE-AAC v2) and ALAC ([`alac`]) that any
-//! encoder made, which a [`Writer`] or a [`FragmentedWriter`] takes, and
-//! AAC coded from PCM by `chelys-aac` (`aac::encode`, with the feature
-//! `aac`). The `chelys`
-//! crate offers it as `chelys::mp4`.
+//! encoder made, which a [`Writer`], a [`StreamingWriter`] or a
+//! [`FragmentedWriter`] takes, and AAC coded from PCM by `chelys-aac`
+//! (`aac::encode`, with the feature `aac`). The `chelys` crate offers it
+//! as `chelys::mp4`.
 //!
 //! Clause references refer to ISO/IEC 14496-12:2026, the ISO base media
 //! file format, or where they name it, to ISO/IEC 14496-14:2020, the MP4
@@ -16,9 +16,9 @@
 //! the audio standards. FLAC, Opus and ALAC follow their mappings to the
 //! file format, as each module says.
 //!
-//! An AAC file is written whole, from its start to its end, so that it can be
-//! written where nothing can be sought, as a pipe; one of packets from
-//! another encoder has no `edts` where their delay is not given:
+//! A file written whole (`aac::encode::Encoder`, or a [`Writer`]) is
+//! written from its start to its end, its `moov` first; one of packets
+//! from another encoder has no `edts` where their delay is not given:
 //!
 //! ```text
 //! ftyp                  the brands: mp42, isom
@@ -84,6 +84,32 @@
 //! mdat                  its frames
 //! ```
 //!
+//! A file written as the packets come (a [`StreamingWriter`]) has the
+//! boxes of the file written whole, but its
+//! `moov` comes last, and its frames are in an `mdat` for each second of
+//! them, or in one `mdat` where the output can be sought, so that the
+//! frames need not be kept in memory until their sizes are known:
+//!
+//! ```text
+//! ftyp                  as above
+//! mdat                  the first second of frames
+//! mdat                  the next second
+//! ...
+//! moov                  as above, but:
+//!   ...
+//!           stsc        the frames of each chunk, each in its own mdat
+//!           stco        where each chunk starts, or co64 past 4 GiB
+//! ```
+//!
+//! or where the output can be sought:
+//!
+//! ```text
+//! ftyp                  as above
+//! free                  8 bytes, where the frames are under 4 GiB
+//! mdat                  the frames, its header written once they end
+//! moov                  as the file's written whole
+//! ```
+//!
 //! The file has no `ObjectDescriptorBox` (`'iods'`, ISO/IEC 14496-14,
 //! clause 6.2), which is optional, nor tags, such as a song's title: a
 //! `UserDataBox` for them would come last in the `moov`.
@@ -118,5 +144,8 @@ mod unfinished;
 
 pub use fragments::{FragmentOptions, LengthError};
 pub use movie::fragmented::{FragmentInfo, FragmentSink};
-pub use packets::{EndError, FinishError, FragmentedWriter, PacketError, PushError, Track, Writer};
+pub use packets::{
+    EndError, FinishError, FragmentedWriter, PacketError, PushError, StreamingPushError,
+    StreamingWriter, Track, Writer,
+};
 pub use unfinished::Unfinished;

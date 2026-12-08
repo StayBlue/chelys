@@ -263,7 +263,7 @@ impl FragmentedWriter {
             // The last packet lasts to the input's end, as the Opus mapping
             // has it (clause 4.3.4), and offers "in the case producing movie
             // fragments on the fly", where the edit list cannot give the end
-            // (clause 4.4); see `Writer::finish`. An AAC stream's last
+            // (clause 4.4); see `Track::presentation`. An AAC stream's last
             // packets last as long as the last frames of chelys's own
             // fragmented AAC files. Without a length, the end is that of the
             // last packet, and its duration is its own.

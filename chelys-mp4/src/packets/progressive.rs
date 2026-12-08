@@ -17,8 +17,9 @@ use crate::movie::progressive::write_file;
 /// per stream for a stream of several, an AAC `raw_data_block()`, or an
 /// ALAC packet. The packets are kept in memory
 /// until the file is written, its sample tables before them, as they
-/// describe each packet. A [`FragmentedWriter`](super::FragmentedWriter)
-/// writes a file as the packets come instead.
+/// describe each packet. A [`StreamingWriter`](super::StreamingWriter)
+/// writes a file as the packets come, its sample tables last, and a
+/// [`FragmentedWriter`](super::FragmentedWriter) a fragmented file.
 ///
 /// ```
 /// use chelys_mp4::{Writer, opus};
@@ -43,15 +44,23 @@ pub struct Writer {
     samples: u64,
 }
 
-/// Why a [`Writer`] could not write its file.
+/// Why a [`Writer`] or a [`StreamingWriter`] could not write its file.
+///
+/// [`StreamingWriter`]: crate::StreamingWriter
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum FinishError {
     /// The stream cannot end as asked: the length given is not one the
     /// packets present, or they end before their delay. See
-    /// [`Writer::finish`]. Nothing was written.
+    /// [`Writer::finish`] and [`StreamingWriter::finish`]. Nothing was
+    /// written.
+    ///
+    /// [`StreamingWriter::finish`]: crate::StreamingWriter::finish
     End(EndError),
-    /// The output failed.
+    /// The output failed, or of a [`StreamingWriter`], failed before, or
+    /// does not write where it is sought.
+    ///
+    /// [`StreamingWriter`]: crate::StreamingWriter
     Io(io::Error),
 }
 
@@ -201,48 +210,10 @@ impl Writer {
         length: Option<u64>,
         out: &mut W,
     ) -> Result<(), FinishError> {
-        let track = &self.track;
         let last = self.durations.last().copied();
-        let end = (track.end(length, self.samples, last)).map_err(FinishError::End)?;
-        let mut audio = track.audio_track(Some(&self.sizes));
-        let presented = match last {
-            // Spec reading: the Opus mapping has the last sample last only
-            // to the input's end, "the duration of the last Opus sample of an
-            // Opus bitstream is given by multiplying the number of the valid
-            // samples by the value produced by dividing the value of the
-            // timescale field in the Media Header Box by 48000" (clause
-            // 4.3.4); but its example keeps the last sample's whole duration,
-            // 18 samples of 1920 and a media of 34560, and ends the
-            // presentation with the edit alone, of `segment_duration` 33600
-            // from `media_time` 312 (clause 4.7). The file written whole
-            // follows the example, as AAC's does: its edit gives the end. The
-            // last sample's duration is what clause 4.4 offers where the edit
-            // cannot give the end, "in the case producing movie fragments on
-            // the fly", which the fragmented file does (see
-            // `FragmentedWriter::finish`).
-            //
-            // Settled by decoding with ffmpeg and GStreamer (`qtdemux`,
-            // `opusdec`, `audiosegmentclip`; black box): both present
-            // the files of the example's form from the pre-skip to the
-            // input's end, to the sample, as ffmpeg presents the Ogg Opus
-            // files the packets came in, though ffmpeg n9.1 presents
-            // nothing of an input no longer than the pre-skip; ffmpeg
-            // decodes them to exactly the samples of the Ogg Opus files,
-            // and GStreamer, whose libopus decodes otherwise, to within
-            // 2^-11 of them. The
-            // conformance tests are
-            // `ffmpeg_decodes_opus_in_mp4_files_as_the_ogg_opus_files` and
-            // `gstreamer_decodes_opus_in_mp4_files_as_the_ogg_opus_files`.
-            Some(_) => end - track.delay(),
-            // Spec reading: a stream of no packets is a track of no samples,
-            // which needs no edit to present nothing; the Opus mapping's
-            // edit list, which "shall be present", leaves out priming
-            // samples that such a track does not have.
-            None => {
-                audio.delay = None;
-                0
-            }
-        };
+        let (audio, presented) = (self.track)
+            .presentation(length, self.samples, last, &self.sizes)
+            .map_err(FinishError::End)?;
         write_file(
             &audio,
             &self.sizes,

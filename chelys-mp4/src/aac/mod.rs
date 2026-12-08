@@ -6,7 +6,8 @@
 //! the samples of an `'mp4a'` track, which its `AudioSpecificConfig()`
 //! describes. The frames are either made by any encoder and given as they
 //! are, with their configuration ([`Config`]), to a
-//! [`Writer`](crate::Writer) or a [`FragmentedWriter`](crate::FragmentedWriter),
+//! [`Writer`](crate::Writer), a [`StreamingWriter`](crate::StreamingWriter)
+//! or a [`FragmentedWriter`](crate::FragmentedWriter),
 //! or coded from PCM by chelys's own encoder, with the feature `aac`
 //! (`encode`).
 
