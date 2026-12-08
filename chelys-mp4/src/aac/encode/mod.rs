@@ -4,16 +4,21 @@
 //! chelys's own AAC encoder into an MP4 file: PCM coded by
 //! [`chelys_aac::Encoder`] as raw frames, which the file holds as they are
 //! coded, its track described as it is of any AAC stream (see
-//! [`aac`](super)). An [`Encoder`] writes the file whole, and a
+//! [`aac`](super)). An [`Encoder`] writes the file whole, a
+//! [`StreamingEncoder`] as the frames come, its sample tables last, and a
 //! [`FragmentedEncoder`] as fragments, as the frames come.
 
 mod fragmented;
 mod progressive;
+mod streaming;
 
 pub use fragmented::{EncodeError, FragmentedEncoder};
 pub use progressive::{Encoded, Encoder};
+pub use streaming::{StreamingEncodeError, StreamingEncoder};
 
 use super::Stream;
+use crate::bitrate::{avg_bitrate, max_bitrate};
+use crate::movie::AudioTrack;
 
 /// The encoder of raw frames of the stream `config` asks for.
 fn raw_encoder(config: chelys_aac::Config) -> Result<chelys_aac::Encoder, chelys_aac::ConfigError> {
@@ -51,6 +56,26 @@ fn edit_delay(encoder: &chelys_aac::Encoder) -> u32 {
 }
 
 impl Stream {
+    /// The track of the stream's frames, of `sizes`, coded at a constant
+    /// rate if `constant_rate`, whose edit leaves out `delay`: its
+    /// `ES_Descriptor`'s bitrates measured on the frames.
+    //
+    // Spec reading: avgBitrate "shall be set to zero" "For streams with
+    // variable bitrate". A stream coded at a constant rate, the bit
+    // reservoir (ISO/IEC 13818-7, clause 8.2.3.2) letting its frames vary
+    // about the mean, is not one: its average is given, measured over the
+    // stream. Rate::is_constant decides which a stream is, so that a rate
+    // of another kind is decided there.
+    fn track_of_frames(&self, sizes: &[u32], constant_rate: bool, delay: u32) -> AudioTrack {
+        let (frame_samples, sample_rate) = (self.frame_samples, self.sample_rate);
+        let avg_bitrate = avg_bitrate(sizes, frame_samples, sample_rate);
+        self.track(
+            max_bitrate(sizes, frame_samples, sample_rate),
+            if constant_rate { avg_bitrate } else { 0 },
+            Some(delay),
+        )
+    }
+
     fn of(encoder: &chelys_aac::Encoder) -> Self {
         Self {
             sample_rate: encoder.sample_rate(),

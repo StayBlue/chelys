@@ -10,7 +10,6 @@ use chelys_aac::{Config, ConfigError, Finished, FrameSink, NonFiniteSample, Samp
 use super::{edit_delay, raw_encoder};
 use crate::Unfinished;
 use crate::aac::Stream;
-use crate::bitrate::{avg_bitrate, max_bitrate};
 use crate::movie::AudioTrack;
 use crate::movie::progressive::write_file;
 
@@ -25,8 +24,9 @@ use crate::movie::progressive::write_file;
 /// The frames are kept in memory until [`finish`](Self::finish) writes the
 /// file, its sample tables before them, as they describe each frame: about
 /// the bitrate times the duration, 4.8 MB for five minutes at 128 kbit/s.
-/// A [`FragmentedEncoder`](super::FragmentedEncoder) writes a file as the
-/// frames come instead.
+/// A [`StreamingEncoder`](super::StreamingEncoder) writes a file as the
+/// frames come, its sample tables last, and a
+/// [`FragmentedEncoder`](super::FragmentedEncoder) a fragmented file.
 pub struct Encoder {
     encoder: chelys_aac::Encoder,
     /// Whether the stream is coded at a constant rate, which sets its
@@ -143,20 +143,8 @@ impl Encoder {
         let stream = Stream::of(&encoder);
         let delay = edit_delay(&encoder);
         let finished = encoder.finish(&mut frames);
-        // Spec reading: avgBitrate "shall be set to zero" "For streams with
-        // variable bitrate". A stream coded at a constant rate, the bit
-        // reservoir (ISO/IEC 13818-7, clause 8.2.3.2) letting its frames
-        // vary about the mean, is not one: its average is given, measured
-        // over the stream. Rate::is_constant decides which a stream is, so
-        // that a rate of another kind is decided there.
-        let (frame_samples, sample_rate) = (stream.frame_samples, stream.sample_rate);
-        let avg_bitrate = avg_bitrate(&frames.sizes, frame_samples, sample_rate);
-        let track = stream.track(
-            max_bitrate(&frames.sizes, frame_samples, sample_rate),
-            if constant_rate { avg_bitrate } else { 0 },
-            Some(delay),
-        );
-        let durations = vec![frame_samples; frames.sizes.len()];
+        let track = stream.track_of_frames(&frames.sizes, constant_rate, delay);
+        let durations = vec![stream.frame_samples; frames.sizes.len()];
         Encoded {
             track,
             frames,

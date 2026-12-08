@@ -84,8 +84,8 @@
 //! mdat                  its frames
 //! ```
 //!
-//! A file written as the packets come (a [`StreamingWriter`]) has the
-//! boxes of the file written whole, but its
+//! A file written as the stream comes (`aac::encode::StreamingEncoder`, or
+//! a [`StreamingWriter`]) has the boxes of the file written whole, but its
 //! `moov` comes last, and its frames are in an `mdat` for each second of
 //! them, or in one `mdat` where the output can be sought, so that the
 //! frames need not be kept in memory until their sizes are known:

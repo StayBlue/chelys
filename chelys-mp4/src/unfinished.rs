@@ -15,7 +15,8 @@ use std::fmt;
 /// `aac::encode::Encoded`, which writes the file again.
 /// [`StreamingWriter::finish`] gives the writer back as it was where the
 /// stream cannot end as asked, and where its output failed, a writer that
-/// only gives the output back.
+/// only gives the output back; `aac::encode::StreamingEncoder::finish`,
+/// whose output failed, gives the output back.
 ///
 /// [`Writer::finish`]: crate::Writer::finish
 /// [`FragmentedWriter::finish`]: crate::FragmentedWriter::finish
