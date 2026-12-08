@@ -133,6 +133,19 @@ impl Chunker {
             // number; and each sample over CHUNK_BYTES adds up to three
             // runs: the chunk it ends early, its own, and the full chunks
             // after it.
+            //
+            // Settled by decoding with ffmpeg, GStreamer (`qtdemux`, with
+            // `avdec_aac`, `flacdec`, `opusdec` or `avdec_alac`, and
+            // `audiosegmentclip`) and, of AAC, FAAD2 (black box): each reads
+            // the chunks through their MediaDataBoxes to the MovieBox after
+            // them, of chunks lowered for CHUNK_BYTES too, and decodes them
+            // to exactly what it decodes of the file written whole (see
+            // `aac_streamed_by_the_encoder_decodes_as_written_whole`,
+            // `aac_packets_streamed_decode_as_written_whole`,
+            // `flac_streamed_decodes_as_written_whole`,
+            // `alac_streamed_decodes_as_written_whole` and
+            // `opus_streamed_decodes_as_written_whole` in
+            // chelys-conformance's `mp4_streaming`).
             self.per_chunk = timescale.div_ceil(duration.max(1)).max(1);
         }
         if sample.len() > CHUNK_BYTES {
@@ -269,7 +282,12 @@ impl<W: Write> StreamingFile<W> {
         self.out.write(&file_type_box(&self.brands))?;
         // Spec reading: a file of no samples has no MediaDataBox, which "A
         // presentation may contain zero or more" of (clause 8.1.1.1), where
-        // the file written whole has an empty one.
+        // the file written whole has an empty one. Settled by decoding
+        // with ffmpeg and GStreamer (`qtdemux` and `avdec_alac`; black box):
+        // ffmpeg decodes it to no sample, as it does the file written whole,
+        // and GStreamer finds no stream it can play in either (see
+        // `files_of_no_packet_and_of_one_decode_as_written_whole` in
+        // chelys-conformance's `mp4_streaming`).
         if samples && matches!(self.layout, Layout::Seekable { .. }) {
             // A FreeSpaceBox of the room, which the header replaces.
             let mut room = Vec::with_capacity(RESERVED);
@@ -393,6 +411,14 @@ fn chunk_offsets<'a>(
 /// `FreeSpaceBox` of 8 bytes and the box's compact header, or where its
 /// size passes 32 bits, its header with a 64-bit `largesize`.
 fn media_data_header_in_room(payload_len: u64) -> [u8; RESERVED] {
+    // Settled by decoding with ffmpeg, GStreamer (`qtdemux`, with its
+    // decoders as in `Chunker::push`) and, of AAC, FAAD2 (black box): each
+    // reads past the FreeSpaceBox and the compact header to the MovieBox,
+    // and decodes the samples to exactly what it decodes of the file written
+    // whole (see the tests named in `Chunker::push`). ffmpeg and GStreamer
+    // (`qtdemux` and `checksumsink`) read past the 64-bit header too, to the
+    // MovieBox (see `files_past_4_gib_give_64_bit_offsets` in
+    // chelys-conformance's `mp4_streaming`).
     let header = boxes::media_data_header(payload_len);
     let mut room = [0; RESERVED];
     match header.len() {

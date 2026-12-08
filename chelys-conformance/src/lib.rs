@@ -15,11 +15,12 @@
 //! ffmpeg n9.1, and for MP4 files with ffmpeg n9.1 and GStreamer 1.28.9,
 //! through `qtdemux`, gst-libav 1.28.9's `avdec_aac` and `avdec_alac`,
 //! gst-plugins-good 1.28.9's `flacdec`, gst-plugins-base 1.28.9's
-//! `opusdec`, and `audiosegmentclip` (see [`gstreamer`]); other versions
-//! could decode differently. `avdec_aac` and `avdec_alac` wrap the
-//! system's ffmpeg decoders, those of ffmpeg n9.1, so that GStreamer's
-//! evidence of AAC and ALAC is of its reading of the file, not of an
-//! independent decoder; `flacdec` wraps libFLAC, and `opusdec` libopus.
+//! `opusdec`, `audiosegmentclip`, and gst-plugins-bad 1.28.9's
+//! `checksumsink` (see [`gstreamer`]); other versions could decode
+//! differently. `avdec_aac` and `avdec_alac` wrap the system's ffmpeg
+//! decoders, those of ffmpeg n9.1, so that GStreamer's evidence of AAC and
+//! ALAC is of its reading of the file, not of an independent decoder;
+//! `flacdec` wraps libFLAC, and `opusdec` libopus.
 //!
 //! The FLAC, Opus, AAC-LC and ALAC packets that `chelys-mp4`'s tests write
 //! in MP4 files, and the Opus packets that `chelys-ogg`'s write in Ogg

@@ -533,6 +533,12 @@ where
     // file's start, or where an offset needs more than 32 bits, the
     // ChunkLargeOffsetBox, whose offsets take 64: "At most one of these
     // variants will occur".
+    //
+    // Settled by decoding with ffmpeg and GStreamer (`qtdemux` and
+    // `checksumsink`; black box): both read the samples at the large
+    // offsets of a file of more than 4 GiB, ffprobe from where it reports
+    // them, past 4 GiB (see `files_past_4_gib_give_64_bit_offsets` in
+    // chelys-conformance's `mp4_streaming`).
     let offsets = samples.chunk_offsets.clone();
     let (entries, last) =
         (offsets.clone()).fold((0u64, 0), |(entries, _), offset| (entries + 1, offset));
