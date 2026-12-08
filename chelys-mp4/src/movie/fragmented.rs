@@ -202,7 +202,9 @@ impl Fragmenter {
     /// `padding`, the samples they decode to past the input's end, less
     /// than they all decode to. Those before the first that is shortened,
     /// and before the one that a frame shortened to 0 samples follows, are
-    /// taken as [`push_frame`](Self::push_frame) takes a frame.
+    /// taken as [`push_frame`](Self::push_frame) takes a frame; and where
+    /// the rest would take the fragment past [`MAX_FRAMES`], the fragment
+    /// before them is written first.
     ///
     /// Spec reading: in a stream that ends with padding, as AAC's and
     /// Opus's do, the last frame's `sample_duration` is shorter than the
@@ -290,6 +292,13 @@ impl Fragmenter {
         let mut fragments = Vec::new();
         for (frame, duration) in held.iter().take(first) {
             fragments.extend(self.push_frame(frame, *duration));
+        }
+        // Where the frames from `first` on would take the fragment past
+        // MAX_FRAMES, it ends before them, with a frame at least; and the
+        // last starts with the frame at `first`, which lasts a sample at
+        // least.
+        if !self.sizes.is_empty() && self.sizes.len() + (held.len() - first) > MAX_FRAMES {
+            fragments.push(self.write());
         }
         for ((frame, _), &duration) in held.iter().zip(&durations).skip(first) {
             self.gather(frame, duration);
@@ -756,6 +765,47 @@ mod tests {
         let fragment = one(fragmenter.finish(&held, 2000));
         assert_eq!(fragment.info.frames, 102);
         assert_eq!(fragment.info.duration, 101 * 2048 + 48);
+    }
+
+    /// `MAX_FRAMES - 1` frames gathered, with frames held that end with
+    /// one past the input's end, end the fragment before the last, as the
+    /// two would take it past MAX_FRAMES; with one frame held, they fill
+    /// the last fragment to MAX_FRAMES.
+    #[test]
+    fn the_last_frames_held_keep_a_fragment_within_max_frames() {
+        for fragment_samples in [Some(NonZeroU32::MAX), None] {
+            let mut one_sample = track(44_100);
+            one_sample.default_duration = 1;
+            // As push_frame would gather them, of no bytes and a sample
+            // each, without the time it takes.
+            let gathered = |fragmenter: &mut Fragmenter| {
+                fragmenter.sizes.resize(MAX_FRAMES - 1, 0);
+                fragmenter.durations.resize(MAX_FRAMES - 1, 1);
+                fragmenter.time_gathered = MAX_FRAMES as u64 - 1;
+            };
+            let mut fragmenter = Fragmenter::new(&one_sample, fragment_samples);
+            gathered(&mut fragmenter);
+            let held = [(vec![1], 1024), (vec![2], 1024)];
+            let fragments = fragmenter.finish(&held, 1024 + 500);
+            let infos: Vec<_> = fragments.iter().map(|f| f.info).collect();
+            let before = MAX_FRAMES as u64 - 1;
+            assert_eq!(infos.len(), 2, "{fragment_samples:?}");
+            assert_eq!(
+                (infos[0].frames as u64, infos[0].duration),
+                (before, before)
+            );
+            assert_eq!((infos[1].frames, infos[1].duration), (2, 524));
+            assert_eq!(infos[1].decode_time, before);
+            let trun = find(&fragments[1].bytes, &[b"moof", b"traf", b"trun"]);
+            assert_eq!(&words(trun.payload)[2..], [524, 0]);
+            drop(fragments);
+
+            let mut fragmenter = Fragmenter::new(&one_sample, fragment_samples);
+            gathered(&mut fragmenter);
+            let fragment = one(fragmenter.finish(&[(vec![1], 1024)], 500));
+            assert_eq!(fragment.info.frames as usize, MAX_FRAMES);
+            assert_eq!(fragment.info.duration, before + 524);
+        }
     }
 
     #[test]

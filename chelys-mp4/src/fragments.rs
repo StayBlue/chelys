@@ -19,6 +19,9 @@ use std::num::NonZeroU32;
 /// when called, its `finish` ends the last, and a fragment ends once it
 /// has 2^24 frames (16 777 216), the most that one holds: about 99 hours of
 /// AAC-LC at 48 kHz, or 23 minutes of FLAC blocks of 16 samples at 192 kHz.
+/// `finish` keeps the stream's last frames, those that end with the input,
+/// in its last fragment: where they would take the fragment before them
+/// past 2^24 frames, it ends that fragment first, with fewer.
 ///
 /// A fragment's frames are held in memory until it ends, with 8 bytes for
 /// each frame besides its own; while the fragment is written, they take
@@ -73,9 +76,10 @@ impl FragmentOptions {
     }
 
     /// Has fragments end only where the caller ends them: at each call of
-    /// the encoder's or writer's `end_fragment`, and at its `finish`, whose
-    /// last fragment holds every frame not yet written; and once a fragment
-    /// has 2^24 frames.
+    /// the encoder's or writer's `end_fragment`, and at its `finish`, which
+    /// writes every frame not yet written, in one last fragment or, where
+    /// the stream's last frames would take it past 2^24 frames, in two; and
+    /// once a fragment has 2^24 frames.
     ///
     /// `end_fragment` ends the fragment at the frames written, not at the
     /// latest input: a [`FragmentedWriter`](crate::FragmentedWriter) holds
