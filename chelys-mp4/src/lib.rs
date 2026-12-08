@@ -53,7 +53,8 @@
 //! ```
 //!
 //! A fragmented file (`aac::encode::FragmentedEncoder`) is written as the frames
-//! come, as an init segment and then fragments of about a second each:
+//! come, as an init segment and then fragments, by default of about a second
+//! each:
 //!
 //! ```text
 //! ftyp                  as above

@@ -5,7 +5,6 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::num::NonZeroU32;
 
 use super::{EndError, PacketError, Track};
 use crate::Unfinished;
@@ -14,9 +13,10 @@ use crate::movie::fragmented::{FragmentSink, Fragmenter, init_segment};
 
 /// Writes packets of FLAC, Opus, AAC-LC or ALAC, which any encoder made, as a
 /// fragmented MP4 file (ISO/IEC 14496-12, clause 8.8), written as the
-/// packets come: its [`init_segment`](Self::init_segment), then fragments
-/// of about a second each, which a [`FragmentSink`] takes, so that the
-/// file can be sent or played as the stream is encoded, as over HLS.
+/// packets come: its [`init_segment`](Self::init_segment), then fragments,
+/// by default of about a second each (see [`FragmentOptions`]), which a
+/// [`FragmentSink`] takes, so that the file can be sent or played as the
+/// stream is encoded, as over HLS.
 ///
 /// Where the input's length is declared in advance
 /// ([`FragmentOptions::length`]), the file gives a player its exact length,
@@ -124,13 +124,13 @@ impl FragmentedWriter {
     pub fn new(track: impl Into<Track>, options: FragmentOptions) -> Self {
         let track = track.into();
         let audio = track.audio_track(None);
-        let one_second = NonZeroU32::new(audio.timescale).expect("a timescale");
-        let fragment_samples = options.fragment_samples.unwrap_or(one_second);
+        let fragment_samples = options.fragment_samples_at(audio.timescale);
+        let length = options.declared_length();
         Self {
             fragmenter: Fragmenter::new(&audio, fragment_samples),
-            init_segment: init_segment(&audio, options.length),
+            init_segment: init_segment(&audio, length),
             track,
-            length: options.length,
+            length,
             held: VecDeque::new(),
             last: None,
             samples: 0,
@@ -227,10 +227,14 @@ impl FragmentedWriter {
 
     /// Ends the fragment being gathered now, and gives it to `out`, if it
     /// has a packet: a fragment always has one, so that this does nothing
-    /// where no packet has been written since the last. The next fragment
-    /// ends where it would have, at the next multiple of the fragments'
-    /// duration past this one's end. Of a stream that ends with padding,
-    /// the latest packet, or two, which are held, are not in the fragment.
+    /// where no packet has been written since the last. Of a stream that
+    /// ends with padding, the latest packet, or two, which are held, are not
+    /// in the fragment.
+    ///
+    /// The next fragment ends where it would have, at the next multiple of
+    /// the fragments' duration past this one's end; or, where fragments are
+    /// [`manual`](FragmentOptions::manual), at the next call, at
+    /// [`finish`](Self::finish), or at 2^24 packets.
     pub fn end_fragment<O: FragmentSink + ?Sized>(&mut self, out: &mut O) {
         if let Some(fragment) = self.fragmenter.flush() {
             out.fragment(&fragment.bytes, fragment.info);
@@ -626,6 +630,143 @@ mod tests {
         assert_eq!(traf(0).kinds(), ["tfhd", "tfdt", "trun"]);
         assert_eq!(u32_at(traf(0)[2].payload, 0) & 0x100, 0);
         assert_eq!(u32_at(traf(2)[2].payload, 0) & 0x100, 0x100);
+    }
+
+    /// The file and the fragments' infos of `packets` given in turn, with
+    /// `end_fragment` called after each packet whose index `ends` holds;
+    /// and after which packet each fragment came, `packets.len()` for
+    /// those that `finish` gives.
+    fn write_ending(
+        writer: FragmentedWriter,
+        packets: &[Vec<u8>],
+        ends: &[usize],
+    ) -> (Vec<u8>, Vec<FragmentInfo>, Vec<usize>) {
+        struct Fragments(Vec<(Vec<u8>, FragmentInfo)>);
+        impl FragmentSink for Fragments {
+            fn fragment(&mut self, fragment: &[u8], info: FragmentInfo) {
+                self.0.push((fragment.to_vec(), info));
+            }
+        }
+        let mut writer = writer;
+        let mut fragments = Fragments(Vec::new());
+        let mut after = Vec::new();
+        for (i, packet) in packets.iter().enumerate() {
+            writer.push(packet, &mut fragments).unwrap();
+            if ends.contains(&i) {
+                writer.end_fragment(&mut fragments);
+            }
+            after.resize(fragments.0.len(), i);
+        }
+        let mut file = writer.init_segment().to_vec();
+        writer.finish(&mut fragments).unwrap();
+        let fragments = fragments.0;
+        after.resize(fragments.len(), packets.len());
+        for (bytes, _) in &fragments {
+            file.extend_from_slice(bytes);
+        }
+        let infos = fragments.iter().map(|&(_, info)| info).collect();
+        (file, infos, after)
+    }
+
+    /// Streams of packets, with and without padding, of a declared length.
+    fn streams() -> Vec<(&'static str, Track, Vec<Vec<u8>>, u64)> {
+        let flac = flac::Config::from_streaminfo(&streaminfo(1000, 1000, 8_000, 1, 16)).unwrap();
+        let mut flac_frames: Vec<Vec<u8>> = (0..30).map(|i| flac_frame(1000, 30 + i % 3)).collect();
+        flac_frames.push(flac_frame(17, 10));
+        let opus = opus::Config::new(2, 312).unwrap();
+        let opus_packets: Vec<Vec<u8>> = (0..130).map(|i| opus_packet(10 + i % 7)).collect();
+        #[allow(unused_mut)]
+        let mut streams = vec![
+            ("flac", flac.into(), flac_frames, 30_017),
+            ("opus", opus.into(), opus_packets, 130 * 960 - 312 - 500),
+        ];
+        #[cfg(feature = "aac")]
+        {
+            use crate::packets::progressive::tests::tone;
+            use chelys_aac::{Config, Framing, Profile, Rate};
+            let rate = Rate::Constant {
+                bits_per_second: 48_000,
+            };
+            let len = 2 * 44_100 + 333;
+            for (name, profile) in [("aac-lc", Profile::Lc), ("he-aac", Profile::He)] {
+                let config = Config::new(44_100, 2, rate).profile(profile);
+                let mut raw = chelys_aac::Encoder::new(config.framing(Framing::Raw)).unwrap();
+                let asc = raw.audio_specific_config();
+                let delay = raw.delay() as u32;
+                let pre_roll = raw.pre_roll() as u16;
+                let mut frames: Vec<Vec<u8>> = Vec::new();
+                let mut sink = |frame: &[u8]| frames.push(frame.to_vec());
+                raw.encode_interleaved(&tone(len), &mut sink).unwrap();
+                raw.finish(&mut sink);
+                let config = crate::aac::Config::from_audio_specific_config(&asc, Some(delay))
+                    .unwrap()
+                    .pre_roll(pre_roll);
+                streams.push((name, config.into(), frames, len as u64));
+            }
+        }
+        streams
+    }
+
+    /// Manual fragments end only at `end_fragment` and at `finish`: with no
+    /// call, the one fragment holds every packet; with calls after the
+    /// packets after which fragments of a second came, the file is that of
+    /// fragments of a second, byte for byte, packets held or not.
+    #[test]
+    fn manual_fragments_end_where_asked() {
+        for (name, track, packets, length) in streams() {
+            let automatic = FragmentOptions::default().length(length);
+            let manual = FragmentOptions::default().length(length).manual();
+            let (expected, expected_infos, after) = write_ending(
+                FragmentedWriter::new(track.clone(), automatic),
+                &packets,
+                &[],
+            );
+            assert!(expected_infos.len() > 2, "{name}");
+            let (file, infos, _) =
+                write_ending(FragmentedWriter::new(track.clone(), manual), &packets, &[]);
+            assert_eq!(media_data(&file), packets.concat(), "{name}");
+            assert_eq!(infos.len(), 1, "{name}");
+            assert_eq!(infos[0].frames as usize, packets.len(), "{name}");
+            let total: u64 = expected_infos.iter().map(|info| info.duration).sum();
+            assert_eq!(infos[0].duration, total, "{name}");
+            let (file, infos, _) = write_ending(
+                FragmentedWriter::new(track.clone(), manual),
+                &packets,
+                &after,
+            );
+            assert!(file == expected, "{name}");
+            assert_eq!(infos, expected_infos, "{name}");
+        }
+    }
+
+    /// `end_fragment` does nothing in manual mode while the packets given
+    /// since the last fragment are all held, as the latest of a stream that
+    /// ends with padding are; and ends a fragment of the first packet not
+    /// held.
+    #[test]
+    fn manual_fragments_hold_no_packet_held() {
+        for (name, track, packets, length) in streams() {
+            let held = if track.ends_with_padding() {
+                track.held_packets()
+            } else {
+                0
+            };
+            let options = FragmentOptions::default().length(length).manual();
+            let mut writer = FragmentedWriter::new(track.clone(), options);
+            let mut nothing = Vec::new();
+            for packet in &packets[..held] {
+                writer.push(packet, &mut nothing).unwrap();
+                writer.end_fragment(&mut nothing);
+            }
+            writer.push(&packets[held], &mut nothing).unwrap();
+            assert!(nothing.is_empty(), "{name}");
+            let mut infos = Vec::new();
+            let mut out = |_: &[u8], info: FragmentInfo| infos.push(info);
+            writer.end_fragment(&mut out);
+            writer.end_fragment(&mut out);
+            assert_eq!(infos.len(), 1, "{name}");
+            assert_eq!(infos[0].frames, 1, "{name}");
+        }
     }
 
     #[test]

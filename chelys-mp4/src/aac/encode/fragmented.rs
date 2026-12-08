@@ -4,7 +4,6 @@
 //! The fragmented MP4 file, written as the stream is coded.
 
 use std::fmt;
-use std::num::NonZeroU32;
 
 use crate::fragments::{FragmentOptions, LengthError};
 
@@ -45,10 +44,10 @@ impl std::error::Error for EncodeError {}
 
 /// Encodes PCM as AAC, as [`chelys_aac::Encoder`] does, into a
 /// fragmented MP4 file (ISO/IEC 14496-12, clause 8.8), written as the
-/// frames come: its [`init_segment`](Self::init_segment), then fragments
-/// of about a second each, which a [`FragmentSink`] takes, so that the
-/// file can be sent or played as it is encoded, and little of it is held
-/// in memory.
+/// frames come: its [`init_segment`](Self::init_segment), then fragments,
+/// by default of about a second each (see [`FragmentOptions`]), which a
+/// [`FragmentSink`] takes, so that the file can be sent or played as it is
+/// encoded, and no more than a fragment of it is held in memory.
 ///
 /// Where the input's length is declared in advance
 /// ([`FragmentOptions::length`]), the file gives a player its exact length
@@ -73,7 +72,13 @@ impl std::error::Error for EncodeError {}
 /// carries the header of SBR, and under HE-AAC v2 that of parametric
 /// stereo, where the configuration's
 /// [`independent_frames_every`](chelys_aac::Config::independent_frames_every)
-/// is given the fragments' duration in samples.
+/// is given the fragments' duration in samples. Where fragments are
+/// [`manual`](FragmentOptions::manual), a fragment starts with such a frame
+/// only where the caller ends the one before it just before a frame that
+/// option chooses, the frame whose start is nearest a multiple of its
+/// duration (see [`FragmentInfo`](crate::FragmentInfo) for the frames
+/// written), or where every frame carries the headers, as a duration of at
+/// most 2048 samples has them.
 ///
 /// ```
 /// use chelys_aac::{Config, Rate};
@@ -144,13 +149,13 @@ impl FragmentedEncoder {
         let stream = Stream::of(&encoder);
         let (max_bitrate, avg_bitrate) = bitrates_before(config.rate(), &stream);
         let track = stream.track(max_bitrate, avg_bitrate, Some(edit_delay(&encoder)));
-        let one_second = NonZeroU32::new(stream.sample_rate).expect("a sample rate");
-        let fragment_samples = options.fragment_samples.unwrap_or(one_second);
+        let fragment_samples = options.fragment_samples_at(track.timescale);
+        let length = options.declared_length();
         Ok(Self {
             fragmenter: Fragmenter::new(&track, fragment_samples),
-            init_segment: init_segment(&track, options.length),
+            init_segment: init_segment(&track, length),
             encoder,
-            length: options.length,
+            length,
             samples: 0,
         })
     }
@@ -255,13 +260,16 @@ impl FragmentedEncoder {
 
     /// Ends the fragment being gathered now, and gives it to `out`, if it
     /// has a frame: a fragment always has one, so that this does nothing
-    /// where no frame has been coded since the last. The next fragment ends
-    /// where it would have, at the next multiple of the fragments' duration
-    /// past this one's end.
+    /// where no frame has been coded since the last.
     ///
     /// Only frames coded are written, and a frame is coded only once the
     /// encoder has the input it looks ahead to (see [`chelys_aac::Encoder`]):
     /// the latest input, a frame or two of it, is not yet in the fragment.
+    ///
+    /// The next fragment ends where it would have, at the next multiple of
+    /// the fragments' duration past this one's end; or, where fragments are
+    /// [`manual`](FragmentOptions::manual), at the next call, at
+    /// [`finish`](Self::finish), or at 2^24 frames.
     pub fn end_fragment<O: FragmentSink + ?Sized>(&mut self, out: &mut O) {
         if let Some(fragment) = self.fragmenter.flush() {
             out.fragment(&fragment.bytes, fragment.info);
@@ -560,6 +568,142 @@ mod tests {
         // The first second ends at its 43rd frame, and the second at its 86th.
         assert_eq!(frames, [10, 33, 43, finished.frames as u32 - 86]);
         assert_eq!(infos.last().unwrap().sequence_number, 4);
+    }
+
+    /// The fragmented file of `pcm` in calls of 256 samples, with
+    /// `end_fragment` called after each call whose index `ends` holds; what
+    /// each fragment holds; and after which call each fragment came, the
+    /// number of calls for those `finish` gives.
+    fn fragmented_ending(
+        config: Config,
+        options: FragmentOptions,
+        pcm: &[f32],
+        ends: &[usize],
+    ) -> (Vec<u8>, Vec<crate::FragmentInfo>, Vec<usize>) {
+        struct Fragments(Vec<(Vec<u8>, crate::FragmentInfo)>);
+        impl FragmentSink for Fragments {
+            fn fragment(&mut self, fragment: &[u8], info: crate::FragmentInfo) {
+                self.0.push((fragment.to_vec(), info));
+            }
+        }
+        let mut encoder = FragmentedEncoder::new(config, options).unwrap();
+        let mut file = encoder.init_segment().to_vec();
+        let mut fragments = Fragments(Vec::new());
+        let mut after = Vec::new();
+        let calls: Vec<&[f32]> = pcm.chunks(256 * encoder.channels()).collect();
+        for (i, part) in calls.iter().enumerate() {
+            encoder.encode_interleaved(part, &mut fragments).unwrap();
+            if ends.contains(&i) {
+                encoder.end_fragment(&mut fragments);
+            }
+            after.resize(fragments.0.len(), i);
+        }
+        encoder.finish(&mut fragments).unwrap();
+        after.resize(fragments.0.len(), calls.len());
+        for (bytes, _) in &fragments.0 {
+            file.extend_from_slice(bytes);
+        }
+        let infos = fragments.0.iter().map(|&(_, info)| info).collect();
+        (file, infos, after)
+    }
+
+    /// The frames that the encoder codes in each of those calls, and then
+    /// as it finishes, and their bytes, one after another.
+    fn frames_per_call(config: Config, pcm: &[f32]) -> (Vec<u32>, Vec<u8>) {
+        struct Count(u32, Vec<u8>);
+        impl FrameSink for Count {
+            fn frame(&mut self, frame: &[u8]) {
+                self.0 += 1;
+                self.1.extend_from_slice(frame);
+            }
+        }
+        let mut encoder = raw_encoder(config).unwrap();
+        let mut count = Count(0, Vec::new());
+        let mut counts = Vec::new();
+        for part in pcm.chunks(256 * encoder.channels()) {
+            encoder.encode_interleaved(part, &mut count).unwrap();
+            counts.push(std::mem::take(&mut count.0));
+        }
+        encoder.finish(&mut count);
+        counts.push(count.0);
+        (counts, count.1)
+    }
+
+    fn he() -> Config {
+        Config::new(
+            44_100,
+            2,
+            Rate::Constant {
+                bits_per_second: 48_000,
+            },
+        )
+        .profile(chelys_aac::Profile::He)
+    }
+
+    /// Manual fragments end only at `end_fragment` and at `finish`: with no
+    /// call, the one fragment holds every frame; with calls, each holds the
+    /// frames coded since the last, and the last those left and those coded
+    /// as the encoder finishes; with or without the length declared, of
+    /// AAC-LC and of HE-AAC, whose last two frames may hold the input's end.
+    #[test]
+    fn manual_fragments_end_where_asked() {
+        let len = 2 * 44_100 + 555;
+        let pcm = tone(len, 0);
+        let ends: Vec<usize> = (0..400).filter(|i| i % 50 == 7 || i % 77 == 0).collect();
+        for (config, delay) in [(config(44_100, 2), DELAY), (he(), 3587)] {
+            let (counts, whole) = frames_per_call(config, &pcm);
+            let (finishing, _) = counts.split_last().unwrap();
+            let mut expected = Vec::new();
+            let mut gathered = 0;
+            for (i, &count) in counts.iter().enumerate() {
+                gathered += count;
+                if ends.contains(&i) && gathered > 0 && i + 1 < counts.len() {
+                    expected.push(std::mem::take(&mut gathered));
+                }
+            }
+            expected.push(gathered);
+            assert!(*finishing > 0 && expected.len() > 3, "{config:?}");
+            for length in [None, Some(len as u64)] {
+                let context = format!("{config:?}, {length:?}");
+                let mut options = FragmentOptions::default().manual();
+                if let Some(length) = length {
+                    options = options.length(length);
+                }
+                let (file, infos, _) = fragmented_ending(config, options, &pcm, &[]);
+                assert!(media_data(&file) == whole, "{context}");
+                assert_eq!(infos.len(), 1, "{context}");
+                assert_eq!(infos[0].frames, counts.iter().sum::<u32>(), "{context}");
+                let (file, infos, after) = fragmented_ending(config, options, &pcm, &ends);
+                assert!(media_data(&file) == whole, "{context}");
+                let frames: Vec<u32> = infos.iter().map(|info| info.frames).collect();
+                assert_eq!(frames, expected, "{context}");
+                let (last, before) = after.split_last().unwrap();
+                assert_eq!(*last, counts.len() - 1, "{context}");
+                assert!(before.iter().all(|i| ends.contains(i)), "{context}");
+                if length.is_some() {
+                    let duration: u64 = infos.iter().map(|info| info.duration).sum();
+                    assert_eq!(duration, (delay + len) as u64, "{context}");
+                }
+            }
+        }
+    }
+
+    /// `end_fragment` does nothing in manual mode until a frame is coded,
+    /// as the encoder looks ahead, and then ends a fragment of the frames
+    /// coded.
+    #[test]
+    fn manual_fragments_hold_no_frame_not_coded() {
+        for config in [config(44_100, 2), he()] {
+            let options = FragmentOptions::default().manual();
+            let pcm = tone(20 * 2048, 0);
+            let (counts, _) = frames_per_call(config, &pcm);
+            let first = counts.iter().position(|&count| count > 0).unwrap();
+            assert!(first > 0, "{config:?}");
+            let ends: Vec<usize> = (0..=first).collect();
+            let (_, infos, after) = fragmented_ending(config, options, &pcm, &ends);
+            assert_eq!(after[0], first, "{config:?}");
+            assert_eq!(infos[0].frames, counts[first], "{config:?}");
+        }
     }
 
     #[test]

@@ -85,15 +85,20 @@ pub struct Fragment {
 /// The most frames a fragment has, whatever its duration: their sizes and
 /// durations in its run, 8 bytes each at most, keep the `MovieFragmentBox`
 /// far under the 2 GiB that the run's signed `data_offset` reaches, and
-/// they are counted in 32 bits. AAC's fragments, of at most 2^32 - 1 samples in frames of 1024,
-/// never reach it.
+/// they are counted in 32 bits. No other field of a fragment limits it:
+/// its decoding time takes 64 bits where it needs them, and the
+/// `MediaDataBox` a `largesize`. Fragments of a duration, which is at most
+/// 2^32 - 1 samples, reach it only of frames shorter than 256 samples, as
+/// FLAC's and Opus's can be; manual fragments, of any duration, reach it of
+/// any codec, as of AAC-LC in about 99 hours at 48 kHz.
 const MAX_FRAMES: usize = 1 << 24;
 
 /// Divides frames, given one at a time with their durations, into
 /// fragments of about `fragment_samples` samples each, as long as a whole
-/// number of frames can be, and of [`MAX_FRAMES`] frames at most, and
-/// writes each fragment once its last frame has come. It is written for
-/// one track.
+/// number of frames can be, or, where there is no `fragment_samples`, only
+/// where [`flush`](Fragmenter::flush) and [`finish`](Fragmenter::finish)
+/// end them; and of [`MAX_FRAMES`] frames at most. It writes each fragment
+/// once its last frame has come. It is written for one track.
 #[derive(Debug)]
 pub struct Fragmenter {
     /// The `TrackExtendsBox`'s `default_sample_duration`, which a fragment
@@ -101,7 +106,7 @@ pub struct Fragmenter {
     default_duration: u32,
     /// Whether the frames are mapped to the pre-roll group.
     roll: bool,
-    fragment_samples: NonZeroU32,
+    schedule: Schedule,
     /// The frames of the fragment being gathered, one after another.
     data: Vec<u8>,
     sizes: Vec<u32>,
@@ -112,43 +117,46 @@ pub struct Fragmenter {
     time_gathered: u64,
     /// The `sequence_number` of the fragment being gathered.
     sequence_number: u32,
-    /// The number of the next boundary the fragments keep to.
-    boundary: u64,
+}
+
+/// Where a [`Fragmenter`] ends fragments of its own accord, besides at
+/// [`MAX_FRAMES`].
+#[derive(Clone, Copy, Debug)]
+enum Schedule {
+    /// At each multiple of `fragment_samples`, `boundary` the number of the
+    /// next that the fragments keep to.
+    Automatic {
+        fragment_samples: NonZeroU32,
+        boundary: u64,
+    },
+    /// Nowhere: only where [`Fragmenter::flush`] and [`Fragmenter::finish`]
+    /// end them.
+    Manual,
 }
 
 impl Fragmenter {
-    pub fn new(track: &AudioTrack, fragment_samples: NonZeroU32) -> Self {
+    /// A fragmenter of the frames of `track`, into fragments of about
+    /// `fragment_samples` each, or, where it is `None`, into those that the
+    /// caller ends.
+    pub fn new(track: &AudioTrack, fragment_samples: Option<NonZeroU32>) -> Self {
+        let schedule = match fragment_samples {
+            Some(fragment_samples) => Schedule::Automatic {
+                fragment_samples,
+                boundary: 1,
+            },
+            None => Schedule::Manual,
+        };
         Self {
             default_duration: track.default_duration,
             roll: track.roll_distance.is_some(),
-            fragment_samples,
+            schedule,
             data: Vec::new(),
             sizes: Vec::new(),
             durations: Vec::new(),
             time_written: 0,
             time_gathered: 0,
             sequence_number: 1,
-            boundary: 1,
         }
-    }
-
-    /// Whether a fragment that ends at `end`, its last frame lasting
-    /// `last`, reaches the `n`'th boundary, at `n` times
-    /// `fragment_samples`: whether the boundary is before the middle of a
-    /// next frame as long as the last.
-    ///
-    /// Spec gap: how long a fragment is, is the writer's to choose. The
-    /// boundaries are counted from the stream's start, so that fragments
-    /// of a duration that is not a whole number of frames vary by a frame,
-    /// and their ends keep to the duration's multiples: at 44.1 kHz,
-    /// fragments of a second of AAC are 43 frames, and 44 every fifteenth
-    /// or so. Where the frames all last as long, a fragment ends with the
-    /// frame whose end is nearest the boundary, the later where two are as
-    /// near. Where they vary, the next frame's duration is not known when
-    /// the fragment is to end, and is taken to be the last's.
-    fn reaches(&self, n: u64, end: u64, last: u32) -> bool {
-        let boundary = 2 * u128::from(n) * u128::from(self.fragment_samples.get());
-        boundary < 2 * u128::from(end) + u128::from(last)
     }
 
     /// Takes the next frame, which lasts `duration` samples, and gives the
@@ -156,9 +164,18 @@ impl Fragmenter {
     /// boundary, or [`MAX_FRAMES`].
     pub fn push_frame(&mut self, frame: &[u8], duration: u32) -> Option<Fragment> {
         self.gather(frame, duration);
-        let end = self.time_written + self.time_gathered;
         let full = self.sizes.len() >= MAX_FRAMES;
-        (full || self.reaches(self.boundary, end, duration)).then(|| self.write())
+        let reached = match self.schedule {
+            Schedule::Automatic {
+                fragment_samples,
+                boundary,
+            } => {
+                let end = self.time_written + self.time_gathered;
+                reaches(fragment_samples, boundary, end, duration)
+            }
+            Schedule::Manual => false,
+        };
+        (full || reached).then(|| self.write())
     }
 
     fn gather(&mut self, frame: &[u8], duration: u32) {
@@ -170,8 +187,8 @@ impl Fragmenter {
     }
 
     /// Writes the fragment of the frames taken since the last, if there
-    /// are any: a fragment always has a frame. The next fragment ends at
-    /// the next boundary past them.
+    /// are any: a fragment always has a frame. Where there are boundaries,
+    /// the next fragment ends at the next past them.
     pub fn flush(&mut self) -> Option<Fragment> {
         if self.sizes.is_empty() {
             return None;
@@ -312,13 +329,39 @@ impl Fragmenter {
         // number wraps to 0 and counts up again, and a reader that checks
         // the order may take the fragment where it wraps as out of order.
         self.sequence_number = self.sequence_number.wrapping_add(1);
-        // The first boundary that the frames written do not reach: the
-        // least n for which 2 n fragment_samples >= 2 end + last.
-        let past = 2 * u128::from(self.time_written) + u128::from(last);
-        let fragment_samples = u128::from(self.fragment_samples.get());
-        self.boundary = u64::try_from(past.div_ceil(2 * fragment_samples)).unwrap_or(u64::MAX);
+        if let Schedule::Automatic {
+            fragment_samples,
+            boundary,
+        } = &mut self.schedule
+        {
+            // The first boundary that the frames written do not reach: the
+            // least n for which 2 n fragment_samples >= 2 end + last.
+            let past = 2 * u128::from(self.time_written) + u128::from(last);
+            let fragment_samples = u128::from(fragment_samples.get());
+            *boundary = u64::try_from(past.div_ceil(2 * fragment_samples)).unwrap_or(u64::MAX);
+        }
         Fragment { bytes, info }
     }
+}
+
+/// Whether a fragment that ends at `end`, its last frame lasting `last`,
+/// reaches the `n`'th boundary, at `n` times `fragment_samples`: whether
+/// the boundary is before the middle of a next frame as long as the last.
+///
+/// Spec gap: how long a fragment is, is the writer's to choose. The
+/// boundaries are counted from the stream's start, so that fragments of a
+/// duration that is not a whole number of frames vary by a frame, and
+/// their ends keep to the duration's multiples: at 44.1 kHz, fragments of
+/// a second of AAC are 43 frames, and 44 every fifteenth or so. Where the
+/// frames all last as long, a fragment ends with the frame whose end is
+/// nearest the boundary, the later where two are as near. Where they vary,
+/// the next frame's duration is not known when the fragment is to end, and
+/// is taken to be the last's. Where the caller asks for manual fragments
+/// (`FragmentOptions::manual`), there are no boundaries: it chooses where
+/// each ends, and only [`MAX_FRAMES`] bounds them.
+fn reaches(fragment_samples: NonZeroU32, n: u64, end: u64, last: u32) -> bool {
+    let boundary = 2 * u128::from(n) * u128::from(fragment_samples.get());
+    boundary < 2 * u128::from(end) + u128::from(last)
 }
 
 /// The frames of a fragment's one run: their sizes and durations, the
@@ -609,7 +652,7 @@ mod tests {
     use crate::movie::tests::track;
 
     fn fragmenter(fragment_samples: u32) -> Fragmenter {
-        Fragmenter::new(&track(44_100), NonZeroU32::new(fragment_samples).unwrap())
+        Fragmenter::new(&track(44_100), NonZeroU32::new(fragment_samples))
     }
 
     #[test]
@@ -649,20 +692,70 @@ mod tests {
         assert!(fragmenter.flush().is_none());
     }
 
+    fn manual() -> Fragmenter {
+        Fragmenter::new(&track(44_100), None)
+    }
+
     /// Frames of a sample each in fragments of the longest duration, as no
-    /// AAC stream has them, end their fragment at MAX_FRAMES.
+    /// AAC stream has them, or in manual fragments, end their fragment at
+    /// MAX_FRAMES.
     #[test]
     fn a_fragment_has_max_frames_at_most() {
         let mut one = track(44_100);
         one.default_duration = 1;
-        let mut fragmenter = Fragmenter::new(&one, NonZeroU32::MAX);
-        for _ in 1..MAX_FRAMES {
-            assert!(fragmenter.push_frame(&[], 1).is_none());
+        for fragment_samples in [Some(NonZeroU32::MAX), None] {
+            let mut fragmenter = Fragmenter::new(&one, fragment_samples);
+            for _ in 1..MAX_FRAMES {
+                assert!(fragmenter.push_frame(&[], 1).is_none());
+            }
+            let fragment = fragmenter.push_frame(&[], 1).expect("a full fragment");
+            assert_eq!(fragment.info.frames as usize, MAX_FRAMES);
+            let trun = find(&fragment.bytes, &[b"moof", b"traf", b"trun"]);
+            assert_eq!(u32_at(trun.payload, 4) as usize, MAX_FRAMES);
+            assert!(fragmenter.flush().is_none());
         }
-        let fragment = fragmenter.push_frame(&[], 1).expect("a full fragment");
-        assert_eq!(fragment.info.frames as usize, MAX_FRAMES);
-        let trun = find(&fragment.bytes, &[b"moof", b"traf", b"trun"]);
-        assert_eq!(u32_at(trun.payload, 4) as usize, MAX_FRAMES);
+    }
+
+    /// A manual fragment lasts as long as its frames, past 2^32 samples,
+    /// and the one after it then starts at a decoding time of version 1.
+    #[test]
+    fn a_manual_fragment_ends_only_when_asked() {
+        let mut fragmenter = manual();
+        for _ in 0..3 {
+            assert!(fragmenter.push_frame(&[7], u32::MAX).is_none());
+        }
+        let long = fragmenter.flush().unwrap();
+        assert_eq!(long.info.frames, 3);
+        assert_eq!(long.info.duration, 3 * u64::from(u32::MAX));
+        let tfdt = find(&long.bytes, &[b"moof", b"traf", b"tfdt"]);
+        assert_eq!(tfdt.payload, [0; 8]);
+        let trun = find(&long.bytes, &[b"moof", b"traf", b"trun"]);
+        assert_eq!(&words(trun.payload)[2..], [u32::MAX; 3]);
+        assert!(fragmenter.push_frame(&[8], 1024).is_none());
+        let next = fragmenter.flush().unwrap();
+        assert_eq!(next.info.sequence_number, 2);
+        assert_eq!(next.info.decode_time, 3 * u64::from(u32::MAX));
+        let tfdt = find(&next.bytes, &[b"moof", b"traf", b"tfdt"]);
+        assert_eq!(
+            tfdt.payload,
+            [&[1, 0, 0, 0][..], &(3 * u64::from(u32::MAX)).to_be_bytes()].concat()
+        );
+    }
+
+    /// The frames held as the stream ends join the manual fragment being
+    /// gathered, where fragments of their duration would end one before.
+    #[test]
+    fn manual_fragments_end_with_the_frames_held() {
+        let held = [(vec![1], 2048), (vec![2, 2], 2048)];
+        let fragment = one(manual().finish(&held, 2000));
+        assert_eq!((fragment.info.frames, fragment.info.duration), (2, 2096));
+        let mut fragmenter = manual();
+        for _ in 0..100 {
+            assert!(fragmenter.push_frame(&[0], 2048).is_none());
+        }
+        let fragment = one(fragmenter.finish(&held, 2000));
+        assert_eq!(fragment.info.frames, 102);
+        assert_eq!(fragment.info.duration, 101 * 2048 + 48);
     }
 
     #[test]
