@@ -3,6 +3,7 @@
 
 //! The `ffmpeg` and `ffprobe` programs.
 
+use std::path::Path;
 use std::process::Command;
 
 pub use crate::Decoded;
@@ -211,11 +212,17 @@ pub fn audio_specific_config_from_adts(stream: &[u8]) -> Vec<u8> {
 /// before the file, as `-ss` or `-ignore_editlist`.
 fn decode_mp4_with(file: &[u8], input_options: &[&str]) -> Decoded {
     let file = TempFile::new("mp4", file);
+    decode_mp4_at_path(file.path(), input_options)
+}
+
+/// Decodes the first audio stream of the MP4 file at `path`, as
+/// [`decode_mp4_with`] does a file in memory.
+fn decode_mp4_at_path(path: &Path, input_options: &[&str]) -> Decoded {
     let output = run(Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error", "-err_detect", "crccheck"])
         .args(input_options)
         .arg("-i")
-        .arg(file.path())
+        .arg(path)
         .args(["-map", "0:a:0", "-f", "f32le", "-acodec", "pcm_f32le", "-"]));
     Decoded {
         samples: output
@@ -253,6 +260,45 @@ pub fn decode_mp4_seeking(file: &[u8], from: f64) -> Decoded {
 /// output starts with the first sample it decodes after seeking.
 pub fn decode_mp4_from_seek_point(file: &[u8], from: f64) -> Decoded {
     decode_mp4_with(file, &["-noaccurate_seek", "-ss", &from.to_string()])
+}
+
+/// Decodes the first audio stream of the MP4 file at `path`, a file too
+/// large to hold in memory, from where ffmpeg seeks to for `from` seconds,
+/// as [`decode_mp4_seeking`] does a file in memory.
+pub fn decode_mp4_file_seeking(path: &Path, from: f64) -> Decoded {
+    decode_mp4_at_path(path, &["-ss", &from.to_string()])
+}
+
+/// Of the first audio stream of the MP4 file at `path`, a file too large to
+/// hold in memory, `count` packets from where ffprobe seeks to for `from`
+/// seconds (`-read_intervals`), each with the byte position ffprobe reports
+/// it read it from, as ffprobe gives them in hex dumps. Only that text is
+/// parsed.
+pub fn packets_at(path: &Path, from: f64, count: usize) -> Vec<(u64, Vec<u8>)> {
+    let output = run(Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0", "-show_data"])
+        .args(["-show_entries", "packet=pos,data"])
+        .args(["-read_intervals", &format!("{from}%+#{count}")])
+        .arg(path));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut packets: Vec<(u64, Vec<u8>)> = Vec::new();
+    for line in stdout.lines() {
+        if let Some(pos) = line.strip_prefix("pos=") {
+            packets.push((pos.parse().unwrap(), Vec::new()));
+        } else if let Some((_offset, dump)) = line.split_once(": ") {
+            packets.last_mut().unwrap().1.extend(hex_dump_line(dump));
+        }
+    }
+    packets
+}
+
+/// The bytes of a line of ffprobe's hex dumps, after its offset: the hex
+/// in groups of four digits, then two spaces and the bytes as text.
+fn hex_dump_line(dump: &str) -> impl Iterator<Item = u8> {
+    let hex: String = dump.split("  ").next().unwrap().split(' ').collect();
+    (0..hex.len())
+        .step_by(2)
+        .map(move |at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
 }
 
 /// What ffprobe reports of the first audio stream of an MP4 file.
@@ -339,12 +385,7 @@ pub fn packets(file: &[u8], extension: &str) -> Packets {
         } else if let Some(padding) = line.strip_prefix("initial_padding=") {
             initial_padding = Some(padding.parse().unwrap());
         } else if let Some((_offset, dump)) = line.split_once(": ") {
-            // The hex in groups of four digits, then two spaces and the
-            // bytes as text.
-            let hex: String = dump.split("  ").next().unwrap().split(' ').collect();
-            let bytes = (0..hex.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap());
+            let bytes = hex_dump_line(dump);
             if in_stream {
                 config.extend(bytes);
             } else {

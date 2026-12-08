@@ -8,7 +8,9 @@
 //! gst-plugins-good's `flacdec`, which wraps libFLAC; for Opus
 //! gst-plugins-base's `opusdec`, which wraps libopus; and for ALAC
 //! gst-libav's `avdec_alac`, which wraps ffmpeg's ALAC decoder, as
-//! `avdec_aac` does its AAC decoder.
+//! `avdec_aac` does its AAC decoder. Of a file too large to decode, it
+//! demuxes the packets only, into gst-plugins-bad's `checksumsink`, which
+//! prints each packet's time and a checksum of its bytes.
 //!
 //! Observed of GStreamer 1.28.9 as a black box:
 //!
@@ -26,6 +28,7 @@
 //! - With `-q`, `gst-launch-1.0` writes only errors and warnings, which are
 //!   kept as the diagnostics. Its debug log (`GST_DEBUG`) is never used.
 
+use std::path::Path;
 use std::process::Command;
 
 use crate::{Decoded, TempFile, run};
@@ -127,6 +130,31 @@ pub fn segments_mp4(file: &[u8]) -> Vec<Segment> {
         .map(|line| Segment {
             start: field(line, "start"),
             stop: Some(field(line, "stop")).filter(|&stop| stop != u64::MAX),
+        })
+        .collect()
+}
+
+/// Of each packet that `qtdemux` gives of the first audio stream of the MP4
+/// file at `path`, a file too large to hold in memory, its presentation
+/// time in nanoseconds and the MD5 checksum of its bytes, in hex, as
+/// gst-plugins-bad's `checksumsink` prints them, without decoding them.
+pub fn packet_checksums_mp4_file(path: &Path) -> Vec<(u64, String)> {
+    let pipeline = format!(
+        "filesrc location={} ! qtdemux ! checksumsink hash=md5",
+        path.display()
+    );
+    let output = run(&mut gst_launch(&["-q"], &pipeline));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    stdout
+        .lines()
+        .map(|line| {
+            // As "0:00:01.021333333 d41d8cd98f00b204e9800998ecf8427e".
+            let (time, hash) = line.split_once(' ').unwrap();
+            let (seconds, nanoseconds) = time.split_once('.').unwrap();
+            let seconds = (seconds.split(':'))
+                .fold(0, |total, part| total * 60 + part.parse::<u64>().unwrap());
+            let nanoseconds: u64 = nanoseconds.parse().unwrap();
+            (seconds * 1_000_000_000 + nanoseconds, hash.to_owned())
         })
         .collect()
 }
