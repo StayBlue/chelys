@@ -397,3 +397,135 @@ fn ffmpeg_applies_the_delays_for_some_encoders_only() {
         }
     }
 }
+
+/// The CRC of the `crc_check` word's register (ISO/IEC 11172-3, clause
+/// 2.4.3.1) from the all-zero state, each byte most significant bit first,
+/// as chelys computed the tag's CRC before.
+fn crc_most_significant_bit_first(bytes: &[u8]) -> u16 {
+    bytes.iter().fold(0, |register, &byte| {
+        (0..8).rev().fold(register, |register: u16, shift| {
+            let feedback = u16::from((byte >> shift) & 1) ^ (register >> 15);
+            (register << 1) ^ (feedback * 0x8005)
+        })
+    })
+}
+
+/// ffprobe gives the tag's encoder string as the stream's encoder only
+/// where the tag's CRC checks out. It gives chelys's "LAME3.100" in MPEG-1,
+/// at the lower sampling frequencies and in MPEG-2.5, in one channel and
+/// two, with the tag's table and without it, and with and without the
+/// error check; and none with one bit flipped in the tag's CRC or in the
+/// bytes before it, from the frame's header on, or with the CRC computed
+/// most significant bit first, as `crc_check`'s is. A bit flipped after
+/// the CRC leaves the encoder string.
+#[test]
+fn ffmpeg_checks_the_tag_crc() {
+    use SamplingFrequency::*;
+    let at = |fs: SamplingFrequency, kbps| Bitrate::from_kbps(fs.version(), kbps).unwrap();
+    let ms = Mode::JointStereo {
+        intensity_stereo: false,
+        ms_stereo: true,
+    };
+    let cases = [
+        (Hz44100, StreamRate::Constant(at(Hz44100, 128)), ms, false),
+        (
+            Hz48000,
+            StreamRate::Constant(at(Hz48000, 56)),
+            Mode::Stereo,
+            true,
+        ),
+        (
+            Hz32000,
+            StreamRate::Variable(VariableRate {
+                lowest: at(Hz32000, 32),
+                highest: at(Hz32000, 320),
+                target: VariableTarget::Noise {
+                    noise_offset_db: 0.0,
+                },
+            }),
+            Mode::SingleChannel,
+            false,
+        ),
+        (
+            Hz22050,
+            StreamRate::Mean(MeanRate::new(Hz22050.version(), 50_000).unwrap()),
+            ms,
+            true,
+        ),
+        (
+            Hz24000,
+            StreamRate::Constant(at(Hz24000, 8)),
+            Mode::SingleChannel,
+            false,
+        ),
+        (
+            Hz11025,
+            StreamRate::Constant(at(Hz11025, 24)),
+            Mode::Stereo,
+            false,
+        ),
+        (
+            Hz8000,
+            StreamRate::Constant(at(Hz8000, 8)),
+            Mode::SingleChannel,
+            true,
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (fs, rate, mode, crc_protected) in cases {
+            scope.spawn(move || {
+                let config = StreamConfig {
+                    rate,
+                    sampling_frequency: fs,
+                    mode,
+                    crc_protected,
+                    flags: Flags::default(),
+                };
+                let case = format!("{fs:?}, {rate:?}, {mode:?}, error check {crc_protected}");
+                let input = chirp(fs, fs.hz() as usize / 2);
+                let stream = match mode.channels() {
+                    1 => encode_pcm_with_info_tag(&config, &[&input]),
+                    _ => encode_pcm_with_info_tag(&config, &[&input, &input]),
+                };
+                // The tag's CRC, 34 bytes into the extension, after the
+                // first 190 bytes of the dump's frame.
+                let start = 4 + SideInfo::len_bytes(fs.version(), mode.channels());
+                let extension = start
+                    + match &stream[start + 4..start + 8] {
+                        [0, 0, 0, 0x0F] => 120,
+                        [0, 0, 0, 0x0B] => 20,
+                        flags => panic!("{case}: flags {flags:?}"),
+                    };
+                assert_eq!(&stream[extension..extension + 9], b"LAME3.100", "{case}");
+                let crc = extension + 34;
+                let encoder = ffmpeg::encoder_mp3(&stream);
+                assert_eq!(encoder.as_deref(), Some("LAME3.100"), "{case}");
+
+                // A bit flipped in the CRC, or in the bytes it covers: the
+                // header's original bit, the side information and the byte
+                // before the CRC.
+                for (at, bit) in [(crc + 1, 1), (3, 0x04), (4, 0x80), (crc - 1, 1)] {
+                    let mut flipped = stream.clone();
+                    flipped[at] ^= bit;
+                    let encoder = ffmpeg::encoder_mp3(&flipped);
+                    assert_eq!(encoder, None, "{case}, bit {bit:#x} of byte {at} flipped");
+                }
+                // And still the encoder string with a bit flipped after it.
+                let mut after = stream.clone();
+                after[crc + 2] ^= 1;
+                let encoder = ffmpeg::encoder_mp3(&after);
+                assert_eq!(
+                    encoder.as_deref(),
+                    Some("LAME3.100"),
+                    "{case}, after the CRC"
+                );
+                let mut msb_first = stream.clone();
+                let msb = crc_most_significant_bit_first(&stream[..crc]);
+                assert_ne!(stream[crc..crc + 2], msb.to_be_bytes(), "{case}");
+                msb_first[crc..crc + 2].copy_from_slice(&msb.to_be_bytes());
+                let encoder = ffmpeg::encoder_mp3(&msb_first);
+                assert_eq!(encoder, None, "{case}, most significant bit first");
+            });
+        }
+    });
+}

@@ -70,6 +70,19 @@ pub fn duration_mp3(stream: &[u8]) -> f64 {
         .unwrap_or_else(|_| panic!("ffprobe gave no duration: {stdout:?}"))
 }
 
+/// The encoder that ffprobe gives the first audio stream of an MP3 stream,
+/// if any.
+pub fn encoder_mp3(stream: &[u8]) -> Option<String> {
+    let file = TempFile::new("mp3", stream);
+    let output = run(Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "stream_tags=encoder"])
+        .args(["-of", "default=noprint_wrappers=1:nokey=1"])
+        .arg(file.path()));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    Some(stdout.trim().to_owned()).filter(|encoder| !encoder.is_empty())
+}
+
 /// Decodes `seconds` of an MP3 stream from where ffmpeg seeks to for
 /// `from` seconds by the stream's Xing table of contents (its `usetoc`
 /// option), without decoding from earlier to get there exactly.

@@ -24,7 +24,6 @@ use super::rate::StreamRate;
 use super::side_info::SideInfo;
 use super::stream::StreamConfig;
 use chelys_core::__private::bitstream::BitWriter;
-use chelys_core::__private::crc;
 
 /// The bytes of the tag: 120 of the Xing fields, 36 of the extension.
 const TAG_LEN: usize = 156;
@@ -173,12 +172,26 @@ pub struct Stream<'a> {
 ///
 /// Spec gap: the document says "CRC-16" with "CRCInitValue := $0000", and
 /// that "CRC-16 routines are present in both mp3 encoder and decoders", but
-/// gives no generator polynomial. The one an MP3 encoder has is that of the
-/// `crc_check` word (clause 2.4.3.1), so that is used, from the all-zero
-/// state. No decoder settled it: ffmpeg, mpg123 and LAME decoded the same
-/// with either CRC wrong.
+/// gives neither the generator polynomial, nor the order of the bits of each
+/// byte and of the result, nor whether the result is inverted. The generator
+/// is that of the `crc_check` word (clause 2.4.3.1), `X^16 + X^15 + X^2 + 1`,
+/// from the all-zero state, but with each byte's bits and the result's in
+/// the reverse order of `crc_check`'s: each byte enters least significant
+/// bit first, and the result is the register read from b0 to b15, not
+/// inverted. The document calls both fields "CRC-16" with the same initial
+/// value, so both are computed so.
 pub fn music_crc(register: u16, bytes: &[u8]) -> u16 {
-    crc::update(register, bytes.iter().copied())
+    // The register is held reversed, so that each step shifts it right:
+    // the generator reversed, without the X^16 term.
+    const REVERSED_GENERATOR: u16 = 0xA001;
+    bytes.iter().fold(register, |register, &byte| {
+        (0..8).fold(register ^ u16::from(byte), |register, _| {
+            match register & 1 {
+                1 => (register >> 1) ^ REVERSED_GENERATOR,
+                _ => register >> 1,
+            }
+        })
+    })
 }
 
 /// The state [`music_crc`] starts from.
@@ -529,5 +542,29 @@ mod tests {
         let short = config(fs, free(50_000), Mode::Stereo);
         assert_eq!(header(&short).unwrap().bitrate.bits_per_second(), 50_000);
         assert!(header(&config(fs, free(20_000), Mode::Stereo)).is_none());
+    }
+
+    /// From the all-zero state, with the bits of each byte and of the
+    /// result reversed, this is catalogued generically as CRC-16/ARC, whose
+    /// check value over ASCII "123456789" is 0xBB3D; a CRC of bytes in parts
+    /// is that of the whole.
+    #[test]
+    fn music_crc_matches_the_catalogued_check_value() {
+        assert_eq!(music_crc(MUSIC_CRC_START, b"123456789"), 0xBB3D);
+        let part = music_crc(MUSIC_CRC_START, b"1234");
+        assert_eq!(music_crc(part, b"56789"), 0xBB3D);
+    }
+
+    /// It is the `crc_check` register from the all-zero state, given each
+    /// byte with its bits reversed and read with its own bits reversed.
+    #[test]
+    fn music_crc_is_crc_check_with_its_bits_reversed() {
+        use chelys_core::__private::crc;
+        let bytes: Vec<u8> = (0..=255).chain([0x00, 0xFF, 0x80, 0x01]).collect();
+        for len in [0, 1, 2, 17, bytes.len()] {
+            let reversed = bytes[..len].iter().map(|byte| byte.reverse_bits());
+            let expected = crc::update(0, reversed).reverse_bits();
+            assert_eq!(music_crc(MUSIC_CRC_START, &bytes[..len]), expected, "{len}");
+        }
     }
 }
