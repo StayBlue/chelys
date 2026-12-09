@@ -180,6 +180,11 @@ pub struct Stream<'a> {
 /// bit first, and the result is the register read from b0 to b15, not
 /// inverted. The document calls both fields "CRC-16" with the same initial
 /// value, so both are computed so.
+/// Settled by decoding with ffmpeg (black box), for the tag's CRC: ffprobe
+/// gives the extension's encoder string only where the CRC is computed so,
+/// and not where it is computed as `crc_check`'s is or has a bit wrong; the
+/// conformance test is `ffmpeg_checks_the_tag_crc`. No decoder settles
+/// MusicCRC: ffmpeg, mpg123 and LAME decode the same whatever it holds.
 pub fn music_crc(register: u16, bytes: &[u8]) -> u16 {
     // The register is held reversed, so that each step shifts it right:
     // the generator reversed, without the X^16 term.
@@ -290,6 +295,11 @@ pub fn frame(header: &Header, stream: &Stream) -> Vec<u8> {
     // Spec reading: the CRC of the tag covers "the first 190 bytes
     // ($00-$BD) of the Info header frame", everything before the CRC in the
     // dump's frame; so it covers the frame from its header up to the CRC.
+    // Settled by decoding with ffmpeg (black box): ffprobe gives the
+    // extension's encoder string, with the tag's table and without it and
+    // in frames of every side information's length, and not with a bit
+    // flipped in the header, the side information or the byte before the
+    // CRC; the conformance test is `ffmpeg_checks_the_tag_crc`.
     let end = start + tag.len();
     let tag_crc = music_crc(MUSIC_CRC_START, &frame[..end]);
     frame[end..end + 2].copy_from_slice(&tag_crc.to_be_bytes());
