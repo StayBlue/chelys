@@ -672,28 +672,32 @@ fn quantize_frame(
                 }
                 _ => None,
             };
-            let bits = |noise_db| loops::Bits {
+            let bits = loops::Bits {
                 available: available_bits,
                 saving: Some(loops::Saving {
                     least: reservoir.least_use(mean_bits),
-                    noise_db,
+                    noise_db: saving_noise_db,
                     fixed_bands_within,
                 }),
             };
             // Intensity stereo changes the lines from those prepared.
             let unscaled = positions.is_none().then(|| &prepared[gr].unscaled[channel]);
-            // The first try against the allowance raised by the reservoir's
-            // offset, kept if it meets it; else the model's own allowance.
+            // The allowance raised by the reservoir's offset, tried before
+            // the model's own.
             let side = ms_stereo && channel == 1;
             let raised = (steered && !side && intensity.is_none())
                 .then(|| raised_allowance(xr, xmin, block_type, fs, reservoir.noise_offset_db()));
-            let quantize = |xmin: &[f64], bits, intensity| {
-                loops::quantize_granule(xr, xmin, block_type, bits, fs, reuse, intensity, unscaled)
-            };
-            let mut outcome = (raised.as_deref())
-                .map(|raised| quantize(raised, bits(0.0), None))
-                .filter(|outcome| outcome.within_allowance)
-                .unwrap_or_else(|| quantize(xmin, bits(saving_noise_db), intensity));
+            let mut outcome = loops::quantize_granule(
+                xr,
+                xmin,
+                block_type,
+                bits,
+                fs,
+                reuse,
+                intensity,
+                unscaled,
+                raised.as_deref(),
+            );
             // Not in intensity stereo, whose right channel marks its zero
             // part, and whose left channel codes the lines of both.
             if keeps_level && positions.is_none() {

@@ -31,7 +31,8 @@ use crate::granule::{BlockType, GRANULE_LINES, QuantizedGranule};
 /// granule's scalefactors. The right channel of a frame coded in intensity
 /// stereo gives its positions in `intensity`. `unscaled` keeps these lines
 /// as they are, with the estimate of the inner loop's first step for them,
-/// for coding them again with other bits (see [`outer_loop_with`]).
+/// for coding them again with other bits, and `raised` is an allowance to
+/// try before `xmin` (see [`outer_loop_with`]).
 ///
 /// # Panics
 ///
@@ -48,6 +49,7 @@ pub fn quantize_granule(
     reuse: Option<Reuse>,
     intensity: Option<&stereo::intensity::Positions>,
     unscaled: Option<&std::cell::OnceCell<Unscaled>>,
+    raised: Option<&[f64]>,
 ) -> Outcome {
     if xr.iter().all(|&x| x == 0.0) {
         let mut granule =
@@ -74,5 +76,6 @@ pub fn quantize_granule(
         reuse,
         intensity,
         unscaled,
+        raised,
     )
 }

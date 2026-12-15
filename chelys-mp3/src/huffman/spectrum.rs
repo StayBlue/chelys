@@ -401,16 +401,16 @@ impl Counted {
     }
 
     /// The coding [`SpectrumCoding::choose`] gives the values, and its bits.
-    pub fn choose(self) -> (SpectrumCoding, usize) {
+    pub fn choose(&self) -> (SpectrumCoding, usize) {
         match self {
             Self::Normal { run, shorter } => {
                 let run = run.coding();
-                match shorter.map(|shorter| shorter.coding()) {
+                match shorter.as_ref().map(|shorter| shorter.coding()) {
                     Some(shorter) if shorter.1 < run.1 => shorter,
                     _ => run,
                 }
             }
-            Self::Chosen { coding, bits } => (coding, bits),
+            Self::Chosen { coding, bits } => (coding.clone(), *bits),
         }
     }
 }

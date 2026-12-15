@@ -358,7 +358,7 @@ pub struct Step {
 impl Step {
     /// The granule of the step, with all scalefactors zero.
     pub fn granule(
-        self,
+        &self,
         block_type: BlockType,
         sampling_frequency: SamplingFrequency,
     ) -> QuantizedGranule {
@@ -406,19 +406,24 @@ fn estimated_gain(lines: &Lines, available_bits: usize) -> u8 {
 }
 
 /// A granule's lines as they are, without scalefactors, and the estimate
-/// of the inner loop's first step for them, worked out once for lines that
-/// are quantised again with other bits, as at each bitrate a frame is tried
-/// at.
+/// of the inner loop's first step for them, each worked out once for lines
+/// that are quantised again with other bits, as at each bitrate a frame is
+/// tried at.
 pub struct Unscaled {
     pub lines: Lines,
-    pub estimate: StepEstimate,
+    estimate: std::cell::OnceCell<StepEstimate>,
 }
 
 impl Unscaled {
     pub fn new(xr: &[f64; GRANULE_LINES]) -> Self {
-        let lines = Lines::new(xr);
-        let estimate = StepEstimate::new(&lines);
-        Self { lines, estimate }
+        Self {
+            lines: Lines::new(xr),
+            estimate: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub fn estimate(&self) -> &StepEstimate {
+        self.estimate.get_or_init(|| StepEstimate::new(&self.lines))
     }
 }
 

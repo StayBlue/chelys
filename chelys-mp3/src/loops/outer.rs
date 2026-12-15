@@ -4,8 +4,11 @@
 //! The outer iteration loop, or distortion control loop (clause C.1.5.4.3,
 //! figure C.9.b).
 
+use std::borrow::Cow;
+use std::rc::Rc;
+
 use super::inner::{
-    Lines, Step, Unscaled, inner_loop_step, nonzero_end, step_size, truncated_step,
+    Lines, Step, StepEstimate, Unscaled, inner_loop_step, nonzero_end, step_size, truncated_step,
 };
 use crate::granule::{BlockType, GRANULE_LINES, QuantizedGranule};
 use crate::header::SamplingFrequency;
@@ -236,13 +239,19 @@ pub fn outer_loop(
         reuse,
         intensity,
         None,
+        None,
     )
 }
 
 /// [`outer_loop`], with `xr` as they are and the estimate of the inner
 /// loop's first step for them kept in `unscaled` once worked out, for lines
-/// coded again with other bits. They serve where the loop starts from `xr`
-/// as they are, that is without scalefactors taken over with scfsi.
+/// coded again with other bits.
+///
+/// Given `raised`, an allowance above `xmin`, the loop first runs against
+/// it, with bits saved down to that allowance itself, and the result is
+/// kept if it is within it. If not, the loop runs again against `xmin`.
+/// Both runs start from the same first iteration, which no allowance
+/// changes, and which is worked out once.
 ///
 /// # Panics
 ///
@@ -257,14 +266,10 @@ pub fn outer_loop_with(
     reuse: Option<Reuse>,
     intensity: Option<&stereo::intensity::Positions>,
     unscaled: Option<&std::cell::OnceCell<Unscaled>>,
+    raised: Option<&[f64]>,
 ) -> Outcome {
-    let Bits {
-        available: available_bits,
-        saving,
-    } = bits;
     let bands = scalefactor_bands::coding_bands(block_type, sampling_frequency);
     assert_eq!(xmin.len(), bands.len(), "one xmin per scalefactor");
-    let fixed = scalefactor_bands::fixed_at_zero(block_type, sampling_frequency);
     let reuse = reuse.filter(|reuse| reuse.scfsi.contains(&true));
     assert!(
         reuse.is_none() || intensity.is_none(),
@@ -283,178 +288,263 @@ pub fn outer_loop_with(
             }
         }
     }
-    // The least excess measured, and the result that had it, whether it was
-    // within its allowance, and its scalefactors before any intensity
-    // stereo marks.
-    let mut best: Option<(f64, (Fitted, bool), Scalefactors)> = None;
-    let mut start_gain = None;
-    // The lines of the last iteration, whose powers the next takes over,
-    // starting from `xr` as they are, which `unscaled` may have already.
-    let unscaled_cell = unscaled;
-    let unscaled = unscaled
-        .filter(|_| reuse.is_none())
-        .map(|unscaled| unscaled.get_or_init(|| Unscaled::new(xr)));
-    let mut lines: Option<Lines> = unscaled.map(|unscaled| unscaled.lines.clone());
-    // The amplification of each band that the lines have: none as `xr` are.
-    let mut applied = vec![1.0; bands.len()];
-    let update = |lines: &mut Option<Lines>, applied: &mut [f64], scalefactors: &Scalefactors| {
-        let factors: Vec<f64> = (0..bands.len())
-            .map(|sb| scalefactors.amplification(sb))
-            .collect();
-        match lines {
-            Some(lines) => lines.amplify(xr, &bands, &factors, applied),
-            None => {
-                *lines = Some(Lines::new(&amplify(xr, scalefactors, &bands)));
-                applied.copy_from_slice(&factors);
-            }
-        }
+    let own = std::cell::OnceCell::new();
+    let as_they_are = unscaled.unwrap_or(&own).get_or_init(|| Unscaled::new(xr));
+    let mut outer = OuterLoop {
+        xr,
+        block_type,
+        available_bits: bits.available,
+        sampling_frequency,
+        intensity,
+        fixed: scalefactor_bands::fixed_at_zero(block_type, sampling_frequency),
+        reuses: reuse.is_some(),
+        lines: Cow::Borrowed(&as_they_are.lines),
+        applied: vec![1.0; bands.len()],
+        bands,
     };
-
-    loop {
-        update(&mut lines, &mut applied, &scalefactors);
-        let current = lines.as_ref().expect("lines");
-        let amplified = current.xr();
-        // Only the first fit starts from an estimate.
-        let first = (unscaled.filter(|_| start_gain.is_none())).map(|unscaled| &unscaled.estimate);
-        let fit_by = |search: &dyn Fn(usize) -> Option<Step>| {
-            fit(
-                current,
-                &scalefactors,
-                block_type,
-                available_bits,
-                sampling_frequency,
-                intensity,
-                search,
-            )
-        };
-        let granule = fit_by(&|huffman_bits| {
-            inner_loop_step(
-                current,
-                huffman_bits,
-                block_type,
-                sampling_frequency,
-                start_gain,
-                first,
-            )
+    outer.amplify(&scalefactors);
+    let estimate = reuse.is_none().then(|| as_they_are.estimate());
+    let Some(first) = (outer.iteration(&scalefactors, None, estimate))
+        .or_else(|| reuse.is_none().then(|| outer.truncated(&scalefactors)))
+    else {
+        return outer_loop_with(
+            xr,
+            xmin,
+            block_type,
+            bits,
+            sampling_frequency,
+            None,
+            intensity,
+            unscaled,
+            raised,
+        );
+    };
+    if let Some(raised) = raised {
+        let saving = bits.saving.map(|saving| Saving {
+            noise_db: 0.0,
+            ..saving
         });
-        let granule = match granule {
-            Some(granule) => granule,
-            None if best.is_some() => break,
-            None if reuse.is_some() => {
-                return outer_loop_with(
-                    xr,
-                    xmin,
-                    block_type,
-                    bits,
-                    sampling_frequency,
-                    None,
-                    intensity,
-                    unscaled_cell,
-                );
-            }
-            // The first iteration, without scalefactors, does not fit even
-            // at the coarsest step: the last resort keeps the lowest lines
-            // that do.
-            None => fit_by(&|huffman_bits| {
-                Some(truncated_step(
-                    current,
-                    huffman_bits,
-                    block_type,
-                    sampling_frequency,
-                ))
-            })
-            .expect("the marks of intensity stereo fit in the available bits"),
-        };
-        start_gain = Some(granule.global_gain());
-
-        let distortion =
-            quantisation_distortion(amplified, granule.values(), granule.global_gain(), &bands);
-        let allowed_for = |scalefactors: &Scalefactors| -> Vec<f64> {
-            (xmin.iter().enumerate())
-                .map(|(sb, xmin)| xmin * scalefactors.amplification(sb).powi(2))
-                .collect()
-        };
-        let measured_against = allowed_for(&scalefactors);
-        let excess: f64 = (0..bands.len())
-            .filter(|&sb| scalefactors.sent(sb) && !fixed.contains(&sb))
-            .map(
-                |sb| match (distortion[sb] / measured_against[sb]).max(1.0) {
-                    // ln(1) is 0 exactly, which most bands, within their
-                    // allowance, need no logarithm for.
-                    1.0 => 0.0,
-                    ratio => ratio.ln(),
-                },
-            )
-            .sum();
-        let violated = excess > 0.0;
-        let first = best.is_none();
-        if best.as_ref().is_none_or(|(least, ..)| excess < *least) {
-            best = Some((excess, (granule, !violated), scalefactors.clone()));
-        }
-
-        // C.1.5.4.3.4: preemphasis, which raises the allowed distortion of the
-        // preemphasised bands along with their lines.
-        if first
-            && scalefactors.can_preemphasise()
-            && reuse.is_none()
-            && fixed.is_empty()
-            && PREEMPHASIS_BANDS
-                .clone()
-                .all(|sb| distortion[sb] > measured_against[sb])
-        {
-            scalefactors.preflag = true;
-        }
-
-        // C.1.5.4.3.5: amplify the bands with more than the allowed distortion.
-        let allowed = allowed_for(&scalefactors);
-        let sent: Vec<bool> = (0..bands.len()).map(|sb| scalefactors.sent(sb)).collect();
-        for (sb, scalefac) in scalefactors.values_mut().iter_mut().enumerate() {
-            if sent[sb] && !fixed.contains(&sb) && allowed[sb] - distortion[sb] < 0.0 {
-                *scalefac += 1;
-            }
-        }
-
-        // C.1.5.4.3.6: the conditions for stopping, in the order of figure C.9.b.
-        let mut free = (scalefactors.values().iter().enumerate())
-            .filter(|(sb, _)| !fixed.contains(sb))
-            .map(|(_, &s)| s);
-        if free.all(|s| s > 0) {
-            break;
-        }
-        if exceeds_limits(&scalefactors) {
-            if scalefactors.scalefac_scale || reuse.is_some() {
-                break;
-            }
-            scalefactors = coarser(&scalefactors);
-        }
-        if !violated {
-            break;
+        let outcome = outer.run(&first, &scalefactors, raised, saving);
+        if outcome.within_allowance {
+            return outcome;
         }
     }
-    let (_, (fitted, within_allowance), scalefactors) =
-        best.expect("the first iteration always fits");
-    match saving {
-        Some(saving) if within_allowance && block_type == BlockType::Normal => {
-            update(&mut lines, &mut applied, &scalefactors);
-            let to_save = ToSave {
-                lines: lines.expect("lines"),
-                xmin,
-                scalefactors: &scalefactors,
-                bands: &bands,
-                fixed,
-                sampling_frequency,
-                intensity,
+    outer.run(&first, &scalefactors, xmin, bits.saving)
+}
+
+/// The outer loop of one granule (see [`outer_loop`]), for every allowance
+/// it is run against.
+struct OuterLoop<'a> {
+    xr: &'a [f64; GRANULE_LINES],
+    block_type: BlockType,
+    available_bits: usize,
+    sampling_frequency: SamplingFrequency,
+    intensity: Option<&'a stereo::intensity::Positions>,
+    bands: Vec<Band>,
+    fixed: std::ops::Range<usize>,
+    /// Whether some scalefactors are taken over with scfsi.
+    reuses: bool,
+    /// The lines amplified last, whose powers the next iteration takes
+    /// over where a band's amplification stays.
+    lines: Cow<'a, Lines>,
+    /// The amplification of each band that the lines have.
+    applied: Vec<f64>,
+}
+
+/// What one iteration of the outer loop gives.
+struct Iteration {
+    fitted: Rc<Fitted>,
+    /// The distortion of each band.
+    distortion: Vec<f64>,
+}
+
+impl OuterLoop<'_> {
+    /// Amplifies the lines by `scalefactors`.
+    fn amplify(&mut self, scalefactors: &Scalefactors) {
+        let factors: Vec<f64> = (0..self.bands.len())
+            .map(|sb| scalefactors.amplification(sb))
+            .collect();
+        if factors != self.applied {
+            (self.lines.to_mut()).amplify(self.xr, &self.bands, &factors, &mut self.applied);
+        }
+    }
+
+    /// The iteration with the lines amplified last, by `scalefactors`, whose
+    /// inner loop searches from `start_gain` or else from `estimate` (see
+    /// [`inner_loop_step`]); `None` if the lines do not fit.
+    fn iteration(
+        &self,
+        scalefactors: &Scalefactors,
+        start_gain: Option<u8>,
+        estimate: Option<&StepEstimate>,
+    ) -> Option<Iteration> {
+        self.fit(scalefactors, |huffman_bits| {
+            inner_loop_step(
+                &self.lines,
+                huffman_bits,
+                self.block_type,
+                self.sampling_frequency,
+                start_gain,
+                estimate,
+            )
+        })
+    }
+
+    /// The first iteration of lines that, without scalefactors, do not fit
+    /// even at the coarsest step: the last resort keeps the lowest lines that
+    /// do.
+    fn truncated(&self, scalefactors: &Scalefactors) -> Iteration {
+        self.fit(scalefactors, |huffman_bits| {
+            Some(truncated_step(
+                &self.lines,
+                huffman_bits,
+                self.block_type,
+                self.sampling_frequency,
+            ))
+        })
+        .expect("the marks of intensity stereo fit in the available bits")
+    }
+
+    fn fit(
+        &self,
+        scalefactors: &Scalefactors,
+        search: impl Fn(usize) -> Option<Step>,
+    ) -> Option<Iteration> {
+        let fitted = fit(
+            &self.lines,
+            scalefactors,
+            self.block_type,
+            self.available_bits,
+            self.sampling_frequency,
+            self.intensity,
+            search,
+        )?;
+        let distortion = quantisation_distortion(
+            self.lines.xr(),
+            fitted.values(),
+            fitted.global_gain(),
+            &self.bands,
+        );
+        Some(Iteration {
+            fitted: Rc::new(fitted),
+            distortion,
+        })
+    }
+
+    /// Runs the loop against the allowance `xmin`, from its `first`
+    /// iteration, whose scalefactors are `scalefactors`.
+    fn run(
+        &mut self,
+        first: &Iteration,
+        scalefactors: &Scalefactors,
+        xmin: &[f64],
+        saving: Option<Saving>,
+    ) -> Outcome {
+        let fixed = self.fixed.clone();
+        let mut scalefactors = scalefactors.clone();
+        // The least excess measured, and the result that had it, whether it
+        // was within its allowance, and its scalefactors before any
+        // intensity stereo marks.
+        let mut best: Option<(f64, (Rc<Fitted>, bool), Scalefactors)> = None;
+        let mut last: Option<Iteration> = None;
+        loop {
+            let Iteration { fitted, distortion } = last.as_ref().unwrap_or(first);
+            let start_gain = fitted.global_gain();
+            let allowed_for = |scalefactors: &Scalefactors| -> Vec<f64> {
+                (xmin.iter().enumerate())
+                    .map(|(sb, xmin)| xmin * scalefactors.amplification(sb).powi(2))
+                    .collect()
             };
-            let granule = to_save.coarsest(fitted, available_bits, saving);
-            Outcome {
-                granule,
-                within_allowance: true,
+            let measured_against = allowed_for(&scalefactors);
+            let excess: f64 = (0..self.bands.len())
+                .filter(|&sb| scalefactors.sent(sb) && !fixed.contains(&sb))
+                .map(
+                    |sb| match (distortion[sb] / measured_against[sb]).max(1.0) {
+                        // ln(1) is 0 exactly, which most bands, within their
+                        // allowance, need no logarithm for.
+                        1.0 => 0.0,
+                        ratio => ratio.ln(),
+                    },
+                )
+                .sum();
+            let violated = excess > 0.0;
+            let is_first = best.is_none();
+            if best.as_ref().is_none_or(|(least, ..)| excess < *least) {
+                best = Some((excess, (Rc::clone(fitted), !violated), scalefactors.clone()));
+            }
+
+            // C.1.5.4.3.4: preemphasis, which raises the allowed distortion
+            // of the preemphasised bands along with their lines.
+            if is_first
+                && scalefactors.can_preemphasise()
+                && !self.reuses
+                && fixed.is_empty()
+                && PREEMPHASIS_BANDS
+                    .clone()
+                    .all(|sb| distortion[sb] > measured_against[sb])
+            {
+                scalefactors.preflag = true;
+            }
+
+            // C.1.5.4.3.5: amplify the bands with more than the allowed
+            // distortion.
+            let allowed = allowed_for(&scalefactors);
+            let sent: Vec<bool> = (0..self.bands.len())
+                .map(|sb| scalefactors.sent(sb))
+                .collect();
+            for (sb, scalefac) in scalefactors.values_mut().iter_mut().enumerate() {
+                if sent[sb] && !fixed.contains(&sb) && allowed[sb] - distortion[sb] < 0.0 {
+                    *scalefac += 1;
+                }
+            }
+
+            // C.1.5.4.3.6: the conditions for stopping, in the order of
+            // figure C.9.b.
+            let mut free = (scalefactors.values().iter().enumerate())
+                .filter(|(sb, _)| !fixed.contains(sb))
+                .map(|(_, &s)| s);
+            if free.all(|s| s > 0) {
+                break;
+            }
+            if exceeds_limits(&scalefactors) {
+                if scalefactors.scalefac_scale || self.reuses {
+                    break;
+                }
+                scalefactors = coarser(&scalefactors);
+            }
+            if !violated {
+                break;
+            }
+            self.amplify(&scalefactors);
+            last = self.iteration(&scalefactors, Some(start_gain), None);
+            if last.is_none() {
+                break;
             }
         }
-        _ => Outcome {
-            granule: fitted.granule(block_type, sampling_frequency),
-            within_allowance,
-        },
+        let (_, (fitted, within_allowance), scalefactors) = best.expect("the first iteration");
+        match saving {
+            Some(saving) if within_allowance && self.block_type == BlockType::Normal => {
+                self.amplify(&scalefactors);
+                let to_save = ToSave {
+                    lines: &self.lines,
+                    xmin,
+                    scalefactors: &scalefactors,
+                    bands: &self.bands,
+                    fixed,
+                    sampling_frequency: self.sampling_frequency,
+                    intensity: self.intensity,
+                };
+                let granule = to_save.coarsest(&fitted, self.available_bits, saving);
+                Outcome {
+                    granule,
+                    within_allowance: true,
+                }
+            }
+            _ => Outcome {
+                granule: fitted.granule(self.block_type, self.sampling_frequency),
+                within_allowance,
+            },
+        }
     }
 }
 
@@ -490,17 +580,17 @@ impl Fitted {
     }
 
     fn granule(
-        self,
+        &self,
         block_type: BlockType,
         sampling_frequency: SamplingFrequency,
     ) -> QuantizedGranule {
         match self {
             Self::Step(step, scalefactors) => {
                 let mut granule = step.granule(block_type, sampling_frequency);
-                granule.scalefactors = scalefactors;
+                granule.scalefactors = scalefactors.clone();
                 granule
             }
-            Self::Granule(granule) => granule,
+            Self::Granule(granule) => granule.clone(),
         }
     }
 }
@@ -517,7 +607,7 @@ struct Kept {
 /// A granule that met its allowance, to quantise with a coarser step.
 struct ToSave<'a> {
     /// Its lines amplified by its scalefactors.
-    lines: Lines,
+    lines: &'a Lines,
     xmin: &'a [f64],
     /// Its scalefactors before any intensity stereo marks.
     scalefactors: &'a Scalefactors,
@@ -556,7 +646,12 @@ impl ToSave<'_> {
     /// rock fell from a median of -1.345 to -1.361 and its worst track from
     /// -2.514 to -2.547, a loss taken for the rest. Encoding took 3 to 10%
     /// less time.
-    fn coarsest(&self, granule: Fitted, available_bits: usize, saving: Saving) -> QuantizedGranule {
+    fn coarsest(
+        &self,
+        granule: &Fitted,
+        available_bits: usize,
+        saving: Saving,
+    ) -> QuantizedGranule {
         let fs = self.sampling_frequency;
         let block_type = BlockType::Normal;
         let amplified = self.lines.xr();
