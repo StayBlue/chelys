@@ -257,19 +257,31 @@ impl Pager {
 /// `ffmpeg_reports_a_page_whose_crc_is_wrong` and
 /// `ffmpeg_decodes_silence_at_any_sample_rate_and_channels`.
 pub fn crc(bytes: &[u8]) -> u32 {
-    let mut register = 0u32;
-    for &byte in bytes {
-        register ^= u32::from(byte) << 24;
-        for _ in 0..8 {
+    bytes.iter().fold(0, |register, &byte| {
+        (register << 8) ^ CRC_OF_BYTE[(register >> 24) as usize ^ usize::from(byte)]
+    })
+}
+
+/// The [`crc`] of each byte alone.
+static CRC_OF_BYTE: [u32; 256] = {
+    let mut crcs = [0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut register = (byte as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
             register = if register & 0x8000_0000 != 0 {
                 (register << 1) ^ 0x04c1_1db7
             } else {
                 register << 1
             };
+            bit += 1;
         }
+        crcs[byte] = register;
+        byte += 1;
     }
-    register
-}
+    crcs
+};
 
 #[cfg(test)]
 pub(crate) mod tests {
