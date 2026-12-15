@@ -9,6 +9,7 @@ pub mod allowance;
 pub mod inner;
 pub mod outer;
 
+use allowance::BandSteps;
 use inner::{Counting, Lines};
 
 use crate::channel::{CodedChannel, FRAME_LINES};
@@ -120,10 +121,11 @@ pub struct ChannelCoding<'a> {
     /// Whether the lines of a long window are clipped where that saves
     /// bits (see [`clipping`](crate::noiseless::clipping)).
     pub spectrum_clipping: bool,
-    /// Whether the channel is fitted to the bits it takes within its
+    /// Where the channel is to be fitted to the bits it takes within its
     /// allowance, as at a variable rate, rather than to `available_bits`,
-    /// where those are fewer (see [`allowance::within_allowance`]).
-    pub within_allowance: bool,
+    /// where those are fewer, the steps its bands then take (see
+    /// [`allowance::within_allowance`]).
+    pub within_allowance: Option<&'a BandSteps>,
     /// Whether the bits the outer loop leaves unspent are spent by making
     /// the bands' steps finer, a band at a time (see [`allowance::spend`]),
     /// as at a variable rate, where they would otherwise be lost.
@@ -151,7 +153,7 @@ impl<'a> ChannelCoding<'a> {
             noise: None,
             tns,
             spectrum_clipping: SPECTRUM_CLIPPING,
-            within_allowance: false,
+            within_allowance: None,
             spend_all: false,
         }
     }
@@ -194,9 +196,11 @@ pub fn quantize_channel(
     coding: ChannelCoding<'_>,
 ) -> CodedChannel {
     let mut counting = Counting::new(Lines::weighted(spectrum, weights), coding);
-    if coding.within_allowance && allowance::within_allowance(&mut counting, xmin).is_some() {
-        let bits = counting.counted_bits();
-        counting.refit(bits);
+    if let Some(steps) = coding.within_allowance {
+        if allowance::within_allowance(&mut counting, steps).is_some() {
+            let bits = counting.counted_bits();
+            counting.refit(bits);
+        }
     }
     let (mut counting, gain, band_limit, _) = outer::outer_loop(counting, xmin);
     let gain = if coding.spend_all && band_limit == MAX_BANDS {

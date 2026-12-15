@@ -9,7 +9,7 @@ use super::frame::Demand;
 use crate::channel::{self, CodedChannel, CodedGroup, FRAME_LINES};
 use crate::channel_configuration::ElementKind;
 use crate::filterbank::Filterbank;
-use crate::loops::inner::{Search, restoration_error};
+use crate::loops::inner::{BandNeed, Search, restoration_error};
 use crate::loops::{self, ChannelCoding};
 use crate::noise_substitution::{self, BandSet, Noise};
 use crate::noiseless::pulses::Pulses;
@@ -100,6 +100,9 @@ pub struct PreparedChannel {
     /// raised by [`XMIN_OFFSET_DB`](loops::XMIN_OFFSET_DB) as the loops take
     /// it.
     pub xmin: Vec<[f64; MAX_BANDS]>,
+    /// The step of each band of each window group within its `xmin`, where
+    /// the channel is not silent.
+    pub steps: Vec<[Option<u8>; MAX_BANDS]>,
     /// `bit_allocation` (clause C.1.4, step 15).
     pub bit_allocation: f64,
     /// The perceptual entropy (clause C.1.4, steps 12 and 15).
@@ -122,6 +125,7 @@ impl PreparedChannel {
             weights: Box::new([1.0; FRAME_LINES]),
             gains: NoiseGains::NONE,
             xmin: Vec::with_capacity(SHORT_WINDOWS),
+            steps: Vec::with_capacity(SHORT_WINDOWS),
             bit_allocation: 0.0,
             perceptual_entropy: 0.0,
             noise: Noise::NONE,
@@ -293,12 +297,12 @@ pub struct ElementEncoder {
     /// within their allowance, rather than equally (see
     /// [`code_element`](Self::code_element)).
     shares_by_need: bool,
-    /// The bits the bands of the first window group of the frame prepared
-    /// take within their allowance, as [`middle_side::choose`] estimated
+    /// What the bands of the first window group of the frame prepared take
+    /// within their allowance, as [`middle_side::choose`] estimated
     /// them, left, right, middle and side, where it did, and its lines are
     /// still those it estimated them of (see
-    /// [`bits_within_allowance`](Self::bits_within_allowance)).
-    band_bits: [Option<[u32; 4]>; MAX_BANDS],
+    /// [`find_steps`](Self::find_steps)).
+    band_needs: [Option<[BandNeed; 4]>; MAX_BANDS],
     /// The factor by which each allowed distortion is raised, that of a
     /// variable or mean rate's noise offset; 1 at a constant rate.
     noise_factor: f64,
@@ -317,7 +321,7 @@ pub struct ElementEncoder {
     /// The bits of the frame being coded beside its lines.
     lineless: LinelessBits,
     /// The bits each channel of the frame being coded takes within its
-    /// allowance (see [`bits_within_allowance`](Self::bits_within_allowance)),
+    /// allowance (see [`find_steps`](Self::find_steps)),
     /// 0 for a silent channel and a low frequency enhancement channel.
     allowance_bits: [u32; 2],
     /// How the second channel of the last pair that shared its window was
@@ -428,7 +432,7 @@ impl ElementEncoder {
                 Search::FromEstimate
             },
             shares_by_need: false,
-            band_bits: [None; MAX_BANDS],
+            band_needs: [None; MAX_BANDS],
             noise_factor: 1.0,
             tns: true,
             line_limit: None,
@@ -1012,7 +1016,7 @@ impl ElementEncoder {
     /// middle and side, with the bands of noise that its right channel
     /// takes from the left in intensity stereo.
     fn joint(&mut self) {
-        self.band_bits = [None; MAX_BANDS];
+        self.band_needs = [None; MAX_BANDS];
         self.ms = MsMask::NONE;
         self.intensity = Intensity::NONE;
         if self.common_window {
@@ -1046,7 +1050,7 @@ impl ElementEncoder {
     /// bands need, as the outer loop stops at once where no band exceeds
     /// its allowance (figure C.7). Each band of such a channel can be
     /// quantized to zero within its allowance, as the choice of M/S stereo
-    /// counts it (see [`band_bits`](crate::loops::inner::band_bits)); yet,
+    /// counts it (see [`band_need`](crate::loops::inner::band_need)); yet,
     /// coded with lines, it took an equal share of the frame and spent it on
     /// them, which the other channel then lacked. At 48 kHz in stereo at 96
     /// kbit/s, six tones beside silence ending abruptly were coded in the
@@ -1197,7 +1201,7 @@ impl ElementEncoder {
             &self.intensity,
             &left.noise,
             self.search,
-            &mut self.band_bits,
+            &mut self.band_needs,
         );
         let mut lines_mid_side = 0;
         for band in stereo::bands(windows, fs, self.ms, &self.intensity, &left.noise) {
@@ -1242,26 +1246,29 @@ impl ElementEncoder {
         self.lineless = lineless;
     }
 
-    /// Each channel's bits within its allowance, for
-    /// [`allowance_bits`](Self::allowance_bits) and the shares of a pair
-    /// (see [`shares_by_need`](Self::shares_by_need)): counted as the frame
-    /// is prepared, and again where [`unshape`](Self::unshape) changes the
-    /// lines.
+    /// The steps of each channel's bands within their allowance, and its
+    /// bits so, for [`allowance_bits`](Self::allowance_bits) and the shares
+    /// of a pair (see [`shares_by_need`](Self::shares_by_need)): found as
+    /// the frame is prepared, and again where [`unshape`](Self::unshape)
+    /// changes the lines.
     fn count_allowance(&mut self) {
         self.allowance_bits = [0; 2];
-        if self.kind == ElementKind::Lfe {
-            return;
-        }
         for c in 0..self.prepared.len() {
-            if !self.prepared[c].silent {
-                self.allowance_bits[c] = self.bits_within_allowance(c);
+            if self.prepared[c].silent {
+                continue;
+            }
+            let mut steps = std::mem::take(&mut self.prepared[c].steps);
+            let bits = self.find_steps(c, &mut steps);
+            self.prepared[c].steps = steps;
+            if self.kind != ElementKind::Lfe {
+                self.allowance_bits[c] = bits;
             }
         }
     }
 
     /// The bits that the lines of the channels of the frame prepared that
     /// are coded with lines take within their allowance (see
-    /// [`bits_within_allowance`](Self::bits_within_allowance)); none for a
+    /// [`find_steps`](Self::find_steps)); none for a
     /// low frequency enhancement channel, whose model's allowance is that
     /// of all its lines, of which it sends [`LFE_LINES`] at most.
     pub fn allowance_bits(&self) -> u32 {
@@ -1551,7 +1558,7 @@ impl ElementEncoder {
                 }
             }
         }
-        self.band_bits = [None; MAX_BANDS];
+        self.band_needs = [None; MAX_BANDS];
         let prepared = &mut self.prepared[c];
         let unshaped = &*prepared.unshaped;
         noise_substitution::measure(windows, fs, &mut prepared.noise, unshaped);
@@ -1884,17 +1891,20 @@ impl ElementEncoder {
         [first, total - first]
     }
 
-    /// The bits that the lines of channel `c` of the frame prepared take
-    /// with each scalefactor band at a step within its allowed distortion
-    /// `xmin` whose next coarser step is not, its bands of noise left out:
-    /// those of each
-    /// band's lines in its best codebook alone, as the choice of M/S
-    /// stereo estimates them (see [`band_bits`](loops::inner::band_bits)),
-    /// and taken from its estimates where it made them.
-    fn bits_within_allowance(&self, c: usize) -> u32 {
+    /// Finds the step of each scalefactor band of channel `c` of the frame
+    /// prepared within its allowed distortion `xmin` whose next coarser step
+    /// is not, into `steps`, `None` where its lines can quantize to zero,
+    /// and gives the bits that the channel's lines take so, its bands of
+    /// noise left out: those of each band's lines in its best codebook
+    /// alone, as the choice of M/S stereo estimates them (see
+    /// [`band_need`](loops::inner::band_need)), and taken from its estimates
+    /// where it made them.
+    fn find_steps(&self, c: usize, steps: &mut Vec<[Option<u8>; MAX_BANDS]>) -> u32 {
         let prepared = &self.prepared[c];
         let fs = self.sampling_frequency;
         let mut scratch = loops::inner::BandScratch::default();
+        steps.clear();
+        steps.resize(prepared.xmin.len(), [None; MAX_BANDS]);
         let bands = stereo::bands(
             prepared.windows,
             fs,
@@ -1906,20 +1916,23 @@ impl ElementEncoder {
             .filter(|band| band.coding != BandCoding::Noise)
             .map(|band| {
                 let estimated = (band.group == 0)
-                    .then(|| self.band_bits[band.sfb])
+                    .then(|| self.band_needs[band.sfb])
                     .flatten();
-                if let Some(bits) = estimated {
+                let need = if let Some(needs) = estimated {
                     let mid_side = band.coding == BandCoding::MidSide;
-                    return bits[2 * usize::from(mid_side) + c];
-                }
-                let range = band.lines;
-                loops::inner::band_bits(
-                    &prepared.spectrum[range.clone()],
-                    &prepared.weights[range],
-                    prepared.xmin[band.group][band.sfb],
-                    self.search,
-                    &mut scratch,
-                )
+                    needs[2 * usize::from(mid_side) + c]
+                } else {
+                    let range = band.lines;
+                    loops::inner::band_need(
+                        &prepared.spectrum[range.clone()],
+                        &prepared.weights[range],
+                        prepared.xmin[band.group][band.sfb],
+                        self.search,
+                        &mut scratch,
+                    )
+                };
+                steps[band.group][band.sfb] = need.step;
+                need.bits
             })
             .sum()
     }
@@ -2062,7 +2075,7 @@ impl ElementEncoder {
         } else {
             let coding = ChannelCoding {
                 spectrum_clipping: self.spectrum_clipping,
-                within_allowance: self.within_allowance,
+                within_allowance: (self.within_allowance).then_some(&prepared.steps[..]),
                 spend_all: self.spend_all,
                 noise: prepared.noise.is_present().then_some(&prepared.noise),
                 ..coding
@@ -2315,7 +2328,7 @@ mod tests {
         for (right, unlike) in [(&quiet, true), (&alike, false)] {
             let encoder = prepared_pair(&loud, right);
             assert_eq!(encoder.coded_channels(), 2);
-            let needs = [0, 1].map(|c| encoder.bits_within_allowance(c));
+            let needs = [0, 1].map(|c| encoder.find_steps(c, &mut Vec::new()));
             let lineless = encoder.lineless.channels_with_tns;
             for budgets in [[1500, 1500], [400, 2600]] {
                 let total = budgets[0] + budgets[1];
@@ -2348,7 +2361,10 @@ mod tests {
         });
         let encoder = prepared_pair(&left, &right);
         assert_eq!(encoder.coded_channels(), 2);
-        assert_eq!([0, 1].map(|c| encoder.bits_within_allowance(c)), [0, 0]);
+        assert_eq!(
+            [0, 1].map(|c| encoder.find_steps(c, &mut Vec::new())),
+            [0, 0]
+        );
         for budgets in [[1500, 1500], [400, 2600]] {
             assert_eq!(encoder.shares_by_need(budgets), budgets);
         }

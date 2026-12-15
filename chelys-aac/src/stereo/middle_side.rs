@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use chelys_core::__private::bitstream::BitWriter;
 
 use crate::channel::FRAME_LINES;
-use crate::loops::inner::{self, Search};
+use crate::loops::inner::{self, BandNeed, Search};
 use crate::noise_substitution::Noise;
 use crate::sampling_frequency::SamplingFrequency;
 use crate::scalefactor_bands::MAX_BANDS;
@@ -38,10 +38,10 @@ pub fn matrix(
 /// `allowed`, the bits each band takes coded as left and right and as
 /// middle and side are estimated, each channel's band quantized with a step
 /// within its allowance whose next coarser step is not, searched as
-/// `search` says (see [`inner::band_bits`]), and a band is coded as middle
+/// `search` says (see [`inner::band_need`]), and a band is coded as middle
 /// and side where that takes fewer. The bits so estimated of the bands of
 /// the first window group, left, right, middle and side, are put in
-/// `band_bits`, `None` for the bands not estimated.
+/// `band_needs`, `None` for the bands not estimated.
 ///
 /// Spec reading: steps 3 and 4 quantize each channel's lines "with the
 /// appropriate calculated and quantized threshold", and count "the number
@@ -114,9 +114,9 @@ pub fn choose(
     intensity: &Intensity,
     noise: &Noise,
     search: Search,
-    band_bits: &mut [Option<[u32; 4]>; MAX_BANDS],
+    band_needs: &mut [Option<[BandNeed; 4]>; MAX_BANDS],
 ) -> MsMask {
-    band_bits.fill(None);
+    band_needs.fill(None);
     let mut mask = MsMask::NONE;
     let mut ties = MsMask::NONE;
     let (mut any_left_right, mut any_mid_side) = (false, false);
@@ -130,13 +130,14 @@ pub fn choose(
             any_left_right = true;
             continue;
         }
-        let [l, r, m, s] = std::array::from_fn(|c| {
+        let needs: [_; 4] = std::array::from_fn(|c| {
             let (lines, weights) = (&lines[c][range.clone()], &weights[c][range.clone()]);
-            inner::band_bits(lines, weights, allowed[c][g][sfb], search, &mut scratch)
+            inner::band_need(lines, weights, allowed[c][g][sfb], search, &mut scratch)
         });
         if g == 0 {
-            band_bits[sfb] = Some([l, r, m, s]);
+            band_needs[sfb] = Some(needs);
         }
+        let [l, r, m, s] = needs.map(|need| need.bits);
         let (left_right, mid_side) = (l + r, m + s);
         match mid_side.cmp(&left_right) {
             Ordering::Equal => ties.set(g, sfb, true),

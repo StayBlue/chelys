@@ -9,10 +9,18 @@ use super::inner::Counting;
 use super::outer::MAX_AMPLIFICATION;
 use crate::scalefactor_bands::MAX_BANDS;
 
+/// The step of each band of each window group of a channel, in the order of
+/// [`Counting::groups`], as its `sf_decoder`, at which its distortion is
+/// within its allowed distortion, searched by
+/// [`Search::Bisection`](super::inner::Search::Bisection) (see
+/// [`band_need`](super::inner::band_need)), or `None` where its lines can
+/// quantize to zero within it.
+pub type BandSteps = [[Option<u8>; MAX_BANDS]];
+
 /// Sets the scalefactors of `counting` so that each scalefactor band is
-/// quantized at the coarsest step at which its distortion is within its
-/// allowed distortion `xmin`, and those that can quantize to zero within it
-/// to zero, and gives the common step to quantize them from, if the channel
+/// quantized at its step of `band_steps`, at which its distortion is within
+/// its allowed distortion `xmin`, and those without a step to zero, and
+/// gives the common step to quantize them from, if the channel
 /// then fits the bits `counting` makes available, which
 /// [`Counting::counted_bits`] then gives; or leaves `counting` as it was,
 /// and gives `None`, if it does not.
@@ -52,9 +60,9 @@ use crate::scalefactor_bands::MAX_BANDS;
 /// the same 60, so that those bands send none.
 ///
 /// [`Counting::counted_bits`]: super::inner::Counting::counted_bits
-pub fn within_allowance(counting: &mut Counting<'_>, xmin: &[[f64; MAX_BANDS]]) -> Option<u8> {
+pub fn within_allowance(counting: &mut Counting<'_>, band_steps: &BandSteps) -> Option<u8> {
     let groups: Vec<_> = counting.groups().collect();
-    assert_eq!(xmin.len(), groups.len(), "an xmin for each window group");
+    assert_eq!(band_steps.len(), groups.len(), "steps for each group");
     // Each band's step: the coarsest within its allowance, or where it
     // needs no lines, the finest at which it quantizes to zero.
     let mut steps = vec![[(0u8, false); MAX_BANDS]; groups.len()];
@@ -62,7 +70,7 @@ pub fn within_allowance(counting: &mut Counting<'_>, xmin: &[[f64; MAX_BANDS]]) 
         for (sb, step) in steps[g][..bands.num_swb()].iter_mut().enumerate() {
             let band = bands.band(sb);
             let range = start + band.start..start + band.end;
-            *step = match counting.lines().coarsest_step(range.clone(), xmin[g][sb]) {
+            *step = match band_steps[g][sb] {
                 Some(step) => (step, true),
                 None => (counting.lines().zero_step(range), false),
             };
@@ -200,7 +208,8 @@ pub fn spend(counting: &mut Counting<'_>, common_gain: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::super::ChannelCoding;
-    use super::super::inner::{Lines, decoder_gain, powers_four_thirds};
+    use super::super::inner::{BandScratch, Lines, Search, band_need};
+    use super::super::inner::{decoder_gain, powers_four_thirds};
     use super::*;
     use crate::channel::{CodedChannel, FRAME_LINES};
     use crate::sampling_frequency::SamplingFrequency;
@@ -263,7 +272,15 @@ mod tests {
         let fs = SamplingFrequency::Hz44100;
         let coding = ChannelCoding::single(Windows::LONG_SINE, fs, available_bits);
         let mut counting = Counting::new(Lines::new(spectrum), coding);
-        let gain = within_allowance(&mut counting, &[xmin]).ok_or(())?;
+        let mut scratch = BandScratch::default();
+        let bands = GroupBands::long(fs);
+        let steps = std::array::from_fn(|sb| {
+            let lines = &spectrum[(sb < bands.num_swb()).then(|| bands.band(sb))?];
+            let weights = [1.0; FRAME_LINES];
+            let weights = &weights[..lines.len()];
+            band_need(lines, weights, xmin[sb], Search::Bisection, &mut scratch).step
+        });
+        let gain = within_allowance(&mut counting, &[steps]).ok_or(())?;
         Ok(counting.into_channel(gain, MAX_BANDS))
     }
 

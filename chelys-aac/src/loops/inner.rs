@@ -184,20 +184,6 @@ impl<'a> Lines<'a> {
         (start + f64::from(SF_OFFSET)).clamp(0.0, 255.0) as u8
     }
 
-    /// The coarsest step at which the distortion of the lines `range`, one
-    /// scalefactor band's, is within `allowed`, or `None` where they can
-    /// quantize to zero within it, as [`band_bits`] searches it by
-    /// [`Search::Bisection`].
-    pub fn coarsest_step(&self, range: Range<usize>, allowed: f64) -> Option<u8> {
-        coarsest_step(
-            &self.scaled[range.clone()],
-            &self.spectrum[range.clone()],
-            &self.weights[range],
-            allowed,
-            Search::Bisection,
-        )
-    }
-
     /// The finest step at which every line of `range` quantizes to zero:
     /// at which `int(x * 2^(-3/16 * (sf_decoder - SF_OFFSET)) +
     /// MAGIC_NUMBER)` is 0 for the largest power of 3/4 `x` of its lines, or
@@ -249,11 +235,22 @@ impl<'a> Lines<'a> {
     }
 }
 
-/// The bits that `lines`, one scalefactor band's, take when quantized with
-/// a step whose distortion is within `allowed`, and at the next coarser
-/// step is not: none where their energy is, as they can quantize to zero,
-/// and else those of the band's `spectral_data()` in its best codebook (see
-/// [`spectrum::least_bits`]).
+/// What one scalefactor band's lines take within its allowed distortion,
+/// as [`band_need`] finds it.
+#[derive(Clone, Copy, Debug)]
+pub struct BandNeed {
+    /// The step, as the band's `sf_decoder`, or `None` where its lines can
+    /// quantize to zero.
+    pub step: Option<u8>,
+    /// The bits of its lines at that step.
+    pub bits: u32,
+}
+
+/// What `lines`, one scalefactor band's, take within `allowed`: a step at
+/// which their distortion is within it, and at the next coarser step is
+/// not, none where their energy is, as they can quantize to zero; and the
+/// bits they take quantized with it, those of the band's `spectral_data()`
+/// in its best codebook (see [`spectrum::least_bits`]).
 ///
 /// The step is searched as `search` says, between the smallest that codes
 /// every line (see [`Lines::start_gain`]) and the largest `global_gain`,
@@ -262,32 +259,39 @@ impl<'a> Lines<'a> {
 /// over a few steps, and the step found from an estimate is then the one
 /// near the estimate, which a search by bisection need not find, nor that
 /// one the coarsest step within `allowed`.
-pub fn band_bits(
+pub fn band_need(
     lines: &[f64],
     weights: &[f64],
     allowed: f64,
     search: Search,
     scratch: &mut BandScratch,
-) -> u32 {
+) -> BandNeed {
     let scaled = &mut scratch.scaled[..lines.len()];
     for (scaled, &x) in scaled.iter_mut().zip(lines) {
         *scaled = power_three_quarters(x);
     }
     let Some(step) = coarsest_step(scaled, lines, weights, allowed, search) else {
-        return 0;
+        return BandNeed {
+            step: None,
+            bits: 0,
+        };
     };
     let scale = step_scale(step);
     let x_quant = &mut scratch.x_quant[..lines.len()];
     for ((q, &scaled), &x) in x_quant.iter_mut().zip(&*scaled).zip(lines) {
         *q = signed((scaled * scale + MAGIC_NUMBER).min(BEYOND_MAGNITUDE), x);
     }
-    spectrum::least_bits(x_quant).unwrap_or(u32::MAX / 8)
+    BandNeed {
+        step: Some(step),
+        bits: spectrum::least_bits(x_quant).unwrap_or(u32::MAX / 8),
+    }
 }
 
-/// How [`band_bits`] searches a band's step within its allowance.
+/// How [`band_need`] searches a band's step within its allowance.
 ///
-/// A variable or mean rate searches by bisection, as its loops set the
-/// steps it codes with so (see [`Lines::coarsest_step`]); a constant rate,
+/// A variable or mean rate, whose loops take the steps found (see
+/// [`within_allowance`](super::allowance::within_allowance)), searches by
+/// bisection; a constant rate,
 /// which only estimates bits with these steps, from an estimate, which
 /// takes fewer trials. Graded with PEAQ (GstPEAQ 0.6.1, black box), on the
 /// tuning set of 51 tracks of 9 kinds of music at 44.1 kHz in stereo, the
@@ -355,10 +359,21 @@ fn coarsest_step(
     // exceeds.
     let (mut fits, mut exceeds) = match search {
         Search::Bisection => {
+            let surely_within = surely_within(lines, weights, allowed);
+            let within = |sf_decoder| surely_within(sf_decoder) || within(sf_decoder);
             if !within(start) {
                 return Some(start);
             }
-            (u16::from(start), u16::from(u8::MAX) + 1)
+            let (mut fits, mut exceeds) = (u16::from(start), u16::from(u8::MAX) + 1);
+            while exceeds - fits > 1 {
+                let middle = (fits + exceeds) / 2;
+                if within(middle as u8) {
+                    fits = middle;
+                } else {
+                    exceeds = middle;
+                }
+            }
+            return Some(fits as u8);
         }
         // From the estimate, steps away from it, doubling the distance,
         // until one is on the other side.
@@ -409,6 +424,34 @@ fn coarsest_step(
     Some(fits as u8)
 }
 
+/// Whether the distortion of `lines`, each line's error weighed by
+/// `weights`, is within `allowed` at a step, as the `sf_decoder` of a band,
+/// whatever levels they quantize to, so that it need not be measured; for
+/// steps at which every line can be coded.
+///
+/// Where the decoder's gain is `g`, a line `x` is `s = (|x| / g)^(3/4)`
+/// before it is rounded to a level within `1 - MAGIC_NUMBER` below `s` or
+/// `MAGIC_NUMBER` above it. As `s^(4/3)` grows by at most `4/3 * t^(1/3)`
+/// for each unit up to `t`, its error is at most `g * 4/3 * (1 -
+/// MAGIC_NUMBER) * (s + MAGIC_NUMBER)^(1/3)`, and as `(a + b)^(2/3) <=
+/// a^(2/3) + b^(2/3)`, the square of that at most
+/// `c * (g^(3/2) * |x|^(1/2) + MAGIC_NUMBER^(2/3) * g^2)`, with
+/// `c = (4/3 * (1 - MAGIC_NUMBER))^2`, which is taken a thousandth larger,
+/// far more than the rounding of either sum.
+fn surely_within(lines: &[f64], weights: &[f64], allowed: f64) -> impl Fn(u8) -> bool {
+    let (mut roots, mut units) = (0.0, 0.0);
+    for (x, weight) in lines.iter().zip(weights) {
+        roots += x.abs().sqrt() * weight;
+        units += weight;
+    }
+    let c = 1.001 * (4.0 / 3.0 * (1.0 - MAGIC_NUMBER)).powi(2);
+    units *= MAGIC_NUMBER.cbrt().powi(2);
+    move |sf_decoder| {
+        let gain = decoder_gain(sf_decoder);
+        c * (gain * gain.sqrt() * roots + gain * gain * units) <= allowed
+    }
+}
+
 /// An estimate of the coarsest step, as the `sf_decoder` of a band, at
 /// which the distortion of `lines`, each line's error weighed by `weights`,
 /// is within `allowed`, from which [`coarsest_step`] searches. Where the
@@ -449,7 +492,7 @@ fn zero_step(largest: f64) -> u8 {
     step
 }
 
-/// The memory [`band_bits`] works in, for the lines of any band.
+/// The memory [`band_need`] works in, for the lines of any band.
 pub struct BandScratch {
     scaled: [f64; FRAME_LINES],
     x_quant: [i32; FRAME_LINES],
@@ -1608,5 +1651,35 @@ mod tests {
         };
         let channel = counted_at(&lines, short, true, 124).unwrap();
         assert!(!channel.pulses().is_present());
+    }
+
+    /// No band's distortion exceeds what [`surely_within`] takes it to be
+    /// within, at any step that codes its lines, those lines included that
+    /// lie just short of the next level.
+    #[test]
+    fn distortion_surely_within_an_allowance_is() {
+        let mut seed = 5u64;
+        let mut uniform = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for trial in 0..400 {
+            let level = 10f64.powf(6.0 * uniform());
+            let edge = decoder_gain(120);
+            let lines: [f64; 16] = std::array::from_fn(|_| match trial % 2 {
+                0 => level * (uniform() - 0.5),
+                _ => edge * ((8.0 * uniform()).floor() + 0.5945).powf(4.0 / 3.0),
+            });
+            let weights: [f64; 16] = std::array::from_fn(|_| 0.1 + uniform());
+            for step in Lines::new(&std::array::from_fn(|i| lines[i % 16])).start_gain()..=255 {
+                let distortion: f64 = (lines.iter().zip(&weights))
+                    .map(|(&x, w)| restoration_error(x, step).powi(2) * w)
+                    .sum();
+                assert!(
+                    !surely_within(&lines, &weights, distortion * 0.999)(step) || distortion == 0.0,
+                    "{lines:?} at {step}"
+                );
+            }
+        }
     }
 }
