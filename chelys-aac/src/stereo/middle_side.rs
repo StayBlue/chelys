@@ -39,9 +39,9 @@ pub fn matrix(
 /// middle and side are estimated, each channel's band quantized with a step
 /// within its allowance whose next coarser step is not, searched as
 /// `search` says (see [`inner::band_need`]), and a band is coded as middle
-/// and side where that takes fewer. The bits so estimated of the bands of
-/// the first window group, left, right, middle and side, are put in
-/// `band_needs`, `None` for the bands not estimated.
+/// and side where that takes fewer. The steps and bits so found of the
+/// bands of the first window group, left, right, middle and side, are put
+/// in `band_needs`, `None` for the bands not estimated.
 ///
 /// Spec reading: steps 3 and 4 quantize each channel's lines "with the
 /// appropriate calculated and quantized threshold", and count "the number

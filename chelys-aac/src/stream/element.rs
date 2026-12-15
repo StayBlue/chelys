@@ -101,7 +101,8 @@ pub struct PreparedChannel {
     /// it.
     pub xmin: Vec<[f64; MAX_BANDS]>,
     /// The step of each band of each window group within its `xmin`, where
-    /// the channel is not silent.
+    /// they were counted (see
+    /// [`count_allowance`](ElementEncoder::count_allowance)).
     pub steps: Vec<[Option<u8>; MAX_BANDS]>,
     /// `bit_allocation` (clause C.1.4, step 15).
     pub bit_allocation: f64,
@@ -1247,12 +1248,18 @@ impl ElementEncoder {
     }
 
     /// The steps of each channel's bands within their allowance, and its
-    /// bits so, for [`allowance_bits`](Self::allowance_bits) and the shares
-    /// of a pair (see [`shares_by_need`](Self::shares_by_need)): found as
-    /// the frame is prepared, and again where [`unshape`](Self::unshape)
-    /// changes the lines.
+    /// bits so, for [`allowance_bits`](Self::allowance_bits), the shares
+    /// of a pair (see [`shares_by_need`](Self::shares_by_need)) and the
+    /// loops (see [`ChannelCoding::within_allowance`]): found as the frame
+    /// is prepared, and again where [`unshape`](Self::unshape) changes the
+    /// lines.
     fn count_allowance(&mut self) {
         self.allowance_bits = [0; 2];
+        // At a constant rate, nothing takes those of a low frequency
+        // enhancement channel.
+        if self.kind == ElementKind::Lfe && !self.within_allowance {
+            return;
+        }
         for c in 0..self.prepared.len() {
             if self.prepared[c].silent {
                 continue;

@@ -248,9 +248,10 @@ pub struct BandNeed {
 
 /// What `lines`, one scalefactor band's, take within `allowed`: a step at
 /// which their distortion is within it, and at the next coarser step is
-/// not, none where their energy is, as they can quantize to zero; and the
-/// bits they take quantized with it, those of the band's `spectral_data()`
-/// in its best codebook (see [`spectrum::least_bits`]).
+/// not, or no step where their energy is within it, as they can then
+/// quantize to zero; and the bits they take quantized with it, those of the
+/// band's `spectral_data()` in its best codebook (see
+/// [`spectrum::least_bits`]).
 ///
 /// The step is searched as `search` says, between the smallest that codes
 /// every line (see [`Lines::start_gain`]) and the largest `global_gain`,
