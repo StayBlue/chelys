@@ -1407,6 +1407,42 @@ mod tests {
         }
     }
 
+    /// Where data streams leave some frames with an attack too few bits for
+    /// short windows, and others not, every window that starts short
+    /// follows one that ends short.
+    #[test]
+    fn window_sequences_fit_together_where_short_windows_are_not_always_afforded() {
+        let config = config(Framing::Adts, 8_000);
+        let bytes = config.max_data_stream_bytes();
+        let mut encoder = StreamEncoder::new(config).with_data_stream(bytes);
+        let mut block = [0.0; FRAME_SAMPLES];
+        block[300] = 0.9;
+        let mut sequences = Vec::new();
+        for i in 0..60 {
+            if i % 5 < 2 {
+                encoder.push_data_stream(&vec![0; bytes]);
+            }
+            encoder.encode(&[&block, &block], &mut |frame: &[u8]| {
+                // After the header, id_syn_ele, element_instance_tag,
+                // common_window and ics_reserved_bit.
+                sequences.push((frame[8] >> 5) & 0b11);
+            });
+        }
+        for pair in sequences.windows(2) {
+            // LONG_START_SEQUENCE and EIGHT_SHORT_SEQUENCE end short,
+            // EIGHT_SHORT_SEQUENCE and LONG_STOP_SEQUENCE start so.
+            assert_eq!(
+                matches!(pair[0], 1 | 2),
+                matches!(pair[1], 2 | 3),
+                "{sequences:?}"
+            );
+        }
+        assert!(
+            sequences.contains(&2) && sequences.contains(&3),
+            "{sequences:?}"
+        );
+    }
+
     #[test]
     fn noise_after_silence_borrows_from_the_reservoir() {
         let config = StreamConfig {

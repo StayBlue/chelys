@@ -263,11 +263,25 @@ impl BlockSwitching {
     /// that may take their place: a LONG_STOP_SEQUENCE after a sequence
     /// that ends short, and an ONLY_LONG_SEQUENCE else, so that the
     /// transitions stay meaningful.
+    ///
+    /// Spec gap: step 13 does not say what becomes of a frame with an attack
+    /// after a window that ends long, as where the frame before had an
+    /// attack too and could not afford short windows. Without a
+    /// LONG_START_SEQUENCE before it, it cannot have them either: it is the
+    /// LONG_START_SEQUENCE where the frame after it has an attack, and an
+    /// ONLY_LONG_SEQUENCE else.
     pub fn decide(&mut self, attacks: Attacks, afford_short: bool) -> WindowSequence {
         let sequence = match next_sequence(self.last, attacks) {
             WindowSequence::EightShort { .. } if !afford_short => {
                 if ends_short(self.last) {
                     WindowSequence::LongStop
+                } else {
+                    WindowSequence::OnlyLong
+                }
+            }
+            WindowSequence::EightShort { .. } if self.last.is_some() && !ends_short(self.last) => {
+                if attacks.next {
+                    WindowSequence::LongStart
                 } else {
                     WindowSequence::OnlyLong
                 }
@@ -468,6 +482,33 @@ mod tests {
                 last = Some(sequence);
             }
         }
+    }
+
+    /// Whichever frames with an attack cannot afford short windows, the
+    /// transitions are all meaningful, and short windows come back once
+    /// they are afforded.
+    #[test]
+    fn sequences_fit_together_where_short_windows_are_not_always_afforded() {
+        let mut switching =
+            BlockSwitching::new(SamplingFrequency::Hz44100, QuietThreshold::Printed);
+        let mut seed = 5u64;
+        let mut one_in = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 32) % n == 0
+        };
+        let (mut last, mut this, mut recovered) = (None, one_in(2), 0);
+        for _ in 0..10_000 {
+            let (next, afford_short) = (one_in(2), one_in(2));
+            let sequence = switching.decide(attacks(this, next), afford_short);
+            let short = matches!(sequence, EightShort { .. });
+            assert!(afford_short || !short);
+            if let Some(last) = last {
+                assert!(sequence.follows(last), "{last:?} then {sequence:?}");
+                recovered += u32::from(this && sequence == LongStart);
+            }
+            (last, this) = (Some(sequence), next);
+        }
+        assert!(recovered > 0);
     }
 
     #[test]
