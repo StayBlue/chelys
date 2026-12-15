@@ -20,9 +20,10 @@ pub struct Codebook {
     /// Each entry's codeword length in bits, from 1 to 32, or `None` for an
     /// entry left unused, which has no codeword.
     lengths: Vec<Option<u8>>,
-    /// Each used entry's codeword, its first bit the most significant of
-    /// its length: as clause 3.2.1 assigns them.
-    codewords: Vec<Option<u32>>,
+    /// Each used entry's codeword, as [`assign_codewords`] gives it but
+    /// with its first bit the least significant, the order in which
+    /// [`BitPacker`] writes a field's bits; and its length.
+    codewords: Vec<Option<(u32, u8)>>,
     lattice: Option<Lattice>,
 }
 
@@ -47,6 +48,7 @@ impl Lattice {
     }
 
     /// The index of `scalar` among the lattice's values, if it is one.
+    #[cfg(test)]
     pub fn index(&self, scalar: i32) -> Option<u32> {
         let offset = i64::from(scalar) - i64::from(self.minimum);
         let delta = i64::from(self.delta);
@@ -131,9 +133,15 @@ impl Codebook {
             space == 1 << 32 || used == [1],
             "the codeword lengths {used:?} do not make a full tree"
         );
+        let codewords = (assign_codewords(&lengths).into_iter().zip(&lengths))
+            .map(|(codeword, &length)| {
+                let (codeword, length) = (codeword?, length?);
+                Some((codeword.reverse_bits() >> (32 - u32::from(length)), length))
+            })
+            .collect();
         Self {
             dimensions,
-            codewords: assign_codewords(&lengths),
+            codewords,
             lengths,
             lattice,
         }
@@ -147,16 +155,15 @@ impl Codebook {
         usize::from(self.dimensions)
     }
 
-    /// The entry whose vector is `vector`, of a codebook with a lattice, if
-    /// there is one.
-    pub fn entry_of(&self, vector: &[i32]) -> Option<usize> {
+    /// The entry whose vector's scalars are those of `indices` among the
+    /// values of the codebook's lattice.
+    pub fn entry_at(&self, indices: &[u32]) -> usize {
         let lattice = self.lattice.expect("a codebook with a value mapping");
-        assert_eq!(vector.len(), self.dimensions(), "a vector of the codebook");
+        debug_assert_eq!(indices.len(), self.dimensions(), "a vector of the codebook");
+        debug_assert!(indices.iter().all(|&i| i < lattice.values), "{indices:?}");
         // The first scalar is the least significant digit (clause 3.2.1,
         // "Vector value decode: Lookup type 1").
-        vector.iter().rev().try_fold(0usize, |entry, &scalar| {
-            Some(entry * lattice.values as usize + lattice.index(scalar)? as usize)
-        })
+        (indices.iter().rev()).fold(0, |entry, &i| entry * lattice.values as usize + i as usize)
     }
 
     /// The vector of `entry`, as a decoder unpacks it.
@@ -173,23 +180,15 @@ impl Codebook {
             .collect()
     }
 
-    /// The bits that `entry`'s codeword takes.
-    pub fn length(&self, entry: usize) -> u32 {
-        u32::from(self.lengths[entry].expect("a used entry"))
-    }
-
     /// Writes `entry`'s codeword, its bits in the order a decoder reads
-    /// them, one at a time, walking the tree (clause 3.3).
+    /// them, walking the tree (clause 3.3).
     ///
     /// # Panics
     ///
     /// If the entry is unused.
     pub fn write_entry(&self, out: &mut BitPacker, entry: usize) {
-        let codeword = self.codewords[entry].expect("a used entry");
-        let length = self.length(entry);
-        for bit in (0..length).rev() {
-            out.write((codeword >> bit) & 1, 1);
-        }
+        let (codeword, length) = self.codewords[entry].expect("a used entry");
+        out.write(codeword, u32::from(length));
     }
 
     /// The coding of the lengths that takes the fewest bits, of those that
@@ -618,7 +617,7 @@ mod tests {
         let lengths = [2, 4, 4, 4, 4, 2, 3, 3].map(Some).to_vec();
         let codebook = Codebook::new(1, lengths);
         let expected = [0b00, 0b0100, 0b0101, 0b0110, 0b0111, 0b10, 0b110, 0b111];
-        assert_eq!(codebook.codewords, expected.map(Some));
+        assert_eq!(assign_codewords(&codebook.lengths), expected.map(Some));
         // Written leftmost bit first: entry 1, 0100, then entry 6, 110.
         let mut out = BitPacker::new();
         codebook.write_entry(&mut out, 1);
@@ -633,7 +632,7 @@ mod tests {
         let lengths = vec![Some(3), Some(1), None, Some(3), Some(2)];
         let codebook = Codebook::new(1, lengths);
         assert_eq!(
-            codebook.codewords,
+            assign_codewords(&codebook.lengths),
             [Some(0b000), Some(0b1), None, Some(0b001), Some(0b01)]
         );
     }
@@ -654,10 +653,13 @@ mod tests {
         // Entry 7 is 2 + 1 * 5: first scalar -4 + 2 * 2, second -4 + 2.
         assert_eq!(codebook.vector(7), [0, -2]);
         for entry in 0..25 {
-            assert_eq!(codebook.entry_of(&codebook.vector(entry)), Some(entry));
+            let indices: Vec<u32> = (codebook.vector(entry).into_iter())
+                .map(|scalar| lattice.index(scalar).unwrap())
+                .collect();
+            assert_eq!(codebook.entry_at(&indices), entry);
         }
-        assert_eq!(codebook.entry_of(&[1, 0]), None);
-        assert_eq!(codebook.entry_of(&[6, 0]), None);
+        assert_eq!(lattice.index(1), None);
+        assert_eq!(lattice.index(6), None);
     }
 
     #[test]

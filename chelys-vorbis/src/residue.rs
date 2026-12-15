@@ -216,8 +216,7 @@ impl Residue {
     /// (clause 8.6.4).
     fn write_type_1(&self, vectors: &[&[i32]], len: usize, out: &mut BitPacker) {
         let partitions = self.end.min(len) / PARTITION_SIZE;
-        // Each vector's classes, and the values of each pass.
-        let coded: Vec<(Vec<usize>, Vec<Vec<i32>>)> = vectors
+        let classes: Vec<Vec<usize>> = vectors
             .iter()
             .map(|vector| {
                 assert_eq!(vector.len(), len, "a vector of the residue's length");
@@ -225,10 +224,9 @@ impl Residue {
             })
             .collect();
         for pass in 0..PASSES {
-            let mut partition = 0;
-            while partition < partitions {
-                if pass == 0 {
-                    for (classes, _) in &coded {
+            for partition in 0..partitions {
+                if pass == 0 && partition % CLASSWORDS_PER_CODEWORD == 0 {
+                    for classes in &classes {
                         // The first classification the most significant
                         // digit; those past the last partition, 0.
                         let entry = (0..CLASSWORDS_PER_CODEWORD).fold(0, |entry, i| {
@@ -237,58 +235,59 @@ impl Residue {
                         self.classbook.write_entry(out, entry);
                     }
                 }
-                for _ in 0..CLASSWORDS_PER_CODEWORD {
-                    if partition >= partitions {
-                        break;
+                for (vector, classes) in vectors.iter().zip(&classes) {
+                    let passes = CLASSES[classes[partition]].1;
+                    let Some(&book) = passes.get(pass) else {
+                        continue;
+                    };
+                    let values = &vector[partition * PARTITION_SIZE..][..PARTITION_SIZE];
+                    let indices = pass_indices(values, &passes[..pass], book);
+                    let book = &self.value_books[book];
+                    for indices in indices.chunks_exact(book.dimensions()) {
+                        book.write_entry(out, book.entry_at(indices));
                     }
-                    for (classes, by_pass) in &coded {
-                        if let Some(&book) = CLASSES[classes[partition]].1.get(pass) {
-                            let book = &self.value_books[book];
-                            let start = partition * PARTITION_SIZE;
-                            for vector in by_pass[pass][start..start + PARTITION_SIZE]
-                                .chunks(book.dimensions())
-                            {
-                                let entry = book.entry_of(vector).expect("a value of the book");
-                                book.write_entry(out, entry);
-                            }
-                        }
-                    }
-                    partition += 1;
                 }
             }
         }
     }
 }
 
-/// Each partition's class, and the values each pass codes.
-fn classify(values: &[i32]) -> (Vec<usize>, Vec<Vec<i32>>) {
-    let mut by_pass = vec![vec![0; values.len()]; PASSES];
-    let classes = values
+/// Each partition's class.
+fn classify(values: &[i32]) -> Vec<usize> {
+    values
         .chunks(PARTITION_SIZE)
-        .enumerate()
-        .map(|(p, partition)| {
-            let largest = partition.iter().map(|v| v.abs()).max().unwrap_or(0);
-            let class = CLASSES
+        .map(|partition| {
+            let largest = partition.iter().fold(0, |largest, v| v.abs().max(largest));
+            CLASSES
                 .iter()
                 .position(|&(limit, _)| largest <= limit)
-                .unwrap_or_else(|| panic!("a residue value of {largest}"));
-            for (k, &value) in partition.iter().enumerate() {
-                let mut left = value;
-                let passes = CLASSES[class].1;
-                for (pass, &book) in passes.iter().enumerate() {
-                    let delta = VALUE_BOOKS[book].1.delta as i32;
-                    // The last pass's delta is 1, and takes all that is
-                    // left. The deltas are odd, so none is halfway.
-                    let coded = delta * (f64::from(left) / f64::from(delta)).round() as i32;
-                    by_pass[pass][p * PARTITION_SIZE + k] = coded;
-                    left -= coded;
-                }
-                debug_assert_eq!(left, 0);
-            }
-            class
+                .unwrap_or_else(|| panic!("a residue value of {largest}"))
         })
-        .collect();
-    (classes, by_pass)
+        .collect()
+}
+
+/// What the pass of the value book `book`, after the passes of the books
+/// `before`, codes of each value of the partition `values`, as indices
+/// among the values of the book's lattice.
+fn pass_indices(values: &[i32], before: &[usize], book: usize) -> [u32; PARTITION_SIZE] {
+    // How many of `delta` a value is nearest. The deltas are odd, so none
+    // is halfway.
+    let nearest = |value: i32, delta: i32| (value + value.signum() * (delta / 2)) / delta;
+    let mut left = [0; PARTITION_SIZE];
+    left.copy_from_slice(values);
+    for &book in before {
+        let delta = VALUE_BOOKS[book].1.delta as i32;
+        for value in &mut left {
+            *value -= nearest(*value, delta) * delta;
+        }
+    }
+    let lattice = VALUE_BOOKS[book].1;
+    let reach = (lattice.values / 2) as i32;
+    // A last pass's delta is 1, and takes all that is left.
+    match lattice.delta as i32 {
+        1 => left.map(|value| (value + reach) as u32),
+        delta => left.map(|value| (nearest(value, delta) + reach) as u32),
+    }
 }
 
 #[cfg(test)]
@@ -312,17 +311,21 @@ mod tests {
 
     #[test]
     fn the_passes_add_up_to_the_values() {
-        let values: Vec<i32> = (-MAX_VALUE..=MAX_VALUE).step_by(7).collect();
-        let len = values.len() / PARTITION_SIZE * PARTITION_SIZE;
-        let (classes, by_pass) = classify(&values[..len]);
-        for k in 0..len {
-            let class = classes[k / PARTITION_SIZE];
-            let passes = CLASSES[class].1;
-            let sum: i32 = (0..PASSES).map(|pass| by_pass[pass][k]).sum();
-            assert_eq!(sum, values[k]);
+        let values: Vec<i32> = (-MAX_VALUE..=MAX_VALUE).collect();
+        for values in values.chunks_exact(PARTITION_SIZE) {
+            let passes = CLASSES[classify(values)[0]].1;
+            let mut sums = [0; PARTITION_SIZE];
             for (pass, &book) in passes.iter().enumerate() {
-                assert!(VALUE_BOOKS[book].1.index(by_pass[pass][k]).is_some());
+                let lattice = VALUE_BOOKS[book].1;
+                for (sum, index) in sums
+                    .iter_mut()
+                    .zip(pass_indices(values, &passes[..pass], book))
+                {
+                    assert!(index < lattice.values);
+                    *sum += lattice.scalar(index);
+                }
             }
+            assert_eq!(sums, values);
         }
     }
 
@@ -332,7 +335,7 @@ mod tests {
         values[PARTITION_SIZE] = -1;
         values[2 * PARTITION_SIZE + 3] = 9;
         values[3 * PARTITION_SIZE] = -264;
-        assert_eq!(classify(&values).0, [0, 1, 5, 6]);
+        assert_eq!(classify(&values), [0, 1, 5, 6]);
     }
 
     #[test]

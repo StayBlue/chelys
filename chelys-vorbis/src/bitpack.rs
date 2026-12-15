@@ -9,8 +9,12 @@
 /// A packet being written, bit by bit (clause 2.1.4).
 #[derive(Debug, Default)]
 pub struct BitPacker {
+    /// The whole bytes written but for those in `pending`.
     bytes: Vec<u8>,
-    bit_len: usize,
+    /// The bits written last, fewer than 32, the first the least
+    /// significant, and how many they are.
+    pending: u64,
+    pending_bits: u32,
 }
 
 impl BitPacker {
@@ -33,20 +37,14 @@ impl BitPacker {
             bits == 32 || value >> bits == 0,
             "value {value} does not fit in {bits} bits"
         );
-        // As many of the bits left as the last byte has room for at a time.
-        let mut value = u64::from(value);
-        let mut left = bits;
-        while left > 0 {
-            let used = (self.bit_len % 8) as u32;
-            if used == 0 {
-                self.bytes.push(0);
-            }
-            let taken = (8 - used).min(left);
-            let low = (value & ((1 << taken) - 1)) as u8;
-            *self.bytes.last_mut().expect("a byte was pushed") |= low << used;
-            value >>= taken;
-            left -= taken;
-            self.bit_len += taken as usize;
+        let low = u64::from(value) & ((1 << bits) - 1);
+        self.pending |= low << self.pending_bits;
+        self.pending_bits += bits;
+        if self.pending_bits >= 32 {
+            self.bytes
+                .extend_from_slice(&(self.pending as u32).to_le_bytes());
+            self.pending >>= 32;
+            self.pending_bits -= 32;
         }
     }
 
@@ -64,11 +62,14 @@ impl BitPacker {
 
     #[cfg(test)]
     pub fn bit_len(&self) -> usize {
-        self.bit_len
+        8 * self.bytes.len() + self.pending_bits as usize
     }
 
     /// The packet's bytes, the unused bits of the last zero (clause 2.1.8).
-    pub fn into_bytes(self) -> Vec<u8> {
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        let left = self.pending_bits.div_ceil(8) as usize;
+        self.bytes
+            .extend_from_slice(&self.pending.to_le_bytes()[..left]);
         self.bytes
     }
 }
