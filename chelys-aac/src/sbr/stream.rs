@@ -532,18 +532,17 @@ impl SbrStreamEncoder {
 
     /// Analyzes the pending block of [`SUBBAND_SAMPLES`] of each channel.
     fn analyze_pending(&mut self) {
-        let kx = self.bands.kx();
         if let Some(ps) = &mut self.ps {
             let block =
                 |c: &Vec<f64>| -> [f64; 64] { c.as_slice().try_into().expect("64 samples") };
             let m = ps.push(&block(&self.pending[0]), &block(&self.pending[1]));
-            self.elements[0].push_subbands(&[m], kx, &mut self.core_pending[..1]);
+            self.elements[0].push_subbands(&[m], &self.bands, &mut self.core_pending[..1]);
         } else {
             let mut c = 0;
             for element in &mut self.elements {
                 let n = element.kind().channels();
                 let input: Vec<&[f64]> = self.pending[c..c + n].iter().map(Vec::as_slice).collect();
-                element.push(&input, kx, &mut self.core_pending[c..c + n]);
+                element.push(&input, &self.bands, &mut self.core_pending[c..c + n]);
                 c += n;
             }
         }
@@ -659,7 +658,7 @@ impl SbrStreamEncoder {
                     }
                     None => {
                         for element in &mut self.elements {
-                            element.push_silence();
+                            element.push_silence(&self.bands);
                         }
                     }
                 }

@@ -360,6 +360,13 @@ impl BandTables {
         self.high[self.high.len() - 1] - self.kx()
     }
 
+    /// The lowest subbands of which the encoder takes the samples: those
+    /// below the SBR range and of it, and the one above it, whose tones leak
+    /// into it.
+    pub fn analyzed(&self) -> usize {
+        (self.kx() + self.m() + 1).min(64)
+    }
+
     /// `NHigh`, `NLow` and `NQ`: the bands of each table.
     pub fn n_high(&self) -> usize {
         self.high.len() - 1

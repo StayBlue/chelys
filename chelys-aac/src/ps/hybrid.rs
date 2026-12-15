@@ -127,7 +127,7 @@ mod tests {
                     (std::f64::consts::TAU * cycles * t / 128.0).cos()
                 });
                 let mut x = [Complex::default(); 64];
-                analysis.analyze(&block, &mut x);
+                analysis.analyze(&block, 64, &mut x);
                 x
             })
             .collect();

@@ -75,8 +75,9 @@ impl Analysis {
     }
 
     /// Takes the next 64 samples, oldest first, and gives the subband
-    /// sample of each subband, `X[k][l]` for this `l` (Figure 4.B.16).
-    pub fn analyze(&mut self, samples: &[f64; 64], out: &mut [Complex; 64]) {
+    /// sample, `X[k][l]` for this `l` (Figure 4.B.16), of each of the lowest
+    /// `subbands` subbands at least. The others `out` may keep.
+    pub fn analyze(&mut self, samples: &[f64; 64], subbands: usize, out: &mut [Complex; 64]) {
         // Shift by 64, the oldest discarded, and store the new samples in
         // positions 63 down to 0, the newest in position 0.
         self.x.copy_within(0..576, 64);
@@ -89,7 +90,9 @@ impl Analysis {
                 .map(|j| self.x[n + 128 * j] * QMF_WINDOW[n + 128 * j])
                 .sum();
         }
-        for (out, rows) in out.chunks_exact_mut(TOGETHER).zip(&*ANALYSIS_MODULATION) {
+        let groups = (out.chunks_exact_mut(TOGETHER).zip(&*ANALYSIS_MODULATION))
+            .take(subbands.div_ceil(TOGETHER));
+        for (out, rows) in groups {
             let mut sums = [0.0; 2 * TOGETHER];
             for (&u, row) in u.iter().zip(rows) {
                 for (sum, m) in sums.iter_mut().zip(row) {
@@ -208,7 +211,7 @@ mod tests {
         let (mut out, mut subbands) = (Vec::new(), Vec::new());
         for block in input.chunks_exact(64) {
             let mut x = [Complex::default(); 64];
-            analysis.analyze(block.try_into().unwrap(), &mut x);
+            analysis.analyze(block.try_into().unwrap(), 64, &mut x);
             let mut half = [0.0; 32];
             synthesis.synthesize(&x[..32], &mut half);
             out.extend_from_slice(&half);

@@ -442,7 +442,9 @@ pub fn missing_tones(
 ) -> Vec<bool> {
     // Every subband, those beside the SBR range too: a tone just below kx
     // or just above k2 leaks into the range's edge bands.
-    let energy: Vec<f64> = (0..64).map(|k| channel.energy(k, 0, FRAME)).collect();
+    let energy: Vec<f64> = (0..bands.analyzed())
+        .map(|k| channel.energy(k, 0, FRAME))
+        .collect();
     (0..bands.n_high())
         .map(|i| {
             let (low, high) = (bands.high[i], bands.high[i + 1]);
@@ -565,7 +567,7 @@ mod tests {
             .chunks_exact(64)
             .map(|block| {
                 let mut x = [Complex::default(); 64];
-                analysis.analyze(block.try_into().unwrap(), &mut x);
+                analysis.analyze(block.try_into().unwrap(), 64, &mut x);
                 x
             })
             .collect()

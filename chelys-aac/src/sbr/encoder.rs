@@ -141,26 +141,36 @@ impl ElementEncoder {
     /// and appends to each channel's `core` the 32 samples at half the
     /// sampling frequency that its lower subbands, up to the SBR range's
     /// `kx`, give; all of them for a low frequency enhancement channel.
-    pub fn push(&mut self, input: &[&[f64]], kx: usize, core: &mut [Vec<f64>]) {
+    pub fn push(&mut self, input: &[&[f64]], bands: &BandTables, core: &mut [Vec<f64>]) {
+        let subbands = if self.kind == ElementKind::Lfe {
+            32
+        } else {
+            bands.analyzed()
+        };
         let x: Vec<[Complex; 64]> = (self.channels.iter_mut().zip(input))
             .map(|(channel, input)| {
                 let mut x = [Complex::default(); 64];
                 let block: &[f64; 64] = (*input).try_into().expect("64 samples");
-                channel.analysis.analyze(block, &mut x);
+                channel.analysis.analyze(block, subbands, &mut x);
                 x
             })
             .collect();
-        self.push_subbands(&x, kx, core);
+        self.push_subbands(&x, bands, core);
     }
 
     /// Takes `x`, the next subband sample of each channel, analyzed
     /// elsewhere, and appends to each channel's `core` the samples at half
     /// the sampling frequency they give, as [`Self::push`] does.
-    pub fn push_subbands(&mut self, x: &[[Complex; 64]], kx: usize, core: &mut [Vec<f64>]) {
+    pub fn push_subbands(
+        &mut self,
+        x: &[[Complex; 64]],
+        bands: &BandTables,
+        core: &mut [Vec<f64>],
+    ) {
         let kx = if self.kind == ElementKind::Lfe {
             32
         } else {
-            kx
+            bands.kx()
         };
         for ((channel, x), core) in self.channels.iter_mut().zip(x).zip(core) {
             let mut half = [0.0; 32];
@@ -175,11 +185,11 @@ impl ElementEncoder {
 
     /// Analyzes the next [`SUBBAND_SAMPLES`] of silence of each channel,
     /// for the frames to come only.
-    pub fn push_silence(&mut self) {
+    pub fn push_silence(&mut self, bands: &BandTables) {
         let x: Vec<[Complex; 64]> = (self.channels.iter_mut())
             .map(|channel| {
                 let mut x = [Complex::default(); 64];
-                channel.analysis.analyze(&[0.0; 64], &mut x);
+                (channel.analysis).analyze(&[0.0; 64], bands.analyzed(), &mut x);
                 x
             })
             .collect();
@@ -1067,7 +1077,7 @@ mod tests {
             assert!(big.is_valid() && big.bits() > MAX_PS_BITS);
             let mut encoder = ElementEncoder::new(ElementKind::Single);
             while !encoder.ready(0) {
-                encoder.push_silence();
+                encoder.push_silence(&bands);
             }
             let (_, sent) =
                 (encoder.frame(0, &header, &bands, send, SbrFill::MAX_BITS, Some(&big))).unwrap();
