@@ -12,6 +12,8 @@
 //! channels are alike (see [`match_floors`]), which makes their residues
 //! alike too.
 
+use std::cmp::Ordering;
+
 use super::energy;
 use super::floor::{self, Floor};
 
@@ -380,72 +382,108 @@ fn narrow_angles(
     } = narrowing;
     let [left, right] = residues;
     let lines = left.len();
-    let noise = |c: usize, k: usize, v: i32| {
-        (spectra[c][k] - f64::from(curves[c][k]) * f64::from(v)).powi(2)
-    };
-    // Each line's band, and the noise each band may yet take in each
-    // channel.
-    let mut bands = Vec::with_capacity(lines);
-    let mut room: Vec<[f64; 2]> = Vec::new();
-    for k in 0..lines {
-        if k == 0 || k == protected || partitions[k] != partitions[k - 1] {
-            room.push([0.0; 2]);
-        }
-        bands.push(room.len() - 1);
-        let multiple = if k < protected { 1.0 } else { allowance };
-        let room = room.last_mut().expect("a band was pushed");
-        room[0] += multiple * noises[0][k] - noise(0, k, left[k]);
-        room[1] += multiple * noises[1][k] - noise(1, k, right[k]);
-    }
-    // For each line whose values differ, the value of the least noise, and
-    // the noise it adds in each channel.
-    let mut changes: Vec<(usize, i32, [f64; 2])> = (0..lines)
-        .filter(|&k| left[k] != right[k])
-        .map(|k| {
-            let (l, r) = (left[k], right[k]);
-            (l.min(r)..=l.max(r))
-                .map(|v| {
-                    (
-                        k,
-                        v,
-                        [
-                            noise(0, k, v) - noise(0, k, l),
-                            noise(1, k, v) - noise(1, k, r),
-                        ],
-                    )
-                })
-                .min_by(|a, b| (a.2[0] + a.2[1]).total_cmp(&(b.2[0] + b.2[1])))
-                .expect("a value between the two")
-        })
-        .collect();
-    changes.sort_by(|a, b| (a.2[0] + a.2[1]).total_cmp(&(b.2[0] + b.2[1])));
-    // Each band's energy of the channels' difference and of their sum, of
-    // the lines and as decoded.
-    let decoded = |c: usize, k: usize, v: i32| f64::from(curves[c][k]) * f64::from(v);
-    let mut image = vec![Image::default(); room.len()];
-    for k in 0..lines {
-        let (x, y) = (spectra[0][k], spectra[1][k]);
-        image[bands[k]].add(x, y, decoded(0, k, left[k]), decoded(1, k, right[k]));
-    }
     let least = 10f64.powf(-side_loss_db / 10.0);
-    for (k, v, added) in changes {
-        let band = bands[k];
-        if !(0..2).all(|c| added[c] <= 0.0 || added[c] <= room[band][c]) {
+    let mut changes: Vec<Change> = Vec::new();
+    let mut end = 0;
+    while end < lines {
+        let start = end;
+        end = (start + 1..lines)
+            .find(|&k| k == protected || partitions[k] != partitions[start])
+            .unwrap_or(lines);
+        let multiple = if start < protected { 1.0 } else { allowance };
+        let line = |k: usize| Pair {
+            lines: [spectra[0][k], spectra[1][k]],
+            floors: [f64::from(curves[0][k]), f64::from(curves[1][k])],
+        };
+        // The noise the band may yet take in each channel; and for each
+        // line whose values differ, the value of the least noise.
+        let mut room = [0.0; 2];
+        changes.clear();
+        for k in start..end {
+            let pair = line(k);
+            let (l, r) = (left[k], right[k]);
+            let noise = pair.noise(l, r);
+            for c in 0..2 {
+                room[c] += multiple * noises[c][k] - noise[c];
+            }
+            if l != r {
+                changes.extend(
+                    (l.min(r)..=l.max(r))
+                        .map(|value| {
+                            let changed = pair.noise(value, value);
+                            let added = [changed[0] - noise[0], changed[1] - noise[1]];
+                            Change { k, value, added }
+                        })
+                        .min_by(Change::by_noise),
+                );
+            }
+        }
+        if changes.is_empty() {
             continue;
         }
-        let (old, new) = (
-            (decoded(0, k, left[k]), decoded(1, k, right[k])),
-            (decoded(0, k, v), decoded(1, k, v)),
-        );
-        let after = image[band].replaced(old, new);
-        if !after.within(least, &image[band]) {
-            continue;
+        changes.sort_by(Change::by_noise);
+        // The band's energy of the channels' difference and of their sum,
+        // of the lines and as decoded.
+        let mut image = Image::default();
+        for k in start..end {
+            let pair = line(k);
+            image.add(pair.lines, pair.decoded(left[k], right[k]));
         }
-        image[band] = after;
-        room[band][0] -= added[0];
-        room[band][1] -= added[1];
-        left[k] = v;
-        right[k] = v;
+        for &Change { k, value, added } in &changes {
+            if !(0..2).all(|c| added[c] <= 0.0 || added[c] <= room[c]) {
+                continue;
+            }
+            let pair = line(k);
+            let after = image.replaced(pair.decoded(left[k], right[k]), pair.decoded(value, value));
+            if !after.within(least, &image) {
+                continue;
+            }
+            image = after;
+            room[0] -= added[0];
+            room[1] -= added[1];
+            left[k] = value;
+            right[k] = value;
+        }
+    }
+}
+
+/// A line of a pair's two channels, and their floors there.
+#[derive(Clone, Copy, Debug)]
+struct Pair {
+    lines: [f64; 2],
+    floors: [f64; 2],
+}
+
+impl Pair {
+    /// What the channels decode to where they are coded as `l` and `r`.
+    fn decoded(&self, l: i32, r: i32) -> [f64; 2] {
+        [self.floors[0] * f64::from(l), self.floors[1] * f64::from(r)]
+    }
+
+    /// The noise each channel then makes.
+    fn noise(&self, l: i32, r: i32) -> [f64; 2] {
+        let decoded = self.decoded(l, r);
+        [
+            (self.lines[0] - decoded[0]).powi(2),
+            (self.lines[1] - decoded[1]).powi(2),
+        ]
+    }
+}
+
+/// Line `k` coded as `value` in both channels, and the noise that adds in
+/// each.
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    k: usize,
+    value: i32,
+    added: [f64; 2],
+}
+
+impl Change {
+    /// In the order of the noise added in both channels together, the least
+    /// first.
+    fn by_noise(a: &Self, b: &Self) -> Ordering {
+        (a.added[0] + a.added[1]).total_cmp(&(b.added[0] + b.added[1]))
     }
 }
 
@@ -462,7 +500,7 @@ struct Image {
 impl Image {
     /// Adds the line whose channels are `x` and `y`, and decode to `dx` and
     /// `dy`.
-    fn add(&mut self, x: f64, y: f64, dx: f64, dy: f64) {
+    fn add(&mut self, [x, y]: [f64; 2], [dx, dy]: [f64; 2]) {
         self.side += (x - y).powi(2);
         self.mid += (x + y).powi(2);
         self.decoded_side += (dx - dy).powi(2);
@@ -471,9 +509,9 @@ impl Image {
 
     /// The band with a line decoded as `old` decoded as `new` instead.
     /// The sums are kept from falling below 0 by rounding.
-    fn replaced(&self, old: (f64, f64), new: (f64, f64)) -> Self {
-        let side = self.decoded_side - (old.0 - old.1).powi(2) + (new.0 - new.1).powi(2);
-        let mid = self.decoded_mid - (old.0 + old.1).powi(2) + (new.0 + new.1).powi(2);
+    fn replaced(&self, old: [f64; 2], new: [f64; 2]) -> Self {
+        let side = self.decoded_side - (old[0] - old[1]).powi(2) + (new[0] - new[1]).powi(2);
+        let mid = self.decoded_mid - (old[0] + old[1]).powi(2) + (new[0] + new[1]).powi(2);
         Self {
             decoded_side: side.max(0.0),
             decoded_mid: mid.max(0.0),
@@ -728,32 +766,32 @@ mod tests {
         // Lines whose side is a quarter of their mid, decoded with a side of
         // a hundredth of it: far past a bound of 3 dB.
         let mut narrow = Image::default();
-        narrow.add(3.0, 1.0, 1.0, 1.0);
-        narrow.add(1.0, 1.0, 2.0, 1.8);
+        narrow.add([3.0, 1.0], [1.0, 1.0]);
+        narrow.add([1.0, 1.0], [2.0, 1.8]);
         // Narrower still: refused; wider: admitted, though still past it.
         assert!(
             !narrow
-                .replaced((2.0, 1.8), (1.9, 1.9))
+                .replaced([2.0, 1.8], [1.9, 1.9])
                 .within(least, &narrow)
         );
         assert!(
             narrow
-                .replaced((2.0, 1.8), (2.0, 1.5))
+                .replaced([2.0, 1.8], [2.0, 1.5])
                 .within(least, &narrow)
         );
         // Within the bound, narrowed as far as it allows.
         let mut wide = Image::default();
-        wide.add(2.0, 1.0, 2.0, 1.0);
-        let within = wide.replaced((2.0, 1.0), (2.0, 1.15));
+        wide.add([2.0, 1.0], [2.0, 1.0]);
+        let within = wide.replaced([2.0, 1.0], [2.0, 1.15]);
         assert!(within.within(least, &wide));
         assert!(
             !within
-                .replaced((2.0, 1.15), (2.0, 1.4))
+                .replaced([2.0, 1.15], [2.0, 1.4])
                 .within(least, &within)
         );
         // Without bound, narrowed to nothing, rounding notwithstanding.
-        let near = wide.replaced((2.0, 1.0), (1.0 + 1e-9, 1.0));
-        let alike = near.replaced((1.0 + 1e-9, 1.0), (1.0, 1.0));
+        let near = wide.replaced([2.0, 1.0], [1.0 + 1e-9, 1.0]);
+        let alike = near.replaced([1.0 + 1e-9, 1.0], [1.0, 1.0]);
         assert!(alike.decoded_side >= 0.0);
         assert!(alike.within(0.0, &near));
     }

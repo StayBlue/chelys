@@ -294,32 +294,44 @@ pub fn balance(
     let kept = kept.min(residue.len());
     for start in (0..kept).step_by(GROUP) {
         let group = start..(start + GROUP).min(kept);
-        let target: f64 = share * spectrum[group.clone()].iter().map(|x| x * x).sum::<f64>();
-        let mut decoded: f64 = (group.clone())
-            .map(|k| (f64::from(residue[k]) * f64::from(curve[k])).powi(2))
-            .sum();
+        let (residue, spectrum, curve) = (
+            &mut residue[group.clone()],
+            &spectrum[group.clone()],
+            &curve[group],
+        );
+        let (mut energy, mut decoded) = (0.0, 0.0);
+        let mut steps = [0.0; GROUP];
+        for (((steps, &q), &x), &step) in steps.iter_mut().zip(&*residue).zip(spectrum).zip(curve) {
+            let step = f64::from(step);
+            energy += x * x;
+            decoded += (f64::from(q) * step).powi(2);
+            *steps = x.abs() / step;
+        }
+        let target = share * energy;
+        // The lines that may be rounded down, and those that may be up:
+        // few of either, gathered without a branch on each.
+        let (mut near, mut count) = ([[0; GROUP]; 2], [0; 2]);
+        for (k, (&steps, &q)) in steps.iter().zip(&*residue).enumerate() {
+            let (q, free) = (q.abs(), !locked(start + k));
+            let down = (q > 0) & (steps <= f64::from(q) - 0.5 + BALANCE_WINDOW);
+            let up = (q < limit) & (steps >= f64::from(q) + 0.5 - BALANCE_WINDOW);
+            for (i, within) in [down, up].into_iter().enumerate() {
+                near[i][count[i]] = k;
+                count[i] += usize::from(within & free);
+            }
+        }
         let mut moved = [false; GROUP];
         loop {
-            let up = decoded < target;
+            let up = usize::from(decoded < target);
             // The line whose move adds the least noise for the energy it
             // adds or takes away, its new magnitude and that energy.
             let mut best: Option<(usize, i32, f64, f64)> = None;
-            for k in group.clone() {
-                let step = f64::from(curve[k]);
-                if moved[k - start] || locked(k) || step <= 0.0 {
+            for &k in &near[up][..count[up]] {
+                if moved[k] {
                     continue;
                 }
-                let steps = spectrum[k].abs() / step;
-                let q = residue[k].abs();
-                let to = if up { q + 1 } else { q - 1 };
-                let within = if up {
-                    to <= limit && steps >= f64::from(q) + 0.5 - BALANCE_WINDOW
-                } else {
-                    q > 0 && steps <= f64::from(q) - 0.5 + BALANCE_WINDOW
-                };
-                if !within {
-                    continue;
-                }
+                let (step, steps, q) = (f64::from(curve[k]), steps[k], residue[k].abs());
+                let to = if up == 1 { q + 1 } else { q - 1 };
                 let energy = f64::from(to * to - q * q) * step * step;
                 let noise = ((f64::from(to) - steps).powi(2) - (f64::from(q) - steps).powi(2))
                     * step
@@ -336,7 +348,7 @@ pub fn balance(
                 break;
             }
             decoded += energy;
-            moved[k - start] = true;
+            moved[k] = true;
             let sign = match residue[k].signum() {
                 0 if spectrum[k] < 0.0 => -1,
                 0 => 1,
