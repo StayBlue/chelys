@@ -66,7 +66,7 @@ impl QuantizedGranule {
             .compress()
             .expect("scalefactors within their limits");
         let bands = scalefactor_bands::coding_bands(self.block_type, sampling_frequency);
-        self.scalefactors.part2_length(compress) + self.coding.bit_count(&self.values, &bands)
+        self.scalefactors.part2_length(compress) + self.coding.bit_count(&self.values, bands)
     }
 
     /// Partitions `values` of a granule of `block_type` and chooses Huffman
@@ -78,7 +78,7 @@ impl QuantizedGranule {
         sampling_frequency: SamplingFrequency,
     ) -> Self {
         let bands = scalefactor_bands::coding_bands(block_type, sampling_frequency);
-        let coding = SpectrumCoding::choose(&values, block_type, &bands, sampling_frequency);
+        let coding = SpectrumCoding::choose(&values, block_type, bands, sampling_frequency);
         Self::with_coding(global_gain, values, block_type, sampling_frequency, coding)
     }
 
@@ -96,7 +96,7 @@ impl QuantizedGranule {
             SpectrumCoding::choose(
                 &values,
                 block_type,
-                &scalefactor_bands::coding_bands(block_type, sampling_frequency),
+                scalefactor_bands::coding_bands(block_type, sampling_frequency),
                 sampling_frequency,
             )
         );

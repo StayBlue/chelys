@@ -266,7 +266,7 @@ pub fn inner_loop_step(
             counted: Box::new(SpectrumCoding::count(
                 &values,
                 block_type,
-                &bands,
+                bands,
                 sampling_frequency,
             )),
         });
@@ -275,7 +275,7 @@ pub fn inner_loop_step(
     // step the search ends on.
     let attempt = |global_gain: u8| {
         let values = lines.quantize(global_gain)?;
-        let counted = SpectrumCoding::count(&values, block_type, &bands, sampling_frequency);
+        let counted = SpectrumCoding::count(&values, block_type, bands, sampling_frequency);
         counted.bits_between(0, available_bits).then(|| Step {
             global_gain,
             values,
@@ -333,7 +333,7 @@ pub fn truncated_step(
     let bands = scalefactor_bands::coding_bands(block_type, sampling_frequency);
     let attempt = |end: usize| {
         let values = lines.quantize_below(u8::MAX, end)?;
-        let counted = SpectrumCoding::count(&values, block_type, &bands, sampling_frequency);
+        let counted = SpectrumCoding::count(&values, block_type, bands, sampling_frequency);
         counted.bits_between(0, available_bits).then(|| Step {
             global_gain: u8::MAX,
             values,

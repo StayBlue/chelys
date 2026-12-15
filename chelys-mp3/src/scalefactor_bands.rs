@@ -123,7 +123,13 @@ pub fn mixed_long_bands(sampling_frequency: SamplingFrequency) -> usize {
 /// # Panics
 ///
 /// For a mixed block at 8 kHz (see [`mixed_long_bands`]).
-pub fn coding_bands(block_type: BlockType, sampling_frequency: SamplingFrequency) -> Vec<Band> {
+pub fn coding_bands(
+    block_type: BlockType,
+    sampling_frequency: SamplingFrequency,
+) -> &'static [Band] {
+    type Tables = [std::sync::OnceLock<Vec<Band>>; SamplingFrequency::ALL.len()];
+    static SHORT: Tables = [const { std::sync::OnceLock::new() }; SamplingFrequency::ALL.len()];
+    static MIXED: Tables = [const { std::sync::OnceLock::new() }; SamplingFrequency::ALL.len()];
     let long = long_bands(sampling_frequency);
     let short = short_bands(sampling_frequency).iter().flat_map(|band| {
         (0..SHORT_WINDOWS).map(move |window| Band {
@@ -131,14 +137,15 @@ pub fn coding_bands(block_type: BlockType, sampling_frequency: SamplingFrequency
             width: band.width,
         })
     });
+    let index = sampling_frequency as usize;
     match block_type {
-        BlockType::Short => short.collect(),
-        BlockType::Mixed => long[..mixed_long_bands(sampling_frequency)]
-            .iter()
-            .copied()
-            .chain(short.skip(MIXED_SHORT_START * SHORT_WINDOWS))
-            .collect(),
-        _ => long.to_vec(),
+        BlockType::Short => SHORT[index].get_or_init(|| short.collect()),
+        BlockType::Mixed => MIXED[index].get_or_init(|| {
+            (long[..mixed_long_bands(sampling_frequency)].iter().copied())
+                .chain(short.skip(MIXED_SHORT_START * SHORT_WINDOWS))
+                .collect()
+        }),
+        _ => long,
     }
 }
 

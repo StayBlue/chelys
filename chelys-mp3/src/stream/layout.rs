@@ -227,9 +227,7 @@ pub(super) fn frame_contents(
                 .expect("scalefactors within their limits");
             scalefactors.write(scalefac_compress, &mut main_data);
             let bands = scalefactor_bands::coding_bands(channel.block_type, sampling_frequency);
-            channel
-                .coding
-                .write(&channel.values, &bands, &mut main_data);
+            channel.coding.write(&channel.values, bands, &mut main_data);
             let part2_3_length = main_data.bit_len() - start;
             assert!(
                 part2_3_length <= MAX_PART2_3_LENGTH,

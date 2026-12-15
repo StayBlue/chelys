@@ -1225,8 +1225,8 @@ mod tests {
             assert_eq!(coding.table_select[2], 0);
         }
         let short = coding_bands(BlockType::Short, fs);
-        let coding = SpectrumCoding::choose(&values, BlockType::Short, &short, fs);
-        assert_eq!(coding.region_ends(&short), [36, 200, 200]);
+        let coding = SpectrumCoding::choose(&values, BlockType::Short, short, fs);
+        assert_eq!(coding.region_ends(short), [36, 200, 200]);
     }
 
     /// Region 1 of a mixed block begins at line 36, where its short bands
@@ -1244,9 +1244,9 @@ mod tests {
             SamplingFrequency::Hz11025,
         ] {
             let mixed = coding_bands(BlockType::Mixed, fs);
-            let coding = SpectrumCoding::choose(&values, BlockType::Mixed, &mixed, fs);
+            let coding = SpectrumCoding::choose(&values, BlockType::Mixed, mixed, fs);
             assert_eq!((coding.region0_count, coding.region1_count), (7, 36));
-            assert_eq!(coding.region_ends(&mixed), [36, 200, 200], "{fs:?}");
+            assert_eq!(coding.region_ends(mixed), [36, 200, 200], "{fs:?}");
             let [region0, region1, _] = coding.table_select;
             assert_eq!(region0 == region1, fs.mpeg25(), "{fs:?}");
         }

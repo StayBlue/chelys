@@ -461,7 +461,7 @@ impl IntensityTry {
                 // The lines from the bound up follow those below it in every
                 // window.
                 let start = positions.first_line();
-                let below = right.coding.bit_count_below(&right.values, &bands, start);
+                let below = right.coding.bit_count_below(&right.values, bands, start);
                 // Its scalefactors as they would be sent with those values:
                 // all of them, as it will not use scfsi, and marked.
                 let mut values = right.values;
@@ -836,7 +836,7 @@ fn raised_allowance(
 ) -> Vec<f64> {
     let factor = 10f64.powf(offset_db / 10.0);
     let bands = scalefactor_bands::coding_bands(block_type, sampling_frequency);
-    (xmin.iter().zip(&bands))
+    (xmin.iter().zip(bands))
         .map(|(&xmin, band)| {
             let lines = &xr[band.start..band.end()];
             let energy = lines.iter().map(|x| x * x).sum::<f64>() / band.width as f64;

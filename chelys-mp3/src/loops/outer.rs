@@ -340,7 +340,7 @@ struct OuterLoop<'a> {
     available_bits: usize,
     sampling_frequency: SamplingFrequency,
     intensity: Option<&'a stereo::intensity::Positions>,
-    bands: Vec<Band>,
+    bands: &'static [Band],
     fixed: std::ops::Range<usize>,
     /// Whether some scalefactors are taken over with scfsi.
     reuses: bool,
@@ -365,7 +365,7 @@ impl OuterLoop<'_> {
             .map(|sb| scalefactors.amplification(sb))
             .collect();
         if factors != self.applied {
-            (self.lines.to_mut()).amplify(self.xr, &self.bands, &factors, &mut self.applied);
+            (self.lines.to_mut()).amplify(self.xr, self.bands, &factors, &mut self.applied);
         }
     }
 
@@ -423,7 +423,7 @@ impl OuterLoop<'_> {
             self.lines.xr(),
             fitted.values(),
             fitted.global_gain(),
-            &self.bands,
+            self.bands,
         );
         Some(Iteration {
             fitted: Rc::new(fitted),
@@ -529,7 +529,7 @@ impl OuterLoop<'_> {
                     lines: &self.lines,
                     xmin,
                     scalefactors: &scalefactors,
-                    bands: &self.bands,
+                    bands: self.bands,
                     fixed,
                     sampling_frequency: self.sampling_frequency,
                     intensity: self.intensity,
@@ -890,8 +890,8 @@ pub fn excess(
 ) -> f64 {
     let bands = scalefactor_bands::coding_bands(granule.block_type, sampling_frequency);
     assert_eq!(xmin.len(), bands.len(), "one xmin per scalefactor");
-    let amplified = amplify(xr, &granule.scalefactors, &bands);
-    let distortion = distortion(&amplified, granule, &bands);
+    let amplified = amplify(xr, &granule.scalefactors, bands);
+    let distortion = distortion(&amplified, granule, bands);
     (distortion.iter().zip(xmin).enumerate())
         .map(|(sb, (&distortion, &xmin))| {
             let allowed = xmin * granule.scalefactors.amplification(sb).powi(2);
