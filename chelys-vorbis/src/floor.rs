@@ -91,6 +91,8 @@ pub struct Floor {
     neighbors: Vec<(usize, usize)>,
     /// The posts in ascending order of X.
     sorted: Vec<usize>,
+    /// See [`post_lines`](Self::post_lines).
+    post_lines: Vec<Range<usize>>,
     /// The number of the master book among the setup header's codebooks;
     /// the books of subclasses 1 to 3 follow it.
     first_book: u8,
@@ -156,6 +158,7 @@ impl Floor {
         Self {
             rangebits,
             partitions,
+            post_lines: post_lines(&xs, lines),
             xs,
             neighbors,
             sorted,
@@ -179,26 +182,11 @@ impl Floor {
         &self.xs
     }
 
-    /// The lines about each post, in list order, of a block of `lines`
-    /// lines: those nearer the post than any other, those halfway between
-    /// two posts going to both, and at least one line for each post.
-    pub fn post_lines(&self, lines: usize) -> Vec<Range<usize>> {
-        let mut sorted: Vec<u32> = self.xs.clone();
-        sorted.sort_unstable();
-        self.xs
-            .iter()
-            .map(|&x| {
-                let i = sorted.binary_search(&x).expect("a post of the floor");
-                let low = if i == 0 {
-                    0
-                } else {
-                    (sorted[i - 1] + x).div_ceil(2)
-                };
-                let high = sorted.get(i + 1).map_or(x + 1, |&next| (x + next) / 2 + 1);
-                let (low, high) = ((low as usize).min(lines - 1), (high as usize).min(lines));
-                low..high.max(low + 1)
-            })
-            .collect()
+    /// The lines of the block about each post, in list order: those nearer
+    /// the post than any other, those halfway between two posts going to
+    /// both, and at least one line for each post.
+    pub fn post_lines(&self) -> &[Range<usize>] {
+        &self.post_lines
     }
 
     /// Writes the floor's configuration (clause 7.2.2), after its type.
@@ -295,11 +283,15 @@ impl Floor {
         loop {
             let values = self.values_exact(&targets, &exact);
             let curve = self.curve(&values, spectrum.len());
+            let beyond = |x: f64, f: f32| x.abs() > limit * f64::from(f);
+            if !(spectrum.iter().zip(&curve)).fold(false, |any, (&x, &f)| any | beyond(x, f)) {
+                return (values, curve);
+            }
             let can_raise = |i: usize| !exact[i] || targets[i] < RANGE - 1;
             // The Y value each post is to be raised to, where any.
             let mut wanted: Vec<Option<i32>> = vec![None; targets.len()];
             for (k, (&x, &f)) in spectrum.iter().zip(&curve).enumerate() {
-                if x.abs() > limit * f64::from(f) {
+                if beyond(x, f) {
                     let need = (0..RANGE)
                         .find(|&y| {
                             limit * f64::from(INVERSE_DB_TABLE[(y * MULTIPLIER as i32) as usize])
@@ -442,8 +434,9 @@ impl Floor {
     pub fn curve(&self, values: &[u32], lines: usize) -> Vec<f32> {
         let (final_y, step2) = self.amplitudes(values);
         let multiplier = MULTIPLIER as i32;
+        let value = |y: i32| INVERSE_DB_TABLE[y as usize];
         // Room for a line drawn to the last post, past `lines`.
-        let mut floor = vec![0; lines.max(1 << self.rangebits)];
+        let mut floor = vec![0.0; lines.max(1 << self.rangebits)];
         let (mut hx, mut hy) = (0, 0);
         let mut lx = 0;
         let mut ly = final_y[self.sorted[0]] * multiplier;
@@ -451,19 +444,16 @@ impl Floor {
             if step2[i] {
                 hy = final_y[i] * multiplier;
                 hx = self.xs[i] as i32;
-                render_line(lx, ly, hx, hy, &mut floor);
+                render_line(lx, ly, hx, hy, &mut floor, value);
                 lx = hx;
                 ly = hy;
             }
         }
         if (hx as usize) < lines {
-            render_line(hx, hy, lines as i32, hy, &mut floor);
+            render_line(hx, hy, lines as i32, hy, &mut floor, value);
         }
         floor.truncate(lines);
         floor
-            .into_iter()
-            .map(|y| INVERSE_DB_TABLE[y as usize])
-            .collect()
     }
 }
 
@@ -531,6 +521,26 @@ fn list_order(posts: &[u32], rangebits: u32) -> Vec<u32> {
     xs
 }
 
+/// The lines about each post of `xs` among `lines` lines (see
+/// [`Floor::post_lines`]).
+fn post_lines(xs: &[u32], lines: usize) -> Vec<Range<usize>> {
+    let mut sorted = xs.to_vec();
+    sorted.sort_unstable();
+    xs.iter()
+        .map(|&x| {
+            let i = sorted.binary_search(&x).expect("a post of the floor");
+            let low = if i == 0 {
+                0
+            } else {
+                (sorted[i - 1] + x).div_ceil(2)
+            };
+            let high = sorted.get(i + 1).map_or(x + 1, |&next| (x + next) / 2 + 1);
+            let (low, high) = ((low as usize).min(lines - 1), (high as usize).min(lines));
+            low..high.max(low + 1)
+        })
+        .collect()
+}
+
 /// `low_neighbor(v, x)` (clause 9.2.4): the position before `x` of the
 /// greatest value less than `v[x]`.
 fn low_neighbor(v: &[u32], x: usize) -> usize {
@@ -559,27 +569,20 @@ fn render_point(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
     if dy < 0 { y0 - off } else { y0 + off }
 }
 
-/// `render_line(x0, y0, x1, y1, v)` (clause 9.2.7), its integer division
-/// rounding toward zero, as Rust's does.
-fn render_line(x0: i32, y0: i32, x1: i32, y1: i32, v: &mut [i32]) {
+/// `render_line(x0, y0, x1, y1, v)` (clause 9.2.7), with `value(y)` written
+/// in place of each `y`.
+///
+/// The clause steps from one `y` to the next, carrying the error of its
+/// integer division; each is the `y` that [`render_point`] gives, which is
+/// taken here on its own. The division is of integers below 2^24, which
+/// `f32` holds exactly, and rounds to the whole number below as an integer
+/// one would: a quotient below 2^8 whose divisor is at most 2^13 lies
+/// further below the next whole number than `f32` rounds it.
+fn render_line<T>(x0: i32, y0: i32, x1: i32, y1: i32, v: &mut [T], value: impl Fn(i32) -> T) {
     let dy = y1 - y0;
-    let adx = x1 - x0;
-    let mut ady = dy.abs();
-    let base = dy / adx;
-    let mut y = y0;
-    let mut err = 0;
-    let sy = if dy < 0 { base - 1 } else { base + 1 };
-    ady -= base.abs() * adx;
-    v[x0 as usize] = y;
-    for x in x0 + 1..x1 {
-        err += ady;
-        if err >= adx {
-            err -= adx;
-            y += sy;
-        } else {
-            y += base;
-        }
-        v[x as usize] = y;
+    let (adx, ady, sign) = ((x1 - x0) as f32, dy.abs() as f32, dy.signum());
+    for (v, x) in v[x0 as usize..x1 as usize].iter_mut().zip(0i32..) {
+        *v = value(y0 + sign * (ady * x as f32 / adx) as i32);
     }
 }
 
@@ -714,7 +717,7 @@ mod tests {
             (0, 0, 1024, 254),
         ] {
             let mut v = vec![0; 1100];
-            render_line(x0, y0, x1, y1, &mut v);
+            render_line(x0, y0, x1, y1, &mut v, |y| y);
             for x in x0..x1 {
                 assert_eq!(v[x as usize], render_point(x0, y0, x1, y1, x), "{x}");
             }

@@ -948,8 +948,9 @@ impl Analysis {
     /// allowance's factor, and in long blocks by the treble's weight, as
     /// [`band_weights`] weighs it. No line of a short block takes more
     /// noise than the long block allows the lines of its frequencies (see
-    /// [`SHORT_NOISE_ABOVE_LONG`]).
-    pub fn noise(&self, tables: &Tables, allowance: Allowance, out: &mut Noise) {
+    /// [`SHORT_NOISE_ABOVE_LONG`]). Without `short`, only the long block's
+    /// is given.
+    pub fn noise(&self, tables: &Tables, allowance: Allowance, short: bool, out: &mut Noise) {
         let Allowance {
             factor,
             treble_weight,
@@ -957,7 +958,8 @@ impl Analysis {
         tables
             .long
             .noise(&self.long, factor, treble_weight, &mut out.long);
-        for (thresholds, noise) in self.short.iter().zip(&mut out.short) {
+        let shorts = if short { &self.short[..] } else { &[] };
+        for (thresholds, noise) in shorts.iter().zip(&mut out.short) {
             tables.short.noise(thresholds, factor, 1.0, noise);
             for (j, noise) in noise.iter_mut().enumerate() {
                 let lines = &out.long[j * SHORT_BLOCKS..(j + 1) * SHORT_BLOCKS];
@@ -1371,13 +1373,23 @@ impl Model {
 /// posts follows a straight line in dB from one to the other.
 pub fn floor_targets(noise: &[f64], floor: &Floor) -> Vec<i32> {
     floor
-        .post_lines(noise.len())
-        .into_iter()
-        .map(|lines| {
-            let least = noise[lines].iter().copied().fold(f64::INFINITY, f64::min);
-            y_value((12.0 * least).sqrt())
-        })
+        .post_lines()
+        .iter()
+        .map(|lines| y_value((12.0 * least(&noise[lines.clone()])).sqrt()))
         .collect()
+}
+
+/// The least of `values`, none of which is NaN, four at a time.
+fn least(values: &[f64]) -> f64 {
+    let lesser = |a: f64, b: f64| if b < a { b } else { a };
+    let mut fours = values.chunks_exact(4);
+    let mut least = [f64::INFINITY; 4];
+    for four in &mut fours {
+        for (least, &value) in least.iter_mut().zip(four) {
+            *least = lesser(*least, value);
+        }
+    }
+    (least.iter().chain(fours.remainder())).fold(f64::INFINITY, |a, &b| lesser(a, b))
 }
 
 /// The Y value whose floor is nearest `amplitude`, in dB.
@@ -1516,7 +1528,12 @@ mod tests {
     /// treble unweighed.
     fn noise(analysis: &Analysis) -> Noise {
         let mut noise = Noise::default();
-        analysis.noise(&Tables::new(44_100), Allowance::new(0.0, 1.0), &mut noise);
+        analysis.noise(
+            &Tables::new(44_100),
+            Allowance::new(0.0, 1.0),
+            true,
+            &mut noise,
+        );
         noise
     }
 
@@ -1549,7 +1566,7 @@ mod tests {
         let at = |noise_offset_db, treble_weight| {
             let mut noise = Noise::default();
             let allowance = Allowance::new(noise_offset_db, treble_weight);
-            analysis.noise(&tables, allowance, &mut noise);
+            analysis.noise(&tables, allowance, true, &mut noise);
             noise
         };
         let (plain, raised, treble) = (at(0.0, 1.0), at(10.0, 1.0), at(0.0, TREBLE_WEIGHT));
@@ -1642,8 +1659,13 @@ mod tests {
             let tone = move |t: usize| amplitude * (2.0 * PI * f * t as f64).sin();
             let analysis = analyze(44_100, tone, STEADY_BLOCKS + 2);
             for offset_db in (-60..20).map(|q| f64::from(q) / 4.0) {
-                analysis.noise(&tables, Allowance::new(offset_db, 1.0), &mut low);
-                analysis.noise(&tables, Allowance::new(offset_db + 0.25, 1.0), &mut high);
+                analysis.noise(&tables, Allowance::new(offset_db, 1.0), true, &mut low);
+                analysis.noise(
+                    &tables,
+                    Allowance::new(offset_db + 0.25, 1.0),
+                    true,
+                    &mut high,
+                );
                 let lines = (low.long.iter().zip(&high.long)).chain(
                     low.short
                         .iter()

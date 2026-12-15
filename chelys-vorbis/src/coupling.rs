@@ -181,10 +181,10 @@ pub const MATCHED_CORRELATION: f64 = 0.5;
 pub fn match_floors(targets: [&mut [i32]; 2], spectra: [&[f64]; 2], floor: &Floor) {
     let [left, right] = targets;
     let step_db = floor::y_step_db();
-    for (i, lines) in floor.post_lines(spectra[0].len()).into_iter().enumerate() {
+    for (i, lines) in floor.post_lines().iter().enumerate() {
         let (mut el, mut er, mut cross) = (0.0, 0.0, 0.0);
-        for k in lines {
-            let (l, r) = (spectra[0][k], spectra[1][k]);
+        let [left_lines, right_lines] = spectra.map(|lines_of| &lines_of[lines.clone()]);
+        for (&l, &r) in left_lines.iter().zip(right_lines) {
             el += l * l;
             er += r * r;
             cross += l * r;

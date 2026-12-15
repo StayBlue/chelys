@@ -334,14 +334,14 @@ impl Encoder {
         }
     }
 
-    /// Codes the current long block, or the short blocks that take its
-    /// place, at `noise_offset_db` from here on: the noise each line may
-    /// take, and the trades of noise for bits.
-    fn set_offset(&mut self, noise_offset_db: f64) {
+    /// Codes the current long block, or if `short` the short blocks that
+    /// take its place, at `noise_offset_db` from here on: the noise each
+    /// line may take, and the trades of noise for bits.
+    fn set_offset(&mut self, noise_offset_db: f64, short: bool) {
         self.offset_db = noise_offset_db;
         let allowance = self.allowance(noise_offset_db);
         for (analysis, noise) in self.current.iter().zip(&mut self.noise) {
-            analysis.noise(&self.tables, allowance, noise);
+            analysis.noise(&self.tables, allowance, short, noise);
         }
         self.trades = Trades::new(noise_offset_db);
     }
@@ -528,8 +528,8 @@ impl Encoder {
         }
         // The hop is coded at its offset, which at a mean or constant rate
         // the hops coded so far steer it to, and spent at it.
-        self.set_offset(self.hop_offset_db());
         let short = self.hops > 0 && self.current.iter().any(Analysis::attack);
+        self.set_offset(self.hop_offset_db(), short);
         let mut ended = false;
         if short {
             for k in 0..SHORT_BLOCKS {
@@ -652,7 +652,7 @@ impl Encoder {
             while data.len() > longest && self.offset_db < highest {
                 let raised =
                     rate::raised_offset_db(self.offset_db, data.len(), longest, RAISE_STEP_DB);
-                self.set_offset(raised);
+                self.set_offset(raised, short.is_some());
                 coded = self.code_block(short, previous_long, next_long);
                 data = coded.packet(&self.setup);
             }
@@ -745,14 +745,17 @@ impl Encoder {
             .unzip();
         // Coupled, where both channels are used, their floors are matched
         // where the channels are alike (see `coupling::match_floors`).
-        let both_used = channels.iter().all(Quantized::used);
+        let both_used = channels.iter().all(|channel| channel.used);
         if let ([left, right], true) = (&mut targets[..], self.setup.coupled && both_used) {
             coupling::match_floors([left, right], [&spectra[0], &spectra[1]], floor);
             for ((channel, targets), spectrum) in channels.iter_mut().zip(&targets).zip(&spectra) {
                 *channel = Quantized::new(floor, targets, spectrum, limit, self.trades.dead_zone);
             }
         }
-        let used: Vec<bool> = channels.iter().map(Quantized::used).collect();
+        for (channel, spectrum) in channels.iter_mut().zip(&spectra) {
+            channel.quantize(spectrum, limit, self.trades.dead_zone);
+        }
+        let used: Vec<bool> = channels.iter().map(|channel| channel.used).collect();
         let kept = energy::kept_lines(lines, self.config.sample_rate());
         let protected = lines_below(coupling::PROTECTED_HZ, n, self.config.sample_rate());
         let partitions = &self.partitions[usize::from(mode.blockflag())];
@@ -844,38 +847,50 @@ struct Quantized {
     values: Vec<u32>,
     /// The floor's curve: the step each line of the residue is of.
     curve: Vec<f32>,
+    /// Whether any line rounds to other than 0.
+    used: bool,
+    /// Empty until [`quantize`](Self::quantize) gives it.
     residue: Vec<i32>,
 }
 
 impl Quantized {
     /// The floor of the Y values `targets`, raised where a line would be
-    /// more than `limit` steps of it, and the residue of `spectrum`: each
-    /// line divided by the floor there and rounded, nearer zero by
-    /// `dead_zone` (see [`DEAD_ZONE`]), and held within `limit`, which only
-    /// a line far past full scale passes.
+    /// more than `limit` steps of it, and whether it leaves any line of
+    /// `spectrum` other than 0, rounded as [`quantize`](Self::quantize)
+    /// rounds it.
     fn new(floor: &Floor, targets: &[i32], spectrum: &[f64], limit: i32, dead_zone: f64) -> Self {
         // The floor the model sets, raised where it would put a line past
         // the residue's reach, as at an attack after silence, where the
         // threshold is held near the threshold in quiet.
         let (values, curve) = floor.values_within(targets, spectrum, f64::from(limit));
-        let residue = (spectrum.iter().zip(&curve))
-            .map(|(&x, &f)| {
-                let steps = x / f64::from(f);
-                let q = steps.signum() * (steps.abs() + 0.5 - dead_zone).floor();
-                q.clamp(-f64::from(limit), f64::from(limit)) as i32
-            })
-            .collect();
+        let used = (spectrum.iter().zip(&curve))
+            .any(|(&x, &f)| magnitude(x / f64::from(f), dead_zone) >= 1.0);
         Self {
             values,
             curve,
-            residue,
+            used,
+            residue: Vec::new(),
         }
     }
 
-    /// Whether any residue value is not 0.
-    fn used(&self) -> bool {
-        self.residue.iter().any(|&q| q != 0)
+    /// Gives the residue of `spectrum`: each line divided by the floor there
+    /// and rounded, nearer zero by `dead_zone` (see [`DEAD_ZONE`]), and held
+    /// within `limit`, which only a line far past full scale passes.
+    fn quantize(&mut self, spectrum: &[f64], limit: i32, dead_zone: f64) {
+        self.residue.clear();
+        self.residue
+            .extend(spectrum.iter().zip(&self.curve).map(|(&x, &f)| {
+                let q = magnitude(x / f64::from(f), dead_zone).min(f64::from(limit)) as i32;
+                if x < 0.0 { -q } else { q }
+            }));
     }
+}
+
+/// The magnitude to which a line of `steps` steps is rounded, nearer zero by
+/// `dead_zone` (see [`DEAD_ZONE`]), and the fraction beyond it, which is to
+/// be dropped.
+fn magnitude(steps: f64, dead_zone: f64) -> f64 {
+    steps.abs() + 0.5 - dead_zone
 }
 
 /// A block coded, before its packet is written: what [`audio::packet`]
