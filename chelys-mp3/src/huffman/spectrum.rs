@@ -927,12 +927,12 @@ impl Choice {
     }
 }
 
-/// Chooses a table for the `magnitudes` of a region's values: of every table that can code
-/// their largest magnitude, the one needing the fewest bits. Spec gap:
-/// clause C.1.5.4.4.7 gives choosing by that magnitude as "a simple way",
-/// and "additional coding gain" from "trying all" the tables of the same
-/// size. Spec reading: tables of a larger size are tried too, as one can
-/// need fewer bits.
+/// Chooses a table for the `magnitudes` of a region's values: of every table
+/// that can code their largest magnitude, the one needing the fewest bits.
+/// Spec gap: clause C.1.5.4.4.7 gives choosing by that magnitude as "a
+/// simple way", and "additional coding gain" from "trying all" the tables of
+/// the same size. Spec reading: tables of a larger size are tried too, as one
+/// can need fewer bits.
 ///
 /// Returns the table and the bits of the values with it.
 fn cheapest_table(magnitudes: &[i16]) -> (u8, usize) {
@@ -1017,11 +1017,11 @@ fn write_pair(table: &PairTable, x: i32, y: i32, w: &mut BitWriter) {
         );
     }
     // The bits not yet written, and how many, written together while they
-    // fit in 32: a code word takes at most 19 and a value 14.
+    // fit in 32, with room kept for the sign of each value.
     let Codeword { mut bits, mut len } = table.codeword(mx.min(15) as usize, my.min(15) as usize);
     for (value, magnitude) in [(x, mx), (y, my)] {
         if magnitude >= 15 && table.linbits > 0 {
-            if len + table.linbits + 1 > 32 {
+            if len + table.linbits + 2 > 32 {
                 w.write(bits, len);
                 (bits, len) = (0, 0);
             }
