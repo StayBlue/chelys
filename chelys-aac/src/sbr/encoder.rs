@@ -163,10 +163,8 @@ impl ElementEncoder {
             kx
         };
         for ((channel, x), core) in self.channels.iter_mut().zip(x).zip(core) {
-            let mut low = [Complex::default(); 32];
-            low[..kx].copy_from_slice(&x[..kx]);
             let mut half = [0.0; 32];
-            channel.downsampler.synthesize(&low, &mut half);
+            channel.downsampler.synthesize(&x[..kx], &mut half);
             core.extend_from_slice(&half);
             if self.kind != ElementKind::Lfe {
                 channel.history.push_back(*x);

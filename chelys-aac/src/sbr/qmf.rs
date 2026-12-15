@@ -8,6 +8,8 @@
 //! input at half the sampling frequency from the analysis bank's lower
 //! subbands.
 
+use std::sync::LazyLock;
+
 use super::tables::QMF_WINDOW;
 
 /// The delay of [`Analysis`] followed by [`DownsampledSynthesis`] of its
@@ -30,14 +32,33 @@ impl Complex {
     }
 }
 
+/// The subbands, or output samples, whose sums the banks take together, each
+/// in the order of its own terms, so that the sums vectorize.
+const TOGETHER: usize = 8;
+
+/// `exp(i * pi * (k + 0.5) * (2 * n + 1) / 128)` of the subbands `k` of
+/// each group of [`TOGETHER`], by the group and `n`, the real part of each
+/// before its imaginary part.
+static ANALYSIS_MODULATION: LazyLock<Vec<[[f64; 2 * TOGETHER]; 128]>> = LazyLock::new(|| {
+    (0..64 / TOGETHER)
+        .map(|group| {
+            std::array::from_fn(|n| {
+                std::array::from_fn(|i| {
+                    let (k, n) = ((group * TOGETHER + i / 2) as f64, n as f64);
+                    let phase = std::f64::consts::PI * (k + 0.5) * (2.0 * n + 1.0) / 128.0;
+                    if i % 2 == 0 { phase.cos() } else { phase.sin() }
+                })
+            })
+        })
+        .collect()
+});
+
 /// The 64-band complex analysis bank of 4.B.18.2: each 64 input samples
 /// give one subband sample of each of the 64 subbands.
 #[derive(Clone, Debug)]
 pub struct Analysis {
     /// `x`, the last 640 samples, the newest first.
     x: Box<[f64; 640]>,
-    /// `exp(i * pi * (k + 0.5) * (2 * n + 1) / 128)`, by `k * 128 + n`.
-    modulation: Box<[Complex]>,
 }
 
 impl Default for Analysis {
@@ -48,19 +69,8 @@ impl Default for Analysis {
 
 impl Analysis {
     pub fn new() -> Self {
-        let modulation = (0..64 * 128)
-            .map(|i| {
-                let (k, n) = ((i / 128) as f64, (i % 128) as f64);
-                let phase = std::f64::consts::PI * (k + 0.5) * (2.0 * n + 1.0) / 128.0;
-                Complex {
-                    re: phase.cos(),
-                    im: phase.sin(),
-                }
-            })
-            .collect();
         Self {
             x: Box::new([0.0; 640]),
-            modulation,
         }
     }
 
@@ -79,17 +89,43 @@ impl Analysis {
                 .map(|j| self.x[n + 128 * j] * QMF_WINDOW[n + 128 * j])
                 .sum();
         }
-        for (k, out) in out.iter_mut().enumerate() {
-            let row = &self.modulation[k * 128..(k + 1) * 128];
-            let (mut re, mut im) = (0.0, 0.0);
-            for (&u, m) in u.iter().zip(row) {
-                re += u * m.re;
-                im += u * m.im;
+        for (out, rows) in out.chunks_exact_mut(TOGETHER).zip(&*ANALYSIS_MODULATION) {
+            let mut sums = [0.0; 2 * TOGETHER];
+            for (&u, row) in u.iter().zip(rows) {
+                for (sum, m) in sums.iter_mut().zip(row) {
+                    *sum += u * m;
+                }
             }
-            *out = Complex { re, im };
+            for (i, out) in out.iter_mut().enumerate() {
+                *out = Complex {
+                    re: sums[2 * i],
+                    im: sums[2 * i + 1],
+                };
+            }
         }
     }
 }
+
+/// `exp(i * pi / 64 * (k + 0.5) * (2 * n - 128.5)) / 64` of the samples `n`
+/// of each group of [`TOGETHER`], by the group and the subband `k`: the real
+/// parts and the imaginary.
+#[allow(clippy::type_complexity)]
+static SYNTHESIS_MODULATION: LazyLock<Vec<[([f64; TOGETHER], [f64; TOGETHER]); 32]>> =
+    LazyLock::new(|| {
+        let phase = |k: usize, n: usize| {
+            std::f64::consts::PI / 64.0 * (k as f64 + 0.5) * (2.0 * n as f64 - 128.5)
+        };
+        (0..64 / TOGETHER)
+            .map(|group| {
+                std::array::from_fn(|k| {
+                    let part = |of: fn(f64) -> f64| {
+                        std::array::from_fn(|i| of(phase(k, group * TOGETHER + i)) / 64.0)
+                    };
+                    (part(f64::cos), part(f64::sin))
+                })
+            })
+            .collect()
+    });
 
 /// A 32-band synthesis bank after the downsampled synthesis bank of
 /// 4.6.18.4.3: each subband sample of 32 subbands gives 32 output samples.
@@ -114,9 +150,6 @@ impl Analysis {
 pub struct DownsampledSynthesis {
     /// `v`, of 640 samples.
     v: Box<[f64; 640]>,
-    /// `exp(i * pi / 64 * (k + 0.5) * (2 * n - 128.5)) / 64`, by `k * 64 +
-    /// n`.
-    modulation: Box<[Complex]>,
 }
 
 impl Default for DownsampledSynthesis {
@@ -127,34 +160,26 @@ impl Default for DownsampledSynthesis {
 
 impl DownsampledSynthesis {
     pub fn new() -> Self {
-        let modulation = (0..32 * 64)
-            .map(|i| {
-                let (k, n) = ((i / 64) as f64, (i % 64) as f64);
-                let phase = std::f64::consts::PI / 64.0 * (k + 0.5) * (2.0 * n - 128.5);
-                Complex {
-                    re: phase.cos() / 64.0,
-                    im: phase.sin() / 64.0,
-                }
-            })
-            .collect();
         Self {
             v: Box::new([0.0; 640]),
-            modulation,
         }
     }
 
-    /// Takes the subband sample of each of 32 subbands, and gives the
-    /// next 32 output samples, oldest first (Figure 4.44).
-    pub fn synthesize(&mut self, subbands: &[Complex; 32], out: &mut [f64; 32]) {
+    /// Takes the subband sample of each of the lowest subbands, at most 32,
+    /// those above them silent, and gives the next 32 output samples, oldest
+    /// first (Figure 4.44).
+    pub fn synthesize(&mut self, subbands: &[Complex], out: &mut [f64; 32]) {
         self.v.copy_within(0..576, 64);
-        for n in 0..64 {
-            self.v[n] = (subbands.iter().enumerate())
-                .map(|(k, x)| {
-                    let m = self.modulation[k * 64 + n];
+        let v = self.v[..64].chunks_exact_mut(TOGETHER);
+        for (v, rows) in v.zip(&*SYNTHESIS_MODULATION) {
+            let mut sums = [0.0; TOGETHER];
+            for (x, (re, im)) in subbands.iter().zip(rows) {
+                for (sum, (re, im)) in sums.iter_mut().zip(re.iter().zip(im)) {
                     // Real(X * m)
-                    x.re * m.re - x.im * m.im
-                })
-                .sum();
+                    *sum += x.re * re - x.im * im;
+                }
+            }
+            v.copy_from_slice(&sums);
         }
         let mut w = [0.0; 320];
         for n in 0..5 {
@@ -185,7 +210,7 @@ mod tests {
             let mut x = [Complex::default(); 64];
             analysis.analyze(block.try_into().unwrap(), &mut x);
             let mut half = [0.0; 32];
-            synthesis.synthesize(x[..32].try_into().unwrap(), &mut half);
+            synthesis.synthesize(&x[..32], &mut half);
             out.extend_from_slice(&half);
             subbands.push(x);
         }
