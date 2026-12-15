@@ -13,7 +13,7 @@ use crate::noiseless::codebooks::MAX_MAGNITUDE;
 use crate::noiseless::pulses::Pulses;
 use crate::noiseless::scalefactors;
 use crate::noiseless::sections::{self, BandValue, Counted, PseudoBands, Sections};
-use crate::noiseless::spectrum;
+use crate::noiseless::spectrum::{self, BookBits};
 use crate::scalefactor_bands::{GroupBands, MAX_BANDS, Transform};
 
 use super::ChannelCoding;
@@ -470,19 +470,17 @@ const UNQUANTIZED: u16 = u16::MAX;
 
 /// A band's bits in each codebook and the least of them (see
 /// [`spectrum::bits_by_codebook`]), and the `sf_decoder` its lines were
-/// quantized with and the group's top class it was counted with.
+/// quantized with.
 #[derive(Clone, Copy)]
 struct BandCount {
     quantized_at: u16,
-    top: usize,
-    bits: [u32; 12],
+    bits: BookBits,
     least: u32,
 }
 
 impl BandCount {
     const NONE: Self = Self {
         quantized_at: UNQUANTIZED,
-        top: 0,
         bits: [0; 12],
         least: 0,
     };
@@ -527,7 +525,7 @@ pub struct Counting<'a> {
     /// same `sf_decoder` is not quantized again.
     quantized_at: Vec<[u16; MAX_BANDS]>,
     /// The bits each group's bands were last counted in, kept for a band
-    /// counted again with the same lines and top class.
+    /// counted again with the same lines.
     band_counts: Vec<[BandCount; MAX_BANDS]>,
     /// Each group's bands as they were quantized before the quantization
     /// above, and their lines.
@@ -544,21 +542,20 @@ pub struct Counting<'a> {
     /// [`first_inner_loop`] leaves some unsent.
     noise_limit: usize,
     intensity_limit: usize,
-    /// The sections chosen for each group at the step counted last, if
-    /// it fits, and the pulses chosen with them.
-    sections: Vec<Sections>,
-    pulses: Pulses,
+    /// The pulses and the sections chosen for the lines of a long window at
+    /// the step counted last, where the coding clips them.
+    clipped: Option<(Pulses, Sections)>,
     /// The `sf_decoder` of each group's bands below `max_sfb` at the step
     /// counted last, if it fits.
     sf_decoder: Vec<Vec<u8>>,
     /// The step and the bands sent of the count last made, if it fitted,
-    /// and the scalefactors it was made with: what the lines, sections and
-    /// `sf_decoder` above hold.
+    /// and the scalefactors it was made with: what the lines, their counts
+    /// and `sf_decoder` above hold.
     fitted_at: Option<(u8, usize)>,
     fitted_scalefactors: Vec<[u8; MAX_BANDS]>,
-    /// The bits of the coding counted last, where it was counted to the
-    /// end (see [`Self::counted_bits`]).
-    counted_bits: u32,
+    /// The bits of the coding counted last but for those that its sections
+    /// and pulses change.
+    unsectioned_bits: u32,
 }
 
 impl<'a> Counting<'a> {
@@ -582,11 +579,10 @@ impl<'a> Counting<'a> {
             clippings: Vec::new(),
             noise_limit: MAX_BANDS,
             intensity_limit: MAX_BANDS,
-            sections: Vec::with_capacity(groups),
-            pulses: Pulses::NONE,
+            clipped: None,
             sf_decoder: vec![Vec::with_capacity(MAX_BANDS); groups],
             fitted_at: None,
-            counted_bits: 0,
+            unsectioned_bits: 0,
             fitted_scalefactors: vec![[0; MAX_BANDS]; groups],
         }
     }
@@ -711,63 +707,11 @@ impl<'a> Counting<'a> {
             .unwrap_or(0)
             .max(least_max_sfb)
             .max(pseudo_end);
-        let element_bits = self.coding.element_bits[max_sfb];
-        let tns = self.coding.tns;
-        let mut least_bits =
-            channel::bits(windows, common_window, &Pulses::NONE, tns, 0) + element_bits;
-        self.sections.clear();
-        self.pulses = Pulses::NONE;
-        // Only long windows are clipped (see clipping's spec reading).
-        let clip = self.coding.spectrum_clipping && windows.sequence.transform() == Transform::Long;
-        for (g, (start, bands)) in self.groups().enumerate() {
-            let lines = &self.x_quant[start..start + bands.lines()];
+        for (g, (_, bands)) in self.groups().enumerate() {
             let pseudo = pseudo(g);
-            let group = &mut self.counted[g];
-            // The coding cannot fit once the least bits of the bands counted
-            // exceed those left, but where clipping may lower them.
-            let budget = if clip {
-                u32::MAX
-            } else {
-                available_bits.saturating_sub(least_bits)
-            };
-            let (largest, quantized_at) = (&self.largest[g], &self.quantized_at[g]);
-            let counts = &mut self.band_counts[g];
-            let band_bits = |sfb: usize, class: usize, top: usize, lines: &[i32]| {
-                let at = quantized_at[sfb];
-                let count = &mut counts[sfb];
-                if at == UNQUANTIZED || (count.quantized_at, count.top) != (at, top) {
-                    let (bits, least) = spectrum::bits_by_codebook(lines, class, top);
-                    *count = BandCount {
-                        quantized_at: at,
-                        top,
-                        bits,
-                        least,
-                    };
-                }
-                (count.bits, count.least)
-            };
-            if !group.count_with(lines, bands, max_sfb, pseudo, largest, budget, band_bits) {
+            if !self.counted[g].classify(bands, max_sfb, pseudo, &self.largest[g]) {
                 return false;
             }
-            let mut least = group.least_bits();
-            if clip {
-                clipping::clippings(lines, bands, group, &mut self.clippings);
-                least = (self.clippings.iter())
-                    .map(Clipping::least_bits)
-                    .fold(least, u32::min);
-            }
-            least_bits += least;
-            if least_bits > available_bits {
-                return false;
-            }
-        }
-        if clip {
-            let counted = self.counted.last().expect("a long window");
-            let (pulses, sections) = clipping::choose(counted, &mut self.clippings);
-            self.pulses = pulses;
-            self.sections.push(sections);
-        } else {
-            (self.sections).extend(self.counted.iter().map(Counted::choose));
         }
         for g in 0..self.sf_decoder.len() {
             let mut sf_decoder = std::mem::take(&mut self.sf_decoder[g]);
@@ -780,7 +724,9 @@ impl<'a> Counting<'a> {
             }
             self.sf_decoder[g] = sf_decoder;
         }
-        let groups = (self.sections.iter().zip(&self.sf_decoder).enumerate()).map(
+        // The scalefactors sent do not depend on the sections, but for those
+        // of bands of zeros, which the sections count.
+        let groups = (self.counted.iter().zip(&self.sf_decoder).enumerate()).map(
             |(g, (sections, sf_decoder))| scalefactors::Group {
                 sections,
                 scalefactors: sf_decoder,
@@ -792,24 +738,78 @@ impl<'a> Counting<'a> {
         else {
             return false;
         };
-        let noiseless: u32 = (self.sections.iter())
-            .map(|s| s.section_data_bits() + s.spectral_data_bits())
-            .sum();
-        self.counted_bits = channel::bits(
-            windows,
-            common_window,
-            &self.pulses,
-            tns,
-            noiseless + scalefactor_bits,
-        ) + element_bits;
-        self.counted_bits <= available_bits
+        let tns = self.coding.tns;
+        self.unsectioned_bits =
+            channel::bits(windows, common_window, &Pulses::NONE, tns, scalefactor_bits)
+                + self.coding.element_bits[max_sfb];
+        // Only long windows are clipped (see clipping's spec reading).
+        let clip = self.coding.spectrum_clipping && windows.sequence.transform() == Transform::Long;
+        let mut least_bits = self.unsectioned_bits;
+        for (g, (start, bands)) in self.groups().enumerate() {
+            let lines = &self.x_quant[start..start + bands.lines()];
+            // The coding cannot fit once the least bits of the bands counted
+            // exceed those left, but where clipping may lower them.
+            let budget = if clip {
+                u32::MAX
+            } else {
+                match available_bits.checked_sub(least_bits) {
+                    Some(budget) => budget,
+                    None => return false,
+                }
+            };
+            let (quantized_at, counts) = (&self.quantized_at[g], &mut self.band_counts[g]);
+            let band_bits = |sfb: usize, class: usize, lines: &[i32]| {
+                let at = quantized_at[sfb];
+                let count = &mut counts[sfb];
+                if at == UNQUANTIZED || count.quantized_at != at {
+                    let bits = spectrum::bits_by_codebook(lines, class);
+                    *count = BandCount {
+                        quantized_at: at,
+                        bits,
+                        least: spectrum::least(&bits, class),
+                    };
+                }
+                (count.bits, count.least)
+            };
+            let group = &mut self.counted[g];
+            if !group.count_classified(lines, budget, band_bits) {
+                return false;
+            }
+            least_bits += group.least_bits();
+        }
+        if clip {
+            let ((_, bands), counted) = (self.groups().zip(&self.counted))
+                .next()
+                .expect("a long window");
+            clipping::clippings(&self.x_quant, bands, counted, &mut self.clippings);
+            self.clipped = Some(clipping::choose(counted, &mut self.clippings));
+            return self.counted_bits() <= available_bits;
+        }
+        // Whether the sections fit the bits left, the last group's chosen
+        // only as far as it takes to tell.
+        let mut left = available_bits - self.unsectioned_bits;
+        for (g, group) in self.counted.iter().enumerate() {
+            let last = g + 1 == self.counted.len();
+            let bits = group.coding_bits(if last { left } else { 0 });
+            match left.checked_sub(bits) {
+                Some(rest) => left = rest,
+                None => return false,
+            }
+        }
+        true
     }
 
-    /// The bits the coding counted last takes, with those its coding adds
-    /// to its element (see [`ChannelCoding::element_bits`]), where it was
-    /// counted to the end.
+    /// The bits that the coding counted last, which fitted, takes, with
+    /// those its coding adds to its element (see
+    /// [`ChannelCoding::element_bits`]).
     pub fn counted_bits(&self) -> u32 {
-        self.counted_bits
+        self.unsectioned_bits
+            + match &self.clipped {
+                Some((pulses, sections)) => {
+                    pulses.bits() - Pulses::NONE.bits() + sections.coding_bits()
+                }
+                None => self.counted.iter().map(|group| group.coding_bits(0)).sum(),
+            }
     }
 
     /// Makes `available_bits` the bits the channel is to fit, every
@@ -822,29 +822,26 @@ impl<'a> Counting<'a> {
         self.fitted_at = None;
     }
 
-    /// `global_gain` for the sections and scalefactors counted last: the
+    /// `global_gain` for the bands and scalefactors counted last: the
     /// scalefactor of the first band that sends one and has a line that is
     /// not zero; or, where no band has, the one that sends the first noise
     /// energy best (see [`scalefactors::noise_global_gain`]), or, without
     /// noise, `common_gain`, which no band then uses.
     fn global_gain(&self, common_gain: u8) -> u8 {
-        let first_scalefactor =
-            (self.sections.iter().zip(&self.sf_decoder)).find_map(|(sections, sf_decoder)| {
-                (sections.bands_with_scalefactors())
-                    .find(|&sb| !sections.is_zero_band(sb))
-                    .map(|sb| sf_decoder[sb])
-            });
-        let first_noise = || {
-            let noise = self.coding.noise?;
-            self.sections.iter().enumerate().find_map(|(g, sections)| {
-                (sections.bands_with_values())
-                    .find(|&(_, value)| value == BandValue::NoiseEnergy)
-                    .map(|(sb, _)| scalefactors::noise_global_gain(noise.energies[g][sb]))
+        let first = |value: BandValue| {
+            (self.counted.iter().enumerate()).find_map(|(g, group)| {
+                (group.bands_with_values())
+                    .find(|&(_, sent)| sent == value)
+                    .map(|(sb, _)| (g, sb))
             })
         };
-        first_scalefactor
-            .or_else(first_noise)
-            .unwrap_or(common_gain)
+        if let Some((g, sb)) = first(BandValue::Scalefactor) {
+            return self.sf_decoder[g][sb];
+        }
+        (self.coding.noise.zip(first(BandValue::NoiseEnergy)))
+            .map_or(common_gain, |(noise, (g, sb))| {
+                scalefactors::noise_global_gain(noise.energies[g][sb])
+            })
     }
 
     /// Each group's bands with its quantized lines.
@@ -868,9 +865,16 @@ impl<'a> Counting<'a> {
             assert!(self.count_at(common_gain, band_limit), "a coding that fits");
         }
         let global_gain = self.global_gain(common_gain);
+        let (pulses, sections) = match self.clipped {
+            Some((pulses, sections)) => (pulses, vec![sections]),
+            None => (
+                Pulses::NONE,
+                self.counted.iter().map(Counted::choose).collect(),
+            ),
+        };
         let mut lines = self.x_quant;
-        self.pulses.clip(&mut lines);
-        let groups = (self.sections.into_iter())
+        pulses.clip(&mut lines);
+        let groups = (sections.into_iter())
             .zip(self.sf_decoder)
             .enumerate()
             .map(|(g, (sections, scalefactors))| CodedGroup {
@@ -888,7 +892,7 @@ impl<'a> Counting<'a> {
             self.coding.sampling_frequency,
             global_gain,
             *self.coding.tns,
-            self.pulses,
+            pulses,
             lines,
             groups,
         )

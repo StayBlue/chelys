@@ -9,163 +9,106 @@
 use chelys_core::__private::bitstream::BitWriter;
 
 use super::codebooks::{
-    CLASSES, Codebook, ESC_FLAG, PAIRED_BITS_1, PAIRED_BITS_2, PAIRED_BITS_3, PAIRED_BITS_4,
-    PAIRED_BITS_5, SpectrumCodebook, escape_bits, escape_sequence,
+    CLASSES, ESC_FLAG, PAIR_BITS, PAIR_REACH, QUADRUPLE_BITS, QUADRUPLE_REACH, SpectrumCodebook,
+    TupleBits, escape_bits, escape_sequence,
 };
 
-/// A count of bits that stands for a codebook not counted for some lines:
-/// more than any coding of a window's lines takes, and small enough that
-/// the counts of all its bands add up without overflow.
-pub(crate) const UNCODABLE: u32 = 1 << 24;
+/// The bits of lines in each codebook, by its number, and 0 in those below
+/// the first that codes them. Those of a window's 1024 lines stay below
+/// 2^16: each takes at most 9 bits of a codeword of at most 16 (Table 20)
+/// with its sign bits, and an escape sequence of at most 21.
+pub(crate) type BookBits = [u16; 12];
 
-/// The bits of `lines` in each codebook of [`CLASSES`] `class..=top`, by
-/// codebook number, as [`write`] writes them, and [`UNCODABLE`] for the
-/// others, and the least of them. `class` is that of the lines' largest
+/// The bits of `lines` in the codebooks of each of [`CLASSES`] from `class`
+/// up, as [`write`] writes them. `class` is that of the lines' largest
 /// magnitude, the first whose codebooks code them, and the lines divide
 /// into quadruples.
-///
-/// The two codebooks of a class share their codeword indexes, and are
-/// counted together (see `paired_bits`), and the classes of quadruples, and
-/// those of pairs, each in one pass over the lines.
-pub(crate) fn bits_by_codebook(lines: &[i32], class: usize, top: usize) -> ([u32; 12], u32) {
-    // Each class's bits, those of a class of two codebooks paired.
-    let mut counted = [0; CLASSES.len()];
+pub(crate) fn bits_by_codebook(lines: &[i32], class: usize) -> BookBits {
+    let mut bits = [0; 12];
     if class == 0 {
         // Lines of zeros, all one tuple.
-        let quadruples = (lines.len() / 4) as u32;
-        let pairs = (lines.len() / 2) as u32;
-        let book = Codebook::ESC.spectrum().expect("a spectrum codebook");
-        let zeros = [
-            0,
-            quadruples * PAIRED_BITS_1[index::<4, true, 1>(&[0; 4])],
-            quadruples * PAIRED_BITS_2[0],
-            pairs * PAIRED_BITS_3[index::<2, true, 4>(&[0; 2])],
-            pairs * PAIRED_BITS_4[0],
-            pairs * PAIRED_BITS_5[0],
-            pairs * book.tuple_bits(0),
-        ];
-        counted[..=top].copy_from_slice(&zeros[..=top]);
-    } else {
-        let quadruples = match (class, top) {
-            (1, 1) => quadruples::<1, 1>(lines),
-            (1, _) => quadruples::<1, 2>(lines),
-            (2, _) => quadruples::<2, 2>(lines),
-            _ => [0; 2],
-        };
-        let pairs = match (class.max(3), top) {
-            (_, ..=2) => [0; 4],
-            (3, 3) => pairs::<3, 3>(lines),
-            (3, 4) => pairs::<3, 4>(lines),
-            (3, 5) => pairs::<3, 5>(lines),
-            (3, _) => pairs::<3, 6>(lines),
-            (4, 4) => pairs::<4, 4>(lines),
-            (4, 5) => pairs::<4, 5>(lines),
-            (4, _) => pairs::<4, 6>(lines),
-            (5, 5) => pairs::<5, 5>(lines),
-            (5, _) => pairs::<5, 6>(lines),
-            _ => pairs::<6, 6>(lines),
-        };
-        counted[1..3].copy_from_slice(&quadruples);
-        counted[3..].copy_from_slice(&pairs);
+        let (quadruples, pairs) = ((lines.len() / 4) as u16, (lines.len() / 2) as u16);
+        let quadruple = QUADRUPLE_BITS[QUADRUPLE_BITS.len() / 2];
+        let pair = PAIR_BITS[PAIR_BITS.len() / 2];
+        bits[1..5].copy_from_slice(&quadruple.map(|bits| bits * quadruples));
+        bits[5..].copy_from_slice(&pair.map(|bits| bits * pairs));
+        return bits;
     }
-    let mut bits = [UNCODABLE; 12];
-    // The least of those counted, as the others are UNCODABLE.
-    let mut least = UNCODABLE;
-    for (books, &counted) in CLASSES.iter().zip(&counted).take(top + 1).skip(class) {
-        match books {
-            [book] => {
-                bits[usize::from(book.number())] = counted;
-                least = least.min(counted);
-            }
-            [a, b] => {
-                let (a_bits, b_bits) = (counted & 0xffff, counted >> 16);
-                bits[usize::from(a.number())] = a_bits;
-                bits[usize::from(b.number())] = b_bits;
-                least = least.min(a_bits).min(b_bits);
-            }
-            _ => unreachable!("a class of one codebook or two"),
-        }
+    if class <= 2 {
+        bits[1..5].copy_from_slice(&quadruples(lines));
     }
-    (bits, least)
+    bits[5..].copy_from_slice(&pairs(lines, class));
+    bits
 }
 
-/// The codeword index of `tuple` in a codebook of `DIMENSION`, signed or
-/// not, and `LAV` (see [`SpectrumCodebook::index`]), for lines it codes.
-fn index<const DIMENSION: usize, const SIGNED: bool, const LAV: u32>(tuple: &[i32]) -> usize {
-    let modulus = if SIGNED { 2 * LAV + 1 } else { LAV + 1 };
+/// The least of `bits`, of lines of `class`, among the codebooks that code
+/// them.
+pub(crate) fn least(bits: &BookBits, class: usize) -> u32 {
+    let first = CLASSES[class][0].index();
+    (bits[first..].iter().copied().min()).map_or(0, u32::from)
+}
+
+/// The bits of `lines`, none of them beyond [`QUADRUPLE_REACH`], in the
+/// codebooks 1 to 4.
+fn quadruples(lines: &[i32]) -> TupleBits<4> {
+    let mut bits = [0; 4];
+    for tuple in lines.chunks_exact(4) {
+        add(&mut bits, &QUADRUPLE_BITS[index::<QUADRUPLE_REACH>(tuple)]);
+    }
+    bits
+}
+
+/// The bits of `lines`, of `class`, in the codebooks 5 to 11.
+fn pairs(lines: &[i32], class: usize) -> TupleBits<7> {
+    let mut bits = [0; 7];
+    if class < CLASSES.len() - 1 {
+        for pair in lines.chunks_exact(2) {
+            add(&mut bits, &PAIR_BITS[index::<PAIR_REACH>(pair)]);
+        }
+        return bits;
+    }
+    let reach = PAIR_REACH as i32;
+    for pair in lines.chunks_exact(2) {
+        let sent = [pair[0].clamp(-reach, reach), pair[1].clamp(-reach, reach)];
+        add(&mut bits, &PAIR_BITS[index::<PAIR_REACH>(&sent)]);
+        for line in pair {
+            if line.unsigned_abs() >= ESC_FLAG {
+                bits[6] += escape_bits(line.unsigned_abs()) as u16;
+            }
+        }
+    }
+    bits
+}
+
+/// The place of `tuple` in a table of `bits_by_tuple` of `REACH`.
+fn index<const REACH: usize>(tuple: &[i32]) -> usize {
     tuple.iter().fold(0, |index, &line| {
-        let digit = if SIGNED {
-            line.wrapping_add_unsigned(LAV) as u32
-        } else {
-            line.unsigned_abs()
-        };
-        index * modulus as usize + digit as usize
+        index * (2 * REACH + 1) + line.wrapping_add(REACH as i32) as usize
     })
 }
 
-/// The bits of `lines`, which the classes `FROM..=TO` of quadruples, 1 and
-/// 2, code, in each of those classes' two codebooks, paired (see
-/// `paired_bits`), by class.
-fn quadruples<const FROM: usize, const TO: usize>(lines: &[i32]) -> [u32; 2] {
-    let counts = |class: usize| FROM <= class && class <= TO;
-    let mut bits = [0; 2];
-    for tuple in lines.chunks_exact(4) {
-        if counts(1) {
-            bits[0] += PAIRED_BITS_1[index::<4, true, 1>(tuple)];
-        }
-        if counts(2) {
-            bits[1] += PAIRED_BITS_2[index::<4, false, 2>(tuple)];
-        }
+fn add<const BOOKS: usize>(sum: &mut TupleBits<BOOKS>, bits: &TupleBits<BOOKS>) {
+    for (sum, bits) in sum.iter_mut().zip(bits) {
+        *sum += bits;
     }
-    bits
-}
-
-/// The bits of `lines`, which the classes `FROM..=TO` of pairs, 3 to 6,
-/// code, in each of those classes' codebooks, by class: those of two
-/// codebooks paired (see `paired_bits`), and in `ESC_HCB` with the escape
-/// sequences, which only lines of class 6 have.
-fn pairs<const FROM: usize, const TO: usize>(lines: &[i32]) -> [u32; 4] {
-    let counts = |class: usize| FROM <= class && class <= TO;
-    let book = Codebook::ESC.spectrum().expect("a spectrum codebook");
-    let lav = ESC_FLAG as usize;
-    let mut bits = [0; 4];
-    for pair in lines.chunks_exact(2) {
-        if counts(3) {
-            bits[0] += PAIRED_BITS_3[index::<2, true, 4>(pair)];
-        }
-        if counts(4) {
-            bits[1] += PAIRED_BITS_4[index::<2, false, 7>(pair)];
-        }
-        if counts(5) {
-            bits[2] += PAIRED_BITS_5[index::<2, false, 12>(pair)];
-        }
-        if counts(6) {
-            let (a, b) = (pair[0].unsigned_abs(), pair[1].unsigned_abs());
-            let index = (lav + 1) * (a as usize).min(lav) + (b as usize).min(lav);
-            bits[3] += book.tuple_bits(index);
-            if FROM == 6 {
-                for magnitude in [a, b] {
-                    if magnitude >= ESC_FLAG {
-                        bits[3] += escape_bits(magnitude);
-                    }
-                }
-            }
-        }
-    }
-    bits
 }
 
 /// The fewest bits that `lines`, a scalefactor band's quantized lines, take
-/// in `spectral_data()` in any codebook that codes them, or `None` if a
-/// line's magnitude exceeds what any codes.
+/// in `spectral_data()` in the codebooks of the first of [`CLASSES`] that
+/// codes them, or `None` if a line's magnitude exceeds what any codes.
 pub fn least_bits(lines: &[i32]) -> Option<u32> {
     let largest = lines
         .iter()
         .map(|line| line.unsigned_abs())
         .max()
         .unwrap_or(0);
-    let class = super::codebooks::class(largest)?;
-    Some(bits_by_codebook(lines, class, class).1)
+    let of = |bits: &[u16]| bits.iter().copied().min().map_or(0, u32::from);
+    Some(match super::codebooks::class(largest)? {
+        0 => 0,
+        class @ 1..=2 => of(&quadruples(lines)[2 * (class - 1)..2 * class]),
+        class @ 3..=5 => of(&pairs(lines, class)[2 * (class - 3)..2 * (class - 2)]),
+        class => of(&pairs(lines, class)[6..]),
+    })
 }
 
 /// Writes `lines` in `codebook`: for each n-tuple its codeword, then, in an
@@ -214,7 +157,7 @@ pub(super) fn write(codebook: &SpectrumCodebook, lines: &[i32], w: &mut BitWrite
 mod tests {
     use chelys_core::__private::bitstream::BitWriter;
 
-    use super::super::codebooks::{MAX_MAGNITUDE, class};
+    use super::super::codebooks::{Codebook, MAX_MAGNITUDE, class};
     use super::super::decoder::{BitReader, Noise, spectral_data};
     use super::*;
 
@@ -268,19 +211,25 @@ mod tests {
                 };
                 let largest = lines.iter().map(|line| line.unsigned_abs()).max().unwrap();
                 let class = class(largest).unwrap();
-                for top in class..CLASSES.len() {
-                    let (counted, _) = bits_by_codebook(&lines, class, top);
-                    for (other, &counted) in (0..).zip(&counted) {
-                        let codebook = Codebook::new(other).unwrap();
-                        let in_range = (class..=top).any(|c| CLASSES[c].contains(&codebook));
-                        let expected = match codebook.spectrum() {
-                            _ if !in_range => UNCODABLE,
-                            None => 0,
-                            Some(_) => written_bits(other, &lines),
-                        };
-                        assert_eq!(counted, expected, "{lines:?} in codebook {other}");
-                    }
+                let counted = bits_by_codebook(&lines, class);
+                for (other, &counted) in (0..).zip(&counted) {
+                    let codebook = Codebook::new(other).unwrap();
+                    let codes = CLASSES[class..].iter().any(|c| c.contains(&codebook));
+                    let expected = match codebook.spectrum() {
+                        Some(_) if codes => written_bits(other, &lines),
+                        _ => continue,
+                    };
+                    assert_eq!(
+                        u32::from(counted),
+                        expected,
+                        "{lines:?} in codebook {other}"
+                    );
                 }
+                let first = CLASSES[class][0].index();
+                let all = counted[first..].iter().copied().min().unwrap();
+                assert_eq!(least(&counted, class), u32::from(all));
+                let own = CLASSES[class].iter().map(|book| counted[book.index()]);
+                assert_eq!(least_bits(&lines), own.min().map(u32::from));
             }
         }
     }
@@ -296,7 +245,7 @@ mod tests {
             .sum();
         let bits = codewords + 7 + 21 + 21 + 5 + 5 + 7 + 19;
         assert_eq!(written_bits(11, &lines), bits);
-        assert_eq!(bits_by_codebook(&lines, 6, 6).0[11], bits);
+        assert_eq!(u32::from(bits_by_codebook(&lines, 6)[11]), bits);
     }
 
     #[test]

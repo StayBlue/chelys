@@ -30,7 +30,7 @@ use std::ops::RangeInclusive;
 use chelys_core::__private::bitstream::BitWriter;
 
 use super::codebooks::{Codeword, SCALEFACTOR_CODEWORDS};
-use super::sections::{BandValue, Sections};
+use super::sections::{BandValue, Counted, Sections};
 
 /// `index_offset` (Table 58): a difference of scalefactors is its codeword
 /// index plus this.
@@ -91,18 +91,61 @@ pub fn noise_global_gain(energy: i16) -> u8 {
     centred.clamp(0, 255) as u8
 }
 
+/// The bands of a window group that `scale_factor_data()` sends something
+/// for.
+pub trait SentBands {
+    /// Each in order, with what it sends.
+    fn values(&self) -> impl Iterator<Item = (usize, BandValue)>;
+
+    /// Whether band `sfb`, one that sends a scalefactor, has no line but
+    /// zero, and so repeats the scalefactor before it.
+    fn repeats(&self, sfb: usize) -> bool;
+}
+
+impl SentBands for Sections {
+    fn values(&self) -> impl Iterator<Item = (usize, BandValue)> {
+        self.bands_with_values()
+    }
+
+    fn repeats(&self, sfb: usize) -> bool {
+        self.is_zero_band(sfb)
+    }
+}
+
+/// The bands that send something in any sections, so that [`bits`] counts
+/// those of every coding of the group but for [`REPEATED_BITS`] for each
+/// band of zeros that its sections repeat a scalefactor for.
+impl SentBands for Counted {
+    fn values(&self) -> impl Iterator<Item = (usize, BandValue)> {
+        self.bands_with_values()
+    }
+
+    fn repeats(&self, _: usize) -> bool {
+        false
+    }
+}
+
 /// A window group as `scale_factor_data()` sends it: its sections, and the
 /// scalefactors, intensity stereo positions and noise energies of its
 /// bands.
-#[derive(Clone, Copy, Debug)]
-pub struct Group<'a> {
-    pub sections: &'a Sections,
+#[derive(Debug)]
+pub struct Group<'a, B = Sections> {
+    pub sections: &'a B,
     pub scalefactors: &'a [u8],
     pub positions: &'a [i8],
     /// `noise_nrg[g][sfb]`: each band's noise energy, in steps of 1.5 dB
     /// (ISO/IEC 14496-3, clause 4.6.13.3).
     pub noise_energies: &'a [i16],
 }
+
+// Derived, they would ask `B` to be `Clone` and `Copy`.
+impl<B> Clone for Group<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B> Copy for Group<'_, B> {}
 
 /// A field of `scale_factor_data()`.
 #[derive(Clone, Copy)]
@@ -122,7 +165,10 @@ enum Field {
 ///
 /// If a group has fewer scalefactors, or positions or noise energies where
 /// it sends any, than its sections span bands: a caller's error.
-pub fn bits<'a>(global_gain: u8, groups: impl IntoIterator<Item = Group<'a>>) -> Option<u32> {
+pub fn bits<'a, B: SentBands + 'a>(
+    global_gain: u8,
+    groups: impl IntoIterator<Item = Group<'a, B>>,
+) -> Option<u32> {
     let mut bits = 0;
     for_each_field(global_gain, groups, |field| {
         bits += match field {
@@ -169,9 +215,9 @@ pub fn write<'a>(
 /// `global_gain - NOISE_OFFSET - 256` (ISO/IEC 14496-3, clause 4.6.13.3),
 /// until it returns `None`; or returns `None` itself where the first noise
 /// energy lies beyond the reach of its 9 bits.
-fn for_each_field<'a>(
+fn for_each_field<'a, B: SentBands + 'a>(
     global_gain: u8,
-    groups: impl IntoIterator<Item = Group<'a>>,
+    groups: impl IntoIterator<Item = Group<'a, B>>,
     mut f: impl FnMut(Field) -> Option<()>,
 ) -> Option<()> {
     let mut last = global_gain;
@@ -179,7 +225,7 @@ fn for_each_field<'a>(
     let mut last_noise: Option<i32> = None;
     for group in groups {
         let sections = group.sections;
-        for (sfb, value) in sections.bands_with_values() {
+        for (sfb, value) in sections.values() {
             let field = match value {
                 BandValue::Position => {
                     let position = i32::from(group.positions[sfb]);
@@ -203,7 +249,7 @@ fn for_each_field<'a>(
                     last_noise = Some(energy);
                     field
                 }
-                BandValue::Scalefactor if sections.is_zero_band(sfb) => Field::Difference(0),
+                BandValue::Scalefactor if sections.repeats(sfb) => Field::Difference(0),
                 BandValue::Scalefactor => {
                     let difference = i32::from(group.scalefactors[sfb]) - i32::from(last);
                     last = group.scalefactors[sfb];

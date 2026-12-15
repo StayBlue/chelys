@@ -9,7 +9,7 @@ use chelys_core::__private::bitstream::BitWriter;
 
 use super::codebooks::{CLASSES, Codebook, class};
 use super::scalefactors;
-use super::spectrum::{self, UNCODABLE};
+use super::spectrum::{self, BookBits};
 use crate::scalefactor_bands::{GroupBands, MAX_BANDS, Transform};
 
 /// A section: the scalefactor bands `start..end` of its window group, and
@@ -260,9 +260,9 @@ impl Sections {
         match self.zero_tail() {
             _ if max_sfb == own => 0,
             Some(start) => {
-                section_bits(transform, max_sfb - start) - section_bits(transform, own - start)
+                section_bits(transform)[max_sfb - start] - section_bits(transform)[own - start]
             }
-            None => section_bits(transform, max_sfb - own),
+            None => section_bits(transform)[max_sfb - own],
         }
     }
 
@@ -298,7 +298,7 @@ impl Sections {
     /// The bits [`write_section_data`](Self::write_section_data) writes.
     pub fn section_data_bits(&self) -> u32 {
         (self.iter())
-            .map(|section| section_bits(self.bands.transform(), section.end - section.start))
+            .map(|section| section_bits(self.bands.transform())[section.end - section.start])
             .sum()
     }
 
@@ -312,12 +312,16 @@ impl Sections {
     /// the bands of zeros in sections with a spectrum codebook send (see
     /// [`Counted::choose`]).
     pub fn coding_bits(&self) -> u32 {
+        self.section_data_bits() + self.spectral_data_bits() + self.repeated_bits()
+    }
+
+    /// The bits of the scalefactors that the bands of zeros in sections with
+    /// a spectrum codebook send.
+    fn repeated_bits(&self) -> u32 {
         let repeated = (self.bands_with_scalefactors())
             .filter(|&sfb| self.is_zero_band(sfb))
             .count() as u32;
-        self.section_data_bits()
-            + self.spectral_data_bits()
-            + repeated * scalefactors::REPEATED_BITS
+        repeated * scalefactors::REPEATED_BITS
     }
 
     /// Writes the group's part of `section_data()` (Table 17): for each
@@ -368,7 +372,7 @@ impl Sections {
 }
 
 /// `max_sfb` for a window group whose bands' lines have the largest
-/// magnitudes `largest` (as for [`Counted::count_with`]): the bands
+/// magnitudes `largest` (as for [`Counted::classify`]): the bands
 /// up to the highest with a line that is not zero, so that no section has
 /// to code the bands of zeros above it. Over the groups of an
 /// EIGHT_SHORT_SEQUENCE, `max_sfb` is the largest of theirs.
@@ -411,16 +415,13 @@ pub fn max_sfb(lines: &[i32], bands: GroupBands) -> usize {
 pub struct Counted {
     bands: GroupBands,
     max_sfb: usize,
-    /// The highest class of a band, the highest whose codebooks are
-    /// counted.
-    top: usize,
-    /// `bits_below[b][cb]`: the bits of bands `0..b` in codebook `cb`, or
-    /// [`UNCODABLE`] where it is not counted.
-    bits_below: [[u32; 12]; MAX_BANDS + 1],
-    /// The bands of zeros in bands `0..b`.
-    zero_bands_below: [u8; MAX_BANDS + 1],
+    /// `bits_below[b][cb]`: the bits of those of bands `0..b` that codebook
+    /// `cb` codes, in a section with it: those of their lines, and for each
+    /// band of zeros, in a codebook that sends its scalefactor,
+    /// [`scalefactors::REPEATED_BITS`].
+    bits_below: [BookBits; MAX_BANDS + 1],
     /// The class of each band: the first of [`CLASSES`] that codes it.
-    classes: [usize; MAX_BANDS],
+    classes: [u8; MAX_BANDS],
     least_bits: u32,
 }
 
@@ -431,9 +432,7 @@ impl Counted {
         Self {
             bands,
             max_sfb: 0,
-            top: 0,
             bits_below: [[0; 12]; MAX_BANDS + 1],
-            zero_bands_below: [0; MAX_BANDS + 1],
             classes: [0; MAX_BANDS],
             least_bits: 0,
         }
@@ -469,98 +468,124 @@ impl Counted {
                 .max()
                 .unwrap_or(0);
         }
-        let band_bits =
-            |_, class, top, lines: &[i32]| spectrum::bits_by_codebook(lines, class, top);
-        self.count_with(lines, bands, max_sfb, pseudo, &largest, u32::MAX, band_bits)
+        self.classify(bands, max_sfb, pseudo, &largest)
+            && self.count_classified(lines, u32::MAX, |_, class, lines| {
+                let bits = spectrum::bits_by_codebook(lines, class);
+                (bits, spectrum::least(&bits, class))
+            })
     }
 
-    /// [`count`](Self::count), given the largest magnitude of each band's
-    /// lines in `largest`, and each band's bits in each codebook, and the
-    /// least of them, by `band_bits(sfb, class, top, lines)`, as
-    /// `spectrum::bits_by_codebook` gives them; but giving `false` too
-    /// once the [`least_bits`](Self::least_bits) of the bands counted
-    /// exceed `budget`, without counting the rest.
-    #[allow(clippy::too_many_arguments)]
-    pub fn count_with(
+    /// Takes the bands of a window group, `max_sfb` of them, those of
+    /// `pseudo` coded with a pseudo codebook, and the class of each from the
+    /// largest magnitude of its lines in `largest`, for
+    /// [`count_classified`](Self::count_classified): whether a codebook
+    /// codes each.
+    pub fn classify(
         &mut self,
-        lines: &[i32],
         bands: GroupBands,
         max_sfb: usize,
         pseudo: PseudoBands,
         largest: &[u32],
-        budget: u32,
-        mut band_bits: impl FnMut(usize, usize, usize, &[i32]) -> ([u32; 12], u32),
     ) -> bool {
-        assert_eq!(lines.len(), bands.lines(), "a group's lines fill its bands");
         assert!(
             max_sfb <= bands.num_swb(),
             "max_sfb {max_sfb} exceeds num_swb {}",
             bands.num_swb()
         );
-        debug_assert!(
-            lines[bands.offset(max_sfb)..].iter().all(|&line| line == 0),
-            "lines above max_sfb are not sent"
-        );
         assert!(
             pseudo.end() <= max_sfb,
             "pseudo codebook bands above max_sfb"
         );
-        (self.bands, self.max_sfb, self.least_bits) = (bands, max_sfb, 0);
+        (self.bands, self.max_sfb) = (bands, max_sfb);
         for (sfb, class) in self.classes[..max_sfb].iter_mut().enumerate() {
-            let largest = largest[sfb];
-            debug_assert_eq!(
-                Some(largest),
-                (lines[bands.offset(sfb)..bands.offset(sfb + 1)].iter())
-                    .map(|line| line.unsigned_abs())
-                    .max(),
-                "the largest magnitude of band {sfb}"
-            );
             *class = match pseudo.codebook(sfb) {
                 Some(codebook) => {
-                    debug_assert!(largest == 0, "lines in a band of a pseudo codebook");
+                    debug_assert!(largest[sfb] == 0, "lines in a band of a pseudo codebook");
                     pseudo_class(codebook)
                 }
-                None => match self::class(largest) {
-                    Some(class) => class,
+                None => match self::class(largest[sfb]) {
+                    Some(class) => class as u8,
                     None => return false,
                 },
             };
         }
-        // A merged section takes the higher class of the two, so no section
-        // takes a class above the group's highest.
-        self.top = (self.classes[..max_sfb].iter().copied())
-            .filter(|&class| class < CLASSES.len())
-            .max()
-            .unwrap_or(0);
-        if max_sfb > 0 {
+        true
+    }
+
+    /// Counts the lines of the bands [classified](Self::classify) last, as
+    /// [`count`](Self::count) does, given each band's bits in each codebook
+    /// and the least of them by `band_bits(sfb, class, lines)`, as
+    /// `spectrum::bits_by_codebook` and `spectrum::least` give them; or
+    /// gives `false`, without counting the rest, once the
+    /// [`least_bits`](Self::least_bits) of the bands counted exceed
+    /// `budget`.
+    pub fn count_classified(
+        &mut self,
+        lines: &[i32],
+        budget: u32,
+        mut band_bits: impl FnMut(usize, usize, &[i32]) -> (BookBits, u32),
+    ) -> bool {
+        let (bands, max_sfb) = (self.bands, self.max_sfb);
+        assert_eq!(lines.len(), bands.lines(), "a group's lines fill its bands");
+        debug_assert!(
+            lines[bands.offset(max_sfb)..].iter().all(|&line| line == 0),
+            "lines above max_sfb are not sent"
+        );
+        self.least_bits = if max_sfb > 0 {
             // At least one section, of all the bands.
-            self.least_bits = section_bits(bands.transform(), max_sfb);
-        }
-        // The first row of `bits_below` and of `zero_bands_below`, of no
-        // bands, is never written, and stays 0.
+            section_bits(bands.transform())[max_sfb]
+        } else {
+            0
+        };
+        // The first row of `bits_below`, of no bands, is never written, and
+        // stays 0.
         for sfb in 0..max_sfb {
-            let class = self.classes[sfb];
-            let lines = &lines[bands.offset(sfb)..bands.offset(sfb + 1)];
-            let bits = if class < CLASSES.len() {
-                let (bits, least) = band_bits(sfb, class, self.top, lines);
+            let class = usize::from(self.classes[sfb]);
+            // No spectrum codebook codes a band of a pseudo codebook.
+            let mut bits = [0; 12];
+            if class < CLASSES.len() {
+                let lines = &lines[bands.offset(sfb)..bands.offset(sfb + 1)];
+                debug_assert_eq!(
+                    (lines.iter().map(|line| line.unsigned_abs()).max()).and_then(self::class),
+                    Some(class),
+                    "the class of band {sfb}"
+                );
+                let least;
+                (bits, least) = band_bits(sfb, class, lines);
                 self.least_bits += least;
                 if self.least_bits > budget {
                     return false;
                 }
-                bits
-            } else {
-                // No spectrum codebook codes a band of a pseudo codebook.
-                [UNCODABLE; 12]
-            };
+                if class == 0 {
+                    for bits in &mut bits[1..] {
+                        *bits += scalefactors::REPEATED_BITS as u16;
+                    }
+                }
+            }
             let [below, row] = &mut self.bits_below[sfb..sfb + 2] else {
                 unreachable!("two rows")
             };
             for ((row, below), bits) in row.iter_mut().zip(&*below).zip(bits) {
                 *row = below + bits;
             }
-            self.zero_bands_below[sfb + 1] = self.zero_bands_below[sfb] + u8::from(class == 0);
         }
         true
+    }
+
+    /// What `scale_factor_data()` sends for the bands that send something
+    /// whatever sections they are in, in order: all but those of zeros.
+    pub fn bands_with_values(&self) -> impl Iterator<Item = (usize, BandValue)> + '_ {
+        let values = self.classes[..self.max_sfb].iter().enumerate();
+        values
+            .filter(|&(_, &class)| class != 0)
+            .map(|(sfb, &class)| {
+                let value = match pseudo_codebook(class) {
+                    None => BandValue::Scalefactor,
+                    Some(codebook) if codebook.is_noise() => BandValue::NoiseEnergy,
+                    Some(_) => BandValue::Position,
+                };
+                (sfb, value)
+            })
     }
 
     /// The fewest bits that the `section_data()` and `spectral_data()` of
@@ -574,9 +599,7 @@ impl Counted {
 
     /// Counts band `sfb` again for its lines `lines`, which hold the same
     /// lines of zero as those counted, and no larger magnitudes: those of
-    /// a long window that [spectrum clipping](super::clipping) clips. The
-    /// band is counted in the codebooks up to those of the highest class of
-    /// the lines counted before, as any section that merges it can take.
+    /// a long window that [spectrum clipping](super::clipping) clips.
     ///
     /// # Panics
     ///
@@ -588,24 +611,25 @@ impl Counted {
         assert_eq!(lines.len(), self.bands.band(sfb).len(), "the band's lines");
         let largest = lines.iter().map(|line| line.unsigned_abs()).max();
         let class = class(largest.expect("a band holds lines")).expect("a codable line");
+        let before = usize::from(self.classes[sfb]);
         assert!(
-            (class == 0) == (self.classes[sfb] == 0) && class <= self.classes[sfb],
+            (class == 0) == (before == 0) && class <= before,
             "lines of the band's zeros and magnitudes"
         );
         if class == 0 {
             return;
         }
-        let (new, _) = spectrum::bits_by_codebook(lines, class, self.top);
-        let old: [u32; 12] =
+        let new = spectrum::bits_by_codebook(lines, class);
+        let old: BookBits =
             std::array::from_fn(|cb| self.bits_below[sfb + 1][cb] - self.bits_below[sfb][cb]);
         for below in &mut self.bits_below[sfb + 1..=self.max_sfb] {
             for (bits, (new, old)) in below.iter_mut().zip(new.iter().zip(&old)) {
                 *bits = *bits - old + new;
             }
         }
-        let least = |bits: &[u32; 12]| *bits.iter().min().expect("a codebook");
-        self.least_bits = self.least_bits - least(&old) + least(&new);
-        self.classes[sfb] = class;
+        self.least_bits =
+            self.least_bits - spectrum::least(&old, before) + spectrum::least(&new, class);
+        self.classes[sfb] = class as u8;
     }
 
     /// Divides the bands into sections and chooses their codebooks, by the
@@ -636,195 +660,243 @@ impl Counted {
     /// Spec gap: clause C.8.3 does not say which merge comes first where
     /// two save the same bits; the lower in frequency is taken.
     pub fn choose(&self) -> Sections {
-        let max_sfb = self.max_sfb;
-        // The sections, each at the index of its first band: one for each
-        // band to start with. `next[s]` is the first band of the section
-        // after the one at `s`, or `max_sfb`, and `prev[s]` that of the one
-        // before; `merged[s]` is the section at `s` merged with the next,
-        // and `saved[s]` the bits that merging them saves, 0 for the last
-        // section and for bands that start none. Kept in place, rather than
-        // moved down as sections merge, they lie in the order of their
-        // first bands all the same.
-        let mut sections = [Candidate::default(); MAX_BANDS];
-        let mut merged = [Candidate::default(); MAX_BANDS];
-        let mut saved = [0; MAX_BANDS];
-        let mut next = [0u8; MAX_BANDS];
-        let mut prev = [0u8; MAX_BANDS];
-        for (sfb, section) in sections[..max_sfb].iter_mut().enumerate() {
-            *section = self.section(sfb, sfb + 1, self.classes[sfb]);
-            next[sfb] = (sfb + 1) as u8;
-            prev[sfb] = sfb.saturating_sub(1) as u8;
-        }
-        let saving = |a: Candidate, b: Candidate, merged: Candidate| {
-            (a.bits + b.bits).saturating_sub(merged.bits)
-        };
-        for i in 0..max_sfb.saturating_sub(1) {
-            merged[i] = self.merge(sections[i], sections[i + 1]);
-            saved[i] = saving(sections[i], sections[i + 1], merged[i]);
-        }
-        let mut section_count = max_sfb;
-        loop {
-            // The first merge of those that save the most, if any saves.
-            let pairs = &saved[..max_sfb];
-            let most = pairs.iter().copied().max().unwrap_or(0);
-            if most == 0 {
-                break;
-            }
-            let i = pairs
-                .iter()
-                .position(|&saved| saved == most)
-                .expect("the most");
-            let j = usize::from(next[i]);
-            sections[i] = merged[i];
-            saved[j] = 0;
-            next[i] = next[j];
-            section_count -= 1;
-            if i > 0 {
-                let p = usize::from(prev[i]);
-                merged[p] = self.merge(sections[p], sections[i]);
-                saved[p] = saving(sections[p], sections[i], merged[p]);
-            }
-            let k = usize::from(next[i]);
-            if k < max_sfb {
-                prev[k] = i as u8;
-                merged[i] = self.merge(sections[i], sections[k]);
-                saved[i] = saving(sections[i], sections[k], merged[i]);
-            } else {
-                saved[i] = 0;
-            }
-        }
-
+        let mut merging = Merging::new(self);
+        merging.merge(0);
         let mut chosen = Sections {
             bands: self.bands,
-            section_count,
+            section_count: 0,
             codebooks: [Codebook::ZERO; MAX_BANDS],
             ends: [0; MAX_BANDS],
             zero_bands: 0,
             spectral_bits: 0,
         };
-        let mut s = 0;
-        for i in 0..section_count {
-            let section = sections[s];
-            chosen.codebooks[i] = section.codebook;
-            chosen.ends[i] = section.end;
-            if !section.codebook.is_pseudo() {
-                let (start, end) = (usize::from(section.start), usize::from(section.end));
-                chosen.spectral_bits += self.spectral_bits(start, end, section.codebook);
-            }
-            s = usize::from(next[s]);
+        let mut start = 0;
+        while start < self.max_sfb {
+            let MergedSection { class, end, .. } = merging.sections[start];
+            let (codebook, bits) = self.codebook(start, usize::from(end), class);
+            chosen.codebooks[chosen.section_count] = codebook;
+            chosen.ends[chosen.section_count] = end;
+            chosen.section_count += 1;
+            chosen.spectral_bits += bits;
+            start = usize::from(end);
         }
-        for sfb in 0..max_sfb {
-            if self.classes[sfb] == 0 {
-                chosen.zero_bands |= 1 << sfb;
-            }
+        for (sfb, &class) in self.classes[..self.max_sfb].iter().enumerate() {
+            chosen.zero_bands |= u64::from(class == 0) << sfb;
         }
+        chosen.spectral_bits -= chosen.repeated_bits();
         chosen
     }
 
-    /// The bits of the lines of bands `start..end` in `codebook`.
-    fn spectral_bits(&self, start: usize, end: usize, codebook: Codebook) -> u32 {
-        let codebook = usize::from(codebook.number());
-        let bits = self.bits_below[end][codebook] - self.bits_below[start][codebook];
-        debug_assert!(
-            bits < UNCODABLE,
-            "codebook {codebook} is not counted for bands {start}..{end}"
-        );
-        bits
+    /// The [`coding_bits`](Sections::coding_bits) of the sections that
+    /// [`choose`](Self::choose) chooses; or, where those are at most
+    /// `enough`, any bits from them to `enough`, found without choosing
+    /// them all the way, as each merge only saves bits.
+    pub fn coding_bits(&self, enough: u32) -> u32 {
+        let mut merging = Merging::new(self);
+        merging.merge(enough);
+        merging.bits
     }
 
-    /// The section of bands `start..end` with the codebook of `class` that
-    /// costs the fewest bits, the lower on a tie: those of its
-    /// `section_data()` and `spectral_data()`, and of the scalefactors of
-    /// its bands of zeros if the codebook sends them; for the class of a
-    /// pseudo codebook, with that codebook, which sends no lines (the
-    /// positions and noise energies its bands send are counted with the
-    /// scalefactors).
-    fn section(&self, start: usize, end: usize, class: usize) -> Candidate {
-        let header = section_bits(self.bands.transform(), end - start);
-        let candidate = |codebook, bits| Candidate {
-            start: start as u8,
-            end: end as u8,
-            class: class as u8,
-            codebook,
-            bits,
-        };
-        if let Some(codebook) = class.checked_sub(CLASSES.len()).map(pseudo_codebook) {
-            return candidate(codebook, header);
+    /// The codebook of `class` that codes bands `start..end` in the fewest
+    /// bits, the lower on a tie, and those bits, as `bits_below` counts
+    /// them; for the class of a pseudo codebook, that codebook, which sends
+    /// no lines.
+    fn codebook(&self, start: usize, end: usize, class: u8) -> (Codebook, u32) {
+        if let Some(codebook) = pseudo_codebook(class) {
+            return (codebook, 0);
         }
-        // The codebooks of a class differ only in their spectral bits.
-        let shared = header + self.repeated_bits(start, end, class);
-        match *CLASSES[class] {
-            [a] => candidate(a, shared + self.spectral_bits(start, end, a)),
-            [a, b] => {
-                let (a_bits, b_bits) = (
-                    self.spectral_bits(start, end, a),
-                    self.spectral_bits(start, end, b),
-                );
-                if b_bits < a_bits {
-                    candidate(b, shared + b_bits)
-                } else {
-                    candidate(a, shared + a_bits)
-                }
-            }
-            _ => unreachable!("a class of one codebook or two"),
-        }
-    }
-
-    /// Sections `a` and `b`, neighbours, merged into one. Bands of a pseudo
-    /// codebook merge only with bands of the same codebook: any other merge
-    /// costs more than any coding.
-    fn merge(&self, a: Candidate, b: Candidate) -> Candidate {
-        debug_assert_eq!(a.end, b.start);
-        let pseudo = |class: u8| usize::from(class) >= CLASSES.len();
-        if (pseudo(a.class) || pseudo(b.class)) && a.class != b.class {
-            return Candidate {
-                start: a.start,
-                end: b.end,
-                class: a.class.max(b.class),
-                codebook: a.codebook,
-                bits: UNCODABLE,
-            };
-        }
-        let class = usize::from(a.class.max(b.class));
-        self.section(usize::from(a.start), usize::from(b.end), class)
-    }
-
-    /// The bits of the scalefactors of the bands of zeros among bands
-    /// `start..end`, in a section with a codebook of `class`, one of
-    /// [`CLASSES`], if it sends them: the codebooks of every class but that
-    /// of `ZERO_HCB` are spectrum codebooks, which do.
-    fn repeated_bits(&self, start: usize, end: usize, class: usize) -> u32 {
-        debug_assert_eq!(class > 0, CLASSES[class][0].sends_scalefactor());
-        if class > 0 {
-            let zero_bands = self.zero_bands_below[end] - self.zero_bands_below[start];
-            u32::from(zero_bands) * scalefactors::REPEATED_BITS
-        } else {
-            0
-        }
+        (CLASSES[usize::from(class)].iter())
+            .map(|&codebook| {
+                let cb = codebook.index();
+                let bits = self.bits_below[end][cb] - self.bits_below[start][cb];
+                (codebook, u32::from(bits))
+            })
+            .min_by_key(|&(_, bits)| bits)
+            .expect("a class of one codebook or two")
     }
 }
 
-/// A section as the merge sees it: its bands, the class of its codebook
-/// and the codebook, and its bits in all.
-#[derive(Clone, Copy, Debug)]
-struct Candidate {
-    start: u8,
-    end: u8,
-    class: u8,
-    codebook: Codebook,
+/// The bits of bands of `class` in the codebook of it that takes the
+/// fewest, given the rows of [`Counted::bits_below`] they start and end at.
+/// None for the class of a pseudo codebook: the positions and noise energies
+/// its bands send are counted with the scalefactors.
+fn bits_between(below: &BookBits, to: &BookBits, class: u8) -> u32 {
+    let Some(&[a, b]) = CLASS_BOOKS.get(usize::from(class)) else {
+        return 0;
+    };
+    u32::from((to[a] - below[a]).min(to[b] - below[b]))
+}
+
+/// The numbers of the codebooks of each of [`CLASSES`], of one codebook
+/// twice.
+const CLASS_BOOKS: [[usize; 2]; CLASSES.len()] = {
+    let mut books = [[0; 2]; CLASSES.len()];
+    let mut class = 0;
+    while class < books.len() {
+        let of = CLASSES[class];
+        books[class] = [of[0].index(), of[of.len() - 1].index()];
+        class += 1;
+    }
+    books
+};
+
+/// The greedy merge of [`Counted::choose`] under way.
+struct Merging<'a> {
+    counted: &'a Counted,
+    /// The bits of a section in `section_data()`, by its bands.
+    section_bits: &'static [u32; MAX_BANDS + 1],
+    /// The sections, each at the index of its first band: one for each band
+    /// to start with. Kept in place, rather than moved down as sections
+    /// merge, they lie in the order of their first bands all the same.
+    sections: [MergedSection; MAX_BANDS],
+    /// What merging the section at each index with the next saves, as
+    /// [`priority`] gives it: 0 where it saves nothing, for the last section
+    /// and for bands that start none.
+    priorities: [f32; PRIORITIES],
+    /// The bits of the sections in all: of their `section_data()`, and of
+    /// their bands as [`Counted::bits_below`] counts them.
     bits: u32,
 }
 
-impl Default for Candidate {
-    fn default() -> Self {
-        Self {
-            start: 0,
-            end: 0,
-            class: 0,
-            codebook: Codebook::ZERO,
+/// A section as the merge sees it: the band it ends before, the first band
+/// of the section before it, the class of its codebook, and its bits.
+#[derive(Clone, Copy, Default)]
+struct MergedSection {
+    end: u8,
+    before: u8,
+    class: u8,
+    bits: u32,
+}
+
+/// [`MAX_BANDS`], filled up so that the most of the priorities is taken of
+/// whole vectors of them.
+const PRIORITIES: usize = MAX_BANDS.next_multiple_of(8);
+
+/// The place of a merge among all that could be made, from the bits it
+/// saves and the first band of the two sections: the greatest for the one
+/// to make first, that saves the most, and of those that save as many the
+/// lowest; or 0 for one that saves none.
+///
+/// An integer below 2^22, as sections take less than 2^16 bits, held as an
+/// `f32`, of which a baseline x86-64 processor takes the greater of four
+/// pairs in one instruction, and of 32-bit integers in several.
+fn priority(saved: u32, start: usize) -> f32 {
+    if saved == 0 {
+        0.0
+    } else {
+        ((saved << 6) | (63 - start as u32)) as f32
+    }
+}
+
+impl<'a> Merging<'a> {
+    fn new(counted: &'a Counted) -> Self {
+        let max_sfb = counted.max_sfb;
+        let mut merging = Self {
+            counted,
+            section_bits: section_bits(counted.bands.transform()),
+            sections: [MergedSection::default(); MAX_BANDS],
+            priorities: [0.0; PRIORITIES],
             bits: 0,
+        };
+        let classes = &counted.classes[..max_sfb];
+        if max_sfb > 0 && classes.iter().all(|&class| class == 0) {
+            // Bands of zeros alone end as one section, as merging any two
+            // saves a `sect_cb`.
+            merging.bits = merging.section_bits[max_sfb];
+            merging.sections[0].end = max_sfb as u8;
+            return merging;
+        }
+        let rows = &counted.bits_below[..=max_sfb];
+        let sections = merging.sections.iter_mut().zip(rows.windows(2));
+        for (sfb, ((section, rows), &class)) in sections.zip(classes).enumerate() {
+            *section = MergedSection {
+                end: (sfb + 1) as u8,
+                before: sfb.saturating_sub(1) as u8,
+                class,
+                bits: merging.section_bits[1] + bits_between(&rows[0], &rows[1], class),
+            };
+            merging.bits += section.bits;
+        }
+        let pairs = merging.sections[..max_sfb].windows(2).zip(rows.windows(3));
+        for (sfb, (priority, (pair, rows))) in merging.priorities.iter_mut().zip(pairs).enumerate()
+        {
+            let merged = |class| merging.section_bits[2] + bits_between(&rows[0], &rows[2], class);
+            *priority = self::priority(saved(pair[0], pair[1], merged), sfb);
+        }
+        merging
+    }
+
+    /// Makes the merge that saves the most bits, the lowest of those that
+    /// save as many, again and again, until none saves any or the sections
+    /// take no more than `enough` bits.
+    fn merge(&mut self, enough: u32) {
+        let max_sfb = self.counted.max_sfb;
+        while self.bits > enough {
+            let most = most(&self.priorities[..max_sfb.next_multiple_of(8)]);
+            if most == 0 {
+                break;
+            }
+            let (saved, start) = (most >> 6, 63 - (most & 63) as usize);
+            let section = self.sections[start];
+            let next = self.sections[usize::from(section.end)];
+            self.bits -= saved;
+            self.priorities[usize::from(section.end)] = 0.0;
+            let merged = MergedSection {
+                end: next.end,
+                before: section.before,
+                class: section.class.max(next.class),
+                bits: section.bits + next.bits - saved,
+            };
+            self.sections[start] = merged;
+            let end = usize::from(merged.end);
+            self.priorities[start] = if end < max_sfb {
+                self.sections[end].before = start as u8;
+                self.priority(start, merged, self.sections[end])
+            } else {
+                0.0
+            };
+            if start > 0 {
+                let before = usize::from(section.before);
+                self.priorities[before] = self.priority(before, self.sections[before], merged);
+            }
         }
     }
+
+    /// The [`priority`] of merging section `a`, which starts at band
+    /// `start`, with `b`, the next.
+    fn priority(&self, start: usize, a: MergedSection, b: MergedSection) -> f32 {
+        let end = usize::from(b.end);
+        let rows = &self.counted.bits_below;
+        let merged =
+            |class| self.section_bits[end - start] + bits_between(&rows[start], &rows[end], class);
+        priority(saved(a, b, merged), start)
+    }
+}
+
+/// The bits that merging sections `a` and `b`, neighbours, saves, with the
+/// higher class of the two, given the bits of the section merged with a
+/// class; 0 where it saves none. Bands of a pseudo codebook merge only with
+/// bands of the same codebook.
+fn saved(a: MergedSection, b: MergedSection, merged: impl Fn(u8) -> u32) -> u32 {
+    let class = a.class.max(b.class);
+    if usize::from(class) >= CLASSES.len() && a.class != b.class {
+        return 0;
+    }
+    (a.bits + b.bits).saturating_sub(merged(class))
+}
+
+/// The most of `priorities`, whole vectors of 8.
+fn most(priorities: &[f32]) -> u32 {
+    let greater = |a: f32, b: f32| if a > b { a } else { b };
+    let mut most = [0.0; 8];
+    for priorities in priorities.chunks_exact(8) {
+        for (most, &priority) in most.iter_mut().zip(priorities) {
+            *most = greater(*most, priority);
+        }
+    }
+    let [a, b, c, d, e, f, g, h] = most;
+    let four = [greater(a, e), greater(b, f), greater(c, g), greater(d, h)];
+    greater(greater(four[0], four[1]), greater(four[2], four[3])) as u32
 }
 
 /// The pseudo codebooks, each with the class [`Counted`] gives its bands:
@@ -836,17 +908,17 @@ const PSEUDO_CODEBOOKS: [Codebook; 3] = [
 ];
 
 /// The class [`Counted`] gives a band of `codebook`, a pseudo codebook.
-fn pseudo_class(codebook: Codebook) -> usize {
+fn pseudo_class(codebook: Codebook) -> u8 {
     let place = (PSEUDO_CODEBOOKS.iter())
         .position(|&pseudo| pseudo == codebook)
         .expect("a pseudo codebook");
-    CLASSES.len() + place
+    (CLASSES.len() + place) as u8
 }
 
-/// The pseudo codebook of the class `pseudo_class` gives, less
-/// [`CLASSES`]`.len()`.
-fn pseudo_codebook(class: usize) -> Codebook {
-    PSEUDO_CODEBOOKS[class]
+/// The pseudo codebook whose class is `class`, or `None` for one of
+/// [`CLASSES`].
+fn pseudo_codebook(class: u8) -> Option<Codebook> {
+    (usize::from(class).checked_sub(CLASSES.len())).map(|place| PSEUDO_CODEBOOKS[place])
 }
 
 /// `sect_len_incr`'s bits and `sect_esc_val` (Table 17).
@@ -857,10 +929,10 @@ const fn sect_len_incr(transform: Transform) -> (u32, usize) {
     }
 }
 
-/// The bits of a section of `len` bands in `section_data()`: `sect_cb`,
-/// and a `sect_len_incr` for each `sect_esc_val` bands and one more; from
-/// a table of every length.
-fn section_bits(transform: Transform, len: usize) -> u32 {
+/// The bits of a section in `section_data()`, by its length in bands:
+/// `sect_cb`, and a `sect_len_incr` for each `sect_esc_val` bands and one
+/// more.
+fn section_bits(transform: Transform) -> &'static [u32; MAX_BANDS + 1] {
     /// The bits of each length of section, for `sect_len_incr`'s `bits` and
     /// `sect_esc_val` `esc`.
     const fn table(bits: u32, esc: usize) -> [u32; MAX_BANDS + 1] {
@@ -881,8 +953,8 @@ fn section_bits(transform: Transform, len: usize) -> u32 {
         table(bits, esc)
     };
     match transform {
-        Transform::Long => LONG[len],
-        Transform::Short => SHORT[len],
+        Transform::Long => &LONG,
+        Transform::Short => &SHORT,
     }
 }
 
@@ -1109,22 +1181,37 @@ mod tests {
                 let lines = spectrum(&mut noise, bands, max_sfb);
                 let counted = Sections::count(&lines, bands, max_sfb).unwrap();
                 let sections = counted.clone().choose();
-                let candidates: Vec<_> = (sections.iter())
-                    .map(|s| {
-                        let class = (s.start..s.end).map(|b| counted.classes[b]).max().unwrap();
-                        let candidate = counted.section(s.start, s.end, class);
-                        assert_eq!(candidate.codebook, s.codebook);
-                        candidate
+                let bits_of = |start: usize, end: usize, class| {
+                    let rows = &counted.bits_below;
+                    section_bits(bands.transform())[end - start]
+                        + bits_between(&rows[start], &rows[end], class)
+                };
+                let class = |s: Section| (s.start..s.end).map(|b| counted.classes[b]).max();
+                let classes: Vec<_> = (sections.iter())
+                    .map(|s| class(s).expect("a band"))
+                    .collect();
+                let bits: Vec<_> = (sections.iter().zip(&classes))
+                    .map(|(s, &class)| {
+                        assert_eq!(counted.codebook(s.start, s.end, class).0, s.codebook);
+                        bits_of(s.start, s.end, class)
                     })
                     .collect();
-                for pair in candidates.windows(2) {
-                    let merged = counted.merge(pair[0], pair[1]);
-                    assert!(merged.bits >= pair[0].bits + pair[1].bits);
+                let pairs = sections.iter().zip(sections.iter().skip(1));
+                for (i, (a, b)) in pairs.enumerate() {
+                    let class = classes[i].max(classes[i + 1]);
+                    let merged = bits_of(a.start, b.end, class);
+                    assert!(merged >= bits[i] + bits[i + 1]);
                 }
-                let total: u32 = candidates.iter().map(|c| c.bits).sum();
+                let total: u32 = bits.iter().sum();
+                assert_eq!(total, sections.coding_bits());
+                assert_eq!(total, counted.coding_bits(0));
                 let unmerged: u32 = (0..max_sfb)
-                    .map(|b| counted.section(b, b + 1, counted.classes[b]).bits)
+                    .map(|b| bits_of(b, b + 1, counted.classes[b]))
                     .sum();
+                for enough in [total, total + 20, unmerged, u32::MAX] {
+                    assert!((total..=enough).contains(&counted.coding_bits(enough)));
+                }
+                assert!(counted.coding_bits(total - 1) == total);
                 assert!(total <= unmerged);
                 let scalefactors = (sections.bands_with_scalefactors())
                     .filter(|&b| sections.is_zero_band(b))

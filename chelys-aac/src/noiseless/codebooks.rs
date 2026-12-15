@@ -58,16 +58,15 @@ impl Codebook {
         self.0
     }
 
+    /// [`number`](Self::number), as the index of a table of codebooks.
+    pub(super) const fn index(self) -> usize {
+        self.0 as usize
+    }
+
     /// Whether the bands of a section with this codebook send a scalefactor
     /// (Table 18): those of a spectrum codebook.
     pub fn sends_scalefactor(self) -> bool {
         self.spectrum().is_some()
-    }
-
-    /// Whether this is a codebook that codes no lines, but something in
-    /// their place: an intensity codebook or `NOISE_HCB`.
-    pub fn is_pseudo(self) -> bool {
-        self.is_intensity() || self.is_noise()
     }
 
     /// Whether this is `NOISE_HCB`, whose bands send a noise energy in
@@ -205,6 +204,7 @@ impl SpectrumCodebook {
 
     /// The bits of the codeword with index `index` and of the sign bits
     /// that follow it, short of any escape sequences.
+    #[cfg(test)]
     pub(super) fn tuple_bits(&self, index: usize) -> u32 {
         u32::from(self.tuple_bits[index])
     }
@@ -336,31 +336,70 @@ const CODEBOOKS: [SpectrumCodebook; 11] = [
     spectrum_codebook!(11, true, 2, 16, SPECTRUM_11),
 ];
 
-/// The bits of each codeword index of the two codebooks of a class of
-/// [`CLASSES`] that has two, `first` and the one after it, with their sign
-/// bits (see [`SpectrumCodebook::tuple_bits`]): the first's in the low 16
-/// bits and the second's in the high 16, so that one sum over a band's
-/// tuples counts both. No band's sum reaches 2^16: a band has at most 1024
-/// lines, and a codeword of at most 16 bits (Table 20) with its sign bits
-/// takes at most 9 bits a line.
-const fn paired_bits<const N: usize>(first: usize) -> [u32; N] {
-    let (a, b) = (CODEBOOKS[first].tuple_bits, CODEBOOKS[first + 1].tuple_bits);
-    assert!(a.len() == N && b.len() == N, "two codebooks of N codewords");
-    let mut bits = [0; N];
-    let mut index = 0;
-    while index < N {
-        bits[index] = a[index] as u32 | ((b[index] as u32) << 16);
-        index += 1;
+/// The bits of a tuple of lines in each of the codebooks 1 to 4, for
+/// quadruples, or 5 to 11, for pairs, in order.
+pub(super) type TupleBits<const BOOKS: usize> = [u16; BOOKS];
+
+/// The bits of each quadruple of lines of up to [`QUADRUPLE_REACH`] in the
+/// codebooks 1 to 4, and of each pair of up to [`PAIR_REACH`], the
+/// `ESC_FLAG` that stands for every larger magnitude, in the codebooks 5 to
+/// 11, with their sign bits (see [`SpectrumCodebook::tuple_bits`]), so that
+/// one sum over a band's tuples counts it in all of them: by the tuple's
+/// digits, each line plus the reach, in base `2 * reach + 1`; 0 in a
+/// codebook that does not code the tuple.
+const fn bits_by_tuple<const N: usize, const BOOKS: usize>(
+    first: usize,
+    dimension: usize,
+    reach: usize,
+) -> [TupleBits<BOOKS>; N] {
+    let base = 2 * reach + 1;
+    assert!(N == base.pow(dimension as u32), "an entry for each tuple");
+    let mut table = [[0; BOOKS]; N];
+    let mut tuple = 0;
+    while tuple < N {
+        let mut i = 0;
+        while i < BOOKS {
+            let book = &CODEBOOKS[first - 1 + i];
+            let lav = book.lav as usize;
+            let modulus = modulus(book.unsigned, book.lav) as usize;
+            // The codeword index, from the last line's digit up.
+            let (mut index, mut place, mut rest, mut line) = (0, 1, tuple, 0);
+            let mut coded = true;
+            while line < dimension {
+                let digit = rest % base;
+                let magnitude = digit.abs_diff(reach);
+                coded = coded && magnitude <= lav;
+                if coded {
+                    index += place
+                        * if book.unsigned {
+                            magnitude
+                        } else {
+                            digit + lav - reach
+                        };
+                }
+                place *= modulus;
+                rest /= base;
+                line += 1;
+            }
+            if coded {
+                table[tuple][i] = book.tuple_bits[index] as u16;
+            }
+            i += 1;
+        }
+        tuple += 1;
     }
-    bits
+    table
 }
 
-/// [`paired_bits`] of the classes 1 to 5 of [`CLASSES`].
-pub(super) static PAIRED_BITS_1: [u32; 81] = paired_bits(0);
-pub(super) static PAIRED_BITS_2: [u32; 81] = paired_bits(2);
-pub(super) static PAIRED_BITS_3: [u32; 81] = paired_bits(4);
-pub(super) static PAIRED_BITS_4: [u32; 64] = paired_bits(6);
-pub(super) static PAIRED_BITS_5: [u32; 169] = paired_bits(8);
+/// The largest magnitude that the codebooks of quadruples code (Table 59).
+pub(super) const QUADRUPLE_REACH: usize = 2;
+/// The largest magnitude that the codebooks of pairs code without escape
+/// sequences: [`ESC_FLAG`].
+pub(super) const PAIR_REACH: usize = ESC_FLAG as usize;
+
+/// See [`bits_by_tuple`].
+pub(super) static QUADRUPLE_BITS: [TupleBits<4>; 625] = bits_by_tuple(1, 4, QUADRUPLE_REACH);
+pub(super) static PAIR_BITS: [TupleBits<7>; 1089] = bits_by_tuple(5, 2, PAIR_REACH);
 
 #[cfg(test)]
 mod tests {
