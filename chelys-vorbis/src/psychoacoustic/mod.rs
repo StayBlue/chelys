@@ -700,27 +700,31 @@ fn quiet(partitions: &[Partition], reference: f64) -> Vec<f64> {
         .collect()
 }
 
-/// The last of `partitions` below [`TOP_BARK`], or the first if none is.
-fn last_below_top(partitions: &[Partition]) -> usize {
-    partitions
-        .iter()
-        .position(|p| p.bval >= TOP_BARK)
-        .unwrap_or(partitions.len())
-        .saturating_sub(1)
+/// The last of `partitions` below [`TOP_BARK`] whose `bval(b)` is above
+/// that of the one before it, or the first if none is. Those after it carry
+/// on its Bark value, or the tables' highest (see
+/// [`partitions`](partitions::partitions)).
+fn last_rising(partitions: &[Partition]) -> usize {
+    (1..partitions.len())
+        .take_while(|&b| partitions[b].bval < TOP_BARK)
+        .filter(|&b| partitions[b].bval > partitions[b - 1].bval)
+        .last()
+        .unwrap_or(0)
 }
 
 /// The width in Bark of partition `b` of `partitions`, as the
-/// [module](self) describes, or `None` for those at [`TOP_BARK`] and above,
-/// whose width the tables do not give.
+/// [module](self) describes, above 0, or `None` for those at [`TOP_BARK`]
+/// and above, whose width the tables do not give. Those that carry on the
+/// Bark value of the [last](last_rising) that rises take its width.
 fn width_bark(partitions: &[Partition], b: usize) -> Option<f64> {
     let bval = |b: usize| partitions[b].bval;
-    let last = last_below_top(partitions);
-    if b > last || last == 0 {
+    let last = last_rising(partitions);
+    if bval(b) >= TOP_BARK || last == 0 {
         return None;
     }
     Some(match b {
         0 => bval(1) - bval(0),
-        _ if b == last => bval(last) - bval(last - 1),
+        _ if b >= last => bval(last) - bval(last - 1),
         _ => (bval(b + 1) - bval(b - 1)) / 2.0,
     })
 }
@@ -735,11 +739,10 @@ fn width_bark(partitions: &[Partition], b: usize) -> Option<f64> {
 /// the share of the treble's weight, from 0 to 1, by which it is raised.
 /// That width is the Hz between the centers of its neighbours for each
 /// Bark between their `bval(b)`, or between its own and its one neighbour's
-/// at either end. The partitions at [`TOP_BARK`] and above, at which the
-/// tables' Bark values stop rising, take that of the last partition below
-/// them.
+/// at either end. The partitions past the [last](last_rising) whose Bark
+/// value rises take its width.
 fn band_weights(partitions: &[Partition], line_hz: f64) -> (Vec<f64>, Vec<f64>) {
-    let last = last_below_top(partitions);
+    let last = last_rising(partitions);
     let center = |b: usize| {
         let lines = &partitions[b].lines;
         (lines.start + lines.end) as f64 / 2.0 * line_hz
@@ -1554,6 +1557,23 @@ mod tests {
             }
         }
         assert!(!analysis.attack());
+    }
+
+    /// At 8903 Hz, the short block's highest line is a partition of its own
+    /// that carries on the Bark value of the one below it.
+    #[test]
+    fn every_partition_has_a_threshold_in_quiet_at_any_rate() {
+        for rate in (1..=200_000).step_by(37).chain([8_903, 22_200, u32::MAX]) {
+            let tables = Tables::new(rate);
+            for tables in [&tables.long, &tables.short] {
+                let above_0 = |&quiet: &f64| quiet.is_finite() && quiet > 0.0;
+                assert!(tables.quiet.iter().all(above_0), "{rate}");
+            }
+        }
+        let click = |t| if t == BLOCK + LINES { 0.5 } else { 0.0 };
+        assert!(analyze(8_903, click, 3).attack());
+        let white = white(4 * BLOCK);
+        assert!(!analyze(8_903, |t| white[t], 3).attack());
     }
 
     /// The allowance scales every line's noise above the least, and the
