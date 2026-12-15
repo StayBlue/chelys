@@ -40,7 +40,24 @@ fn scale(global_gain: u8) -> f64 {
 /// the largest the Huffman tables can code (clause C.1.5.4.4.2).
 #[cfg(any(test, feature = "unstable"))]
 pub fn quantize(xr: &[f64; GRANULE_LINES], global_gain: u8) -> Option<[i32; GRANULE_LINES]> {
-    Lines::new(xr).quantize(global_gain)
+    (Lines::new(xr).quantize(global_gain)).map(|magnitudes| with_signs(&magnitudes, xr))
+}
+
+/// The quantised values of the lines `xr`, given their magnitudes.
+pub fn with_signs(
+    magnitudes: &[i16; GRANULE_LINES],
+    xr: &[f64; GRANULE_LINES],
+) -> [i32; GRANULE_LINES] {
+    let mut values = [0; GRANULE_LINES];
+    for ((value, &magnitude), xr) in values.iter_mut().zip(magnitudes).zip(xr) {
+        let magnitude = i32::from(magnitude);
+        *value = if xr.is_sign_negative() {
+            -magnitude
+        } else {
+            magnitude
+        };
+    }
+    values
 }
 
 /// A granule's lines with their magnitudes raised to the power 0.75 once, so
@@ -101,39 +118,35 @@ impl Lines {
         &self.xr
     }
 
-    /// [`quantize`] with these lines.
-    pub fn quantize(&self, global_gain: u8) -> Option<[i32; GRANULE_LINES]> {
-        self.quantize_below(global_gain, GRANULE_LINES)
+    /// The magnitudes that [`quantize`] gives these lines.
+    pub fn quantize(&self, global_gain: u8) -> Option<[i16; GRANULE_LINES]> {
+        let magnitudes = self.magnitudes(global_gain);
+        codable(&magnitudes).then_some(magnitudes)
     }
 
-    /// [`quantize`](Self::quantize), given that the lines from `nonzero`
-    /// up quantise to zero, as they do at any step at which they did at a
-    /// finer one (see [`nonzero_end`]): the step's scale, and so each line's
-    /// value, only falls as the step grows.
-    pub fn quantize_below(&self, global_gain: u8, nonzero: usize) -> Option<[i32; GRANULE_LINES]> {
+    /// The magnitudes of these lines, each at most [`BEYOND_MAGNITUDE`].
+    fn magnitudes(&self, global_gain: u8) -> [i16; GRANULE_LINES] {
         let scale = scale(global_gain);
-        let mut ix = [0; GRANULE_LINES];
-        let mut largest = 0;
-        let end = self.end.min(nonzero);
-        for ((ix, &powered), &xr) in ix[..end].iter_mut().zip(&self.powered).zip(&self.xr) {
-            let magnitude = round_to_magnitude(powered * scale - 0.0946);
-            largest = largest.max(magnitude);
-            *ix = if xr.is_sign_negative() {
-                -magnitude
-            } else {
-                magnitude
-            };
+        // From the last line up whose power reaches this, every magnitude
+        // is zero: it lies under the power that rounds to 1 by far more
+        // than the rounding of either side.
+        let least = (0.5 + 0.0946) * (1.0 - 1e-9) / scale;
+        let end = (self.powered[..self.end]
+            .iter()
+            .rposition(|&powered| powered >= least))
+        .map_or(0, |last| last + 1);
+        let mut magnitudes = [0; GRANULE_LINES];
+        for (magnitude, &powered) in magnitudes[..end].iter_mut().zip(&self.powered) {
+            *magnitude = round_to_magnitude(powered * scale - 0.0946);
         }
-        (largest <= MAX_MAGNITUDE as i32).then_some(ix)
+        magnitudes
     }
 }
 
-/// One past the last of the quantised `values` that is not zero.
-pub fn nonzero_end(values: &[i32; GRANULE_LINES]) -> usize {
-    values
-        .iter()
-        .rposition(|&v| v != 0)
-        .map_or(0, |last| last + 1)
+/// Whether the Huffman tables can code all `magnitudes` (clause
+/// C.1.5.4.4.2).
+fn codable(magnitudes: &[i16]) -> bool {
+    magnitudes.iter().copied().fold(0, i16::max) <= MAX_MAGNITUDE as i16
 }
 
 /// One past the last of the lines `xr` that is not zero.
@@ -151,31 +164,33 @@ fn power_three_quarters(x: f64) -> f64 {
     (x * x.sqrt()).sqrt()
 }
 
-/// `nint(x)`, rounding halves away from zero as [`f64::round`] does, but
-/// zero for negative `x`, and at most [`BEYOND_MAGNITUDE`], beyond
+/// `nint(x)`, rounding halves away from zero as [`f64::round`] does, for
+/// `x` from -0.25 up, and at most [`BEYOND_MAGNITUDE`], beyond
 /// [`MAX_MAGNITUDE`]. Without SSE4.1, `f64::round` is a call to the C
 /// library, and a conversion to an integer is taken one line at a time;
 /// this takes only additions and comparisons, which the compiler can
 /// vectorise, and gives the same values.
-fn round_to_magnitude(x: f64) -> i32 {
-    let x = x.clamp(0.0, f64::from(BEYOND_MAGNITUDE));
+fn round_to_magnitude(x: f64) -> i16 {
+    let most = f64::from(BEYOND_MAGNITUDE);
+    let x = if x > most { most } else { x };
     // Exact: from 2^52 on, the integers are the doubles, so adding it
     // rounds `x` to the nearest one, halves to the even one, and
-    // subtracting it again gives that.
+    // subtracting it again gives that. Just below 2^52 the doubles are
+    // 1/2 apart, so that a negative `x` from -0.25 up gives 0.
     let shifted = x + TWO_POW_52;
     let nearest = shifted - TWO_POW_52;
     // Exact, as `x` and the nearest integer lie within 1/2 of each other: a
     // half rounded down to the even integer is rounded up instead.
-    let half_down = i32::from(x - nearest == 0.5);
+    let half_down = i16::from(x - nearest == 0.5);
     // 2^52 plus an integer holds it in the low bits of its mantissa.
-    shifted.to_bits() as i32 + half_down
+    shifted.to_bits() as i16 + half_down
 }
 
 /// `2^52`, from which on the doubles are spaced 1 apart.
 const TWO_POW_52: f64 = 4_503_599_627_370_496.0;
 
 /// A magnitude that the Huffman tables cannot code.
-const BEYOND_MAGNITUDE: i32 = 2 * MAX_MAGNITUDE as i32;
+const BEYOND_MAGNITUDE: i16 = 2 * MAX_MAGNITUDE as i16;
 
 /// The inner iteration loop (clause C.1.5.4.4, figure C.9.c): quantises
 /// `xr`, the lines of a granule of `block_type` in the order they are sent,
@@ -242,7 +257,7 @@ pub fn inner_loop_lines(
         start_gain,
         None,
     )
-    .map(|step| step.granule(block_type, sampling_frequency))
+    .map(|step| step.granule(lines.xr(), block_type, sampling_frequency))
 }
 
 /// [`inner_loop_lines`], giving the step it ends on, whose granule, with
@@ -256,30 +271,27 @@ pub fn inner_loop_step(
     sampling_frequency: SamplingFrequency,
     start_gain: Option<u8>,
     estimate: Option<&StepEstimate>,
-) -> Option<Step> {
+) -> Option<Box<Step>> {
     let bands = scalefactor_bands::coding_bands(block_type, sampling_frequency);
     if lines.xr.iter().all(|&x| x == 0.0) {
-        let values = [0; GRANULE_LINES];
-        return Some(Step {
+        let magnitudes = [0; GRANULE_LINES];
+        return Some(Box::new(Step {
             global_gain: 0,
-            values,
-            counted: Box::new(SpectrumCoding::count(
-                &values,
-                block_type,
-                bands,
-                sampling_frequency,
-            )),
-        });
+            magnitudes,
+            counted: SpectrumCoding::count(&magnitudes, block_type, bands, sampling_frequency),
+        }));
     }
-    // A step that fits, with its values; the granule is made only for the
+    // A step that fits, with its magnitudes; the granule is made only for the
     // step the search ends on.
     let attempt = |global_gain: u8| {
-        let values = lines.quantize(global_gain)?;
-        let counted = SpectrumCoding::count(&values, block_type, bands, sampling_frequency);
-        counted.bits_between(0, available_bits).then(|| Step {
-            global_gain,
-            values,
-            counted: Box::new(counted),
+        let magnitudes = lines.quantize(global_gain)?;
+        let counted = SpectrumCoding::count(&magnitudes, block_type, bands, sampling_frequency);
+        counted.bits_between(0, available_bits).then(|| {
+            Box::new(Step {
+                global_gain,
+                magnitudes,
+                counted,
+            })
         })
     };
     // Each search keeps the step it ends on, so that no step is quantised
@@ -329,15 +341,22 @@ pub fn truncated_step(
     available_bits: usize,
     block_type: BlockType,
     sampling_frequency: SamplingFrequency,
-) -> Step {
+) -> Box<Step> {
     let bands = scalefactor_bands::coding_bands(block_type, sampling_frequency);
+    let all = lines.magnitudes(u8::MAX);
     let attempt = |end: usize| {
-        let values = lines.quantize_below(u8::MAX, end)?;
-        let counted = SpectrumCoding::count(&values, block_type, bands, sampling_frequency);
-        counted.bits_between(0, available_bits).then(|| Step {
-            global_gain: u8::MAX,
-            values,
-            counted: Box::new(counted),
+        let mut magnitudes = [0; GRANULE_LINES];
+        magnitudes[..end].copy_from_slice(&all[..end]);
+        if !codable(&magnitudes) {
+            return None;
+        }
+        let counted = SpectrumCoding::count(&magnitudes, block_type, bands, sampling_frequency);
+        counted.bits_between(0, available_bits).then(|| {
+            Box::new(Step {
+                global_gain: u8::MAX,
+                magnitudes,
+                counted,
+            })
         })
     };
     (0..=lines.end)
@@ -346,29 +365,30 @@ pub fn truncated_step(
         .expect("values that are all zero take no bits")
 }
 
-/// A step size, the values quantised with it, and their counts.
+/// A step size, the magnitudes quantised with it, and their counts.
 pub struct Step {
     pub global_gain: u8,
-    pub values: [i32; GRANULE_LINES],
-    /// The values counted for their coding, which the step's granule is
+    pub magnitudes: [i16; GRANULE_LINES],
+    /// The magnitudes counted for their coding, which the step's granule is
     /// made with.
-    counted: Box<Counted>,
+    counted: Counted,
 }
 
 impl Step {
-    /// The granule of the step, with all scalefactors zero.
+    /// The granule of the step, quantised from the lines `xr`, with all
+    /// scalefactors zero.
     pub fn granule(
         &self,
+        xr: &[f64; GRANULE_LINES],
         block_type: BlockType,
         sampling_frequency: SamplingFrequency,
     ) -> QuantizedGranule {
-        let (coding, _) = self.counted.choose();
         QuantizedGranule::with_coding(
             self.global_gain,
-            self.values,
+            with_signs(&self.magnitudes, xr),
             block_type,
             sampling_frequency,
-            coding,
+            self.counted.choose(),
         )
     }
 }
@@ -494,7 +514,11 @@ fn approximate_log2(x: f64) -> f64 {
 /// that larger steps never need more bits, which the Huffman tables do not
 /// quite guarantee; the search in [`inner_loop`] then ends on a step whose
 /// next finer step does not fit.
-fn bisect_between(attempt: &impl Fn(u8) -> Option<Step>, mut over: u8, mut fits: Step) -> Step {
+fn bisect_between(
+    attempt: &impl Fn(u8) -> Option<Box<Step>>,
+    mut over: u8,
+    mut fits: Box<Step>,
+) -> Box<Step> {
     while fits.global_gain - over > 1 {
         let middle = over + (fits.global_gain - over) / 2;
         match attempt(middle) {
@@ -543,8 +567,8 @@ mod tests {
     fn rounds_as_f64_round_does() {
         let mut x = 0.0f64;
         let mut cases = vec![
-            -1.5,
-            -0.5,
+            -0.25,
+            -0.0946,
             -0.0,
             0.0,
             0.5,
@@ -561,11 +585,10 @@ mod tests {
                 x.floor() + 0.5,
                 // The value just below the half.
                 f64::from_bits((x.floor() + 0.5).to_bits() - 1),
-                x - 4500.0,
             ]);
         }
         for x in cases {
-            let expected = x.round().clamp(0.0, f64::from(BEYOND_MAGNITUDE)) as i32;
+            let expected = x.round().min(f64::from(BEYOND_MAGNITUDE)) as i16;
             assert_eq!(round_to_magnitude(x), expected, "{x}");
         }
     }
@@ -669,19 +692,22 @@ mod tests {
         xr[..3].copy_from_slice(&[line(12.0), line(2.0), line(12.0)]);
         let lines = Lines::new(&xr);
         let bands = scalefactor_bands::long_bands(fs);
-        let bits = |values: &[i32; GRANULE_LINES]| {
-            SpectrumCoding::count(values, BlockType::Normal, bands, fs)
+        let bits = |magnitudes: &[i16; GRANULE_LINES]| {
+            SpectrumCoding::count(magnitudes, BlockType::Normal, bands, fs)
                 .choose()
-                .0
-                .bit_count(values, bands)
+                .1
         };
-        let prefix = |end: usize| lines.quantize_below(u8::MAX, end).unwrap();
-        assert_eq!(prefix(3)[..3], [12, 2, 12]);
+        let prefix = |end: usize| {
+            let mut magnitudes = [0; GRANULE_LINES];
+            magnitudes[..end].copy_from_slice(&[12, 2, 12][..end]);
+            magnitudes
+        };
+        assert_eq!(lines.quantize(u8::MAX), Some(prefix(3)));
         let available = bits(&prefix(2));
         assert!(bits(&prefix(1)) > available && bits(&prefix(3)) > available);
 
         let step = truncated_step(&lines, available, BlockType::Normal, fs);
         assert_eq!(step.global_gain, u8::MAX);
-        assert_eq!(step.values, prefix(2));
+        assert_eq!(step.magnitudes, prefix(2));
     }
 }

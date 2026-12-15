@@ -5,10 +5,11 @@
 //! figure C.9.b).
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::rc::Rc;
 
 use super::inner::{
-    Lines, Step, StepEstimate, Unscaled, inner_loop_step, nonzero_end, step_size, truncated_step,
+    Lines, Step, StepEstimate, Unscaled, inner_loop_step, step_size, truncated_step, with_signs,
 };
 use crate::granule::{BlockType, GRANULE_LINES, QuantizedGranule};
 use crate::header::SamplingFrequency;
@@ -408,7 +409,7 @@ impl OuterLoop<'_> {
     fn fit(
         &self,
         scalefactors: &Scalefactors,
-        search: impl Fn(usize) -> Option<Step>,
+        search: impl Fn(usize) -> Option<Box<Step>>,
     ) -> Option<Iteration> {
         let fitted = fit(
             &self.lines,
@@ -421,7 +422,7 @@ impl OuterLoop<'_> {
         )?;
         let distortion = quantisation_distortion(
             self.lines.xr(),
-            fitted.values(),
+            &fitted.magnitudes(),
             fitted.global_gain(),
             self.bands,
         );
@@ -541,7 +542,7 @@ impl OuterLoop<'_> {
                 }
             }
             _ => Outcome {
-                granule: fitted.granule(self.block_type, self.sampling_frequency),
+                granule: fitted.granule(self.xr, self.block_type, self.sampling_frequency),
                 within_allowance,
             },
         }
@@ -553,8 +554,8 @@ impl OuterLoop<'_> {
 /// its scalefactors, or with intensity stereo, whose bits are counted
 /// with the marks, the granule made at once.
 enum Fitted {
-    Step(Step, Scalefactors),
-    Granule(QuantizedGranule),
+    Step(Box<Step>, Scalefactors),
+    Granule(Box<QuantizedGranule>),
 }
 
 impl Fitted {
@@ -565,10 +566,10 @@ impl Fitted {
         }
     }
 
-    fn values(&self) -> &[i32; GRANULE_LINES] {
+    fn magnitudes(&self) -> Cow<'_, [i16; GRANULE_LINES]> {
         match self {
-            Self::Step(step, _) => &step.values,
-            Self::Granule(granule) => &granule.values,
+            Self::Step(step, _) => Cow::Borrowed(&step.magnitudes),
+            Self::Granule(granule) => Cow::Owned(magnitudes(&granule.values)),
         }
     }
 
@@ -579,27 +580,29 @@ impl Fitted {
         }
     }
 
+    /// The granule, quantised from the lines `xr`.
     fn granule(
         &self,
+        xr: &[f64; GRANULE_LINES],
         block_type: BlockType,
         sampling_frequency: SamplingFrequency,
     ) -> QuantizedGranule {
         match self {
             Self::Step(step, scalefactors) => {
-                let mut granule = step.granule(block_type, sampling_frequency);
+                let mut granule = step.granule(xr, block_type, sampling_frequency);
                 granule.scalefactors = scalefactors.clone();
                 granule
             }
-            Self::Granule(granule) => granule.clone(),
+            Self::Granule(granule) => QuantizedGranule::clone(granule),
         }
     }
 }
 
-/// A step of the saving search that passes, with its values, its
+/// A step of the saving search that passes, with its magnitudes, its
 /// scalefactors marked for intensity stereo, and their counts.
 struct Kept {
     global_gain: u8,
-    values: [i32; GRANULE_LINES],
+    magnitudes: [i16; GRANULE_LINES],
     scalefactors: Scalefactors,
     counted: Counted,
 }
@@ -662,50 +665,53 @@ impl ToSave<'_> {
         // The scalefactors, and so their bits, change only where intensity
         // stereo marks them.
         let unmarked_part2 = part2_length(self.scalefactors);
-        // A step's values and scalefactors, marked for intensity stereo, if
-        // no band's distortion exceeds its allowance and it marks a band
+        // A step's magnitudes and scalefactors, marked for intensity stereo,
+        // if no band's distortion exceeds its allowance and it marks a band
         // only if `marked`, that is if the last step that passed did.
-        // Every step tried is coarser than the granule's, so the lines that
-        // quantise to zero at it do at all of them. Intensity stereo may give
-        // the granule a value below its bound, which only moves this up.
-        let nonzero = nonzero_end(granule.values());
+        let worst = Cell::new(0);
         let quantised = |global_gain: u8, marked: bool| {
-            let mut values = self.lines.quantize_below(global_gain, nonzero)?;
-            if let Some(intensity) = self.intensity {
-                intensity.fill_below_bound(&mut values, amplified);
-            }
-            // The distortion first, as it needs no Huffman coding, band by
-            // band until one exceeds its allowance.
-            let distortion = band_distortion(amplified, &values, global_gain);
-            if (self.bands.iter().enumerate())
-                .filter(|&(sb, _)| saving.fixed_bands_within || !self.fixed.contains(&sb))
-                .any(|(sb, band)| distortion(band) > allowed[sb])
-            {
-                return None;
-            }
+            let mut step = self.lines.quantize(global_gain)?;
             let mut scalefactors = self.scalefactors.clone();
             if let Some(intensity) = self.intensity {
+                let mut values = with_signs(&step, amplified);
+                if intensity.fill_below_bound(&mut values, amplified) {
+                    step = magnitudes(&values);
+                }
                 intensity.mark(&mut scalefactors, &values);
                 if scalefactors.marks_any() && !marked {
                     return None;
                 }
             }
-            Some((values, scalefactors))
+            // The distortion, band by band until one exceeds its allowance,
+            // and first the one that did last, which will most likely again.
+            let distortion = band_distortion(amplified, &step, global_gain);
+            let exceeds = |sb: usize| {
+                (saving.fixed_bands_within || !self.fixed.contains(&sb))
+                    && distortion(&self.bands[sb]) > allowed[sb]
+            };
+            if exceeds(worst.get()) {
+                return None;
+            }
+            if let Some(sb) = (0..self.bands.len()).find(|&sb| sb != worst.get() && exceeds(sb)) {
+                worst.set(sb);
+                return None;
+            }
+            Some((step, scalefactors))
         };
-        // The step with those values, if their bits are between the least
+        // The step with those magnitudes, if their bits are between the least
         // and the available bits.
         let counted =
-            |global_gain: u8, (values, scalefactors): ([i32; GRANULE_LINES], Scalefactors)| {
+            |global_gain: u8, (magnitudes, scalefactors): ([i16; GRANULE_LINES], Scalefactors)| {
                 let part2 = match self.intensity {
                     Some(_) => part2_length(&scalefactors),
                     None => unmarked_part2,
                 };
                 let most = available_bits.checked_sub(part2)?;
                 let least = saving.least.saturating_sub(part2);
-                let counted = SpectrumCoding::count(&values, block_type, self.bands, fs);
+                let counted = SpectrumCoding::count(&magnitudes, block_type, self.bands, fs);
                 counted.bits_between(least, most).then_some(Kept {
                     global_gain,
-                    values,
+                    magnitudes,
                     scalefactors,
                     counted,
                 })
@@ -722,12 +728,12 @@ impl ToSave<'_> {
         // with the bands marked, which need not follow the step, and the bits
         // of every step whose distortion and marks pass are counted too.
         // `check` says whether a step passes, given whether the last step
-        // that passed marked a band; with intensity stereo it keeps the
-        // step, its bits counted.
+        // that passed marked a band, and keeps it, with intensity stereo
+        // its bits counted.
         let mut marked = granule.scalefactors().marks_any();
-        let mut kept = None;
-        let check = |global_gain: u8, marked: &mut bool, kept: &mut Option<Kept>| {
-            let Some(step) = quantised(global_gain, *marked) else {
+        let (mut last, mut kept) = (None, None);
+        let mut check = |global_gain: u8| {
+            let Some(step) = quantised(global_gain, marked) else {
                 return false;
             };
             let now_marked = step.1.marks_any();
@@ -735,16 +741,18 @@ impl ToSave<'_> {
                 let Some(step) = counted(global_gain, step) else {
                     return false;
                 };
-                *kept = Some(step);
+                kept = Some(step);
+            } else {
+                last = Some(step);
             }
-            *marked = now_marked;
+            marked = now_marked;
             true
         };
         let start = granule.global_gain();
         let (mut passed, mut distance, mut failed) = (start, 1u8, None);
         while passed < u8::MAX {
             let next = passed.saturating_add(distance);
-            if check(next, &mut marked, &mut kept) {
+            if check(next) {
                 passed = next;
                 distance = distance.saturating_mul(2);
             } else {
@@ -754,17 +762,15 @@ impl ToSave<'_> {
         }
         while let Some(over) = failed.filter(|&over| over - passed > 1) {
             let middle = passed + (over - passed) / 2;
-            if check(middle, &mut marked, &mut kept) {
+            if check(middle) {
                 passed = middle;
             } else {
                 failed = Some(middle);
             }
         }
-        let last = (self.intensity.is_none() && passed > start).then_some(passed);
         let kept = kept.or_else(|| {
-            let coarsest = last?;
-            let step = quantised(coarsest, marked).expect("the step passed");
-            if let Some(kept) = counted(coarsest, step) {
+            let coarsest = passed;
+            if let Some(kept) = counted(coarsest, last?) {
                 return Some(kept);
             }
             // The steps between were not all tried, so each is quantised
@@ -784,18 +790,18 @@ impl ToSave<'_> {
         });
         let Some(Kept {
             global_gain,
-            values,
+            magnitudes,
             scalefactors,
             counted,
         }) = kept
         else {
-            return granule.granule(block_type, fs);
+            return granule.granule(amplified, block_type, fs);
         };
-        let (coding, _) = counted.choose();
+        let values = with_signs(&magnitudes, amplified);
         let mut coarsest =
-            QuantizedGranule::with_coding(global_gain, values, block_type, fs, coding);
+            QuantizedGranule::with_coding(global_gain, values, block_type, fs, counted.choose());
         coarsest.scalefactors = scalefactors;
-        debug_assert!((saving.least..=available_bits).contains(&coarsest.bit_len(fs)));
+        debug_assert!((saving.least..=available_bits).contains(&coarsest.bit_len()));
         coarsest
     }
 }
@@ -818,7 +824,7 @@ fn fit(
     available_bits: usize,
     sampling_frequency: SamplingFrequency,
     intensity: Option<&stereo::intensity::Positions>,
-    search: impl Fn(usize) -> Option<Step>,
+    search: impl Fn(usize) -> Option<Box<Step>>,
 ) -> Option<Fitted> {
     let compress = scalefactors
         .compress()
@@ -830,7 +836,7 @@ fn fit(
         let Some(intensity) = intensity else {
             return Some(Fitted::Step(step, scalefactors.clone()));
         };
-        let mut granule = step.granule(block_type, sampling_frequency);
+        let mut granule = step.granule(amplified, block_type, sampling_frequency);
         let mut values = granule.values;
         if intensity.fill_below_bound(&mut values, amplified) {
             let mut filled =
@@ -838,9 +844,9 @@ fn fit(
             filled.scalefactors = scalefactors.clone();
             intensity.clear_empty_bands(&mut filled.scalefactors, &filled.values);
             intensity.mark(&mut filled.scalefactors, &filled.values);
-            let bits = filled.bit_len(sampling_frequency);
+            let bits = filled.bit_len();
             if bits <= available_bits {
-                return Some(Fitted::Granule(filled));
+                return Some(Fitted::Granule(Box::new(filled)));
             }
             // Fewer bits for the inner loop if that leaves room for the
             // value; failing that, the granule as it is, marked.
@@ -851,9 +857,9 @@ fn fit(
         }
         granule.scalefactors = scalefactors.clone();
         intensity.mark(&mut granule.scalefactors, &granule.values);
-        let bits = granule.bit_len(sampling_frequency);
+        let bits = granule.bit_len();
         if bits <= available_bits {
-            return Some(Fitted::Granule(granule));
+            return Some(Fitted::Granule(Box::new(granule)));
         }
         huffman_bits = huffman_bits.checked_sub(bits - available_bits)?;
     }
@@ -928,38 +934,53 @@ fn distortion(
     granule: &QuantizedGranule,
     bands: &[Band],
 ) -> Vec<f64> {
-    quantisation_distortion(amplified, &granule.values, granule.global_gain, bands)
+    quantisation_distortion(
+        amplified,
+        &magnitudes(&granule.values),
+        granule.global_gain,
+        bands,
+    )
 }
 
-/// [`distortion`] for the quantised `values` at `global_gain`.
+fn magnitudes(values: &[i32; GRANULE_LINES]) -> [i16; GRANULE_LINES] {
+    values.map(|value| value.unsigned_abs() as i16)
+}
+
+/// [`distortion`] for the `magnitudes` quantised at `global_gain`.
 fn quantisation_distortion(
     amplified: &[f64; GRANULE_LINES],
-    values: &[i32; GRANULE_LINES],
+    magnitudes: &[i16; GRANULE_LINES],
     global_gain: u8,
     bands: &[Band],
 ) -> Vec<f64> {
     bands
         .iter()
-        .map(band_distortion(amplified, values, global_gain))
+        .map(band_distortion(amplified, magnitudes, global_gain))
         .collect()
 }
 
 /// [`quantisation_distortion`] of one band at a time.
 fn band_distortion<'a>(
     amplified: &'a [f64; GRANULE_LINES],
-    values: &'a [i32; GRANULE_LINES],
+    magnitudes: &'a [i16; GRANULE_LINES],
     global_gain: u8,
 ) -> impl Fn(&Band) -> f64 + 'a {
     let step = step_size(global_gain);
     let powers = four_thirds_powers();
     move |band| {
         let lines = band.start..band.end();
-        let sum: f64 = (amplified[lines.clone()].iter().zip(&values[lines]))
-            .map(|(x, value)| {
-                let requantised = powers[value.unsigned_abs() as usize] * step;
-                (x.abs() - requantised).powi(2)
-            })
-            .sum();
+        let (amplified, magnitudes) = (&amplified[lines.clone()], &magnitudes[lines]);
+        let sum: f64 = match magnitudes.iter().fold(0, |any, &m| any | m) {
+            // Where every line is zero, as in many upper bands, none has a
+            // power to look up.
+            0 => amplified.iter().map(|x| x * x).sum(),
+            _ => (amplified.iter().zip(magnitudes))
+                .map(|(x, &magnitude)| {
+                    let requantised = powers[magnitude as usize] * step;
+                    (x.abs() - requantised).powi(2)
+                })
+                .sum(),
+        };
         sum / band.width as f64
     }
 }
@@ -1012,7 +1033,7 @@ mod tests {
     }
 
     fn total_bits(granule: &QuantizedGranule) -> usize {
-        granule.bit_len(FS)
+        granule.bit_len()
     }
 
     /// With a generous allowance nothing needs amplifying, and the result is
@@ -1124,7 +1145,8 @@ mod tests {
                 assert!(total_bits(granule) <= bits, "{case}");
                 assert!(!outcome.within_allowance, "{case}");
                 assert_eq!(granule.global_gain, u8::MAX, "{case}");
-                let kept = nonzero_end(&granule.values);
+                let kept =
+                    (granule.values.iter().rposition(|&v| v != 0)).map_or(0, |last| last + 1);
                 assert_eq!(granule.values[..kept], coarsest[..kept], "{case}");
                 assert_eq!(kept > 0, bits > least, "{case}");
             }
@@ -1419,7 +1441,7 @@ mod tests {
         assert!(excess(&xr, &xmin, &left_out, fs) > 1.0);
         assert!(excess(&xr, &xmin, &kept, fs) <= 1.0);
         assert!((plain.global_gain + 2..left_out.global_gain).contains(&kept.global_gain));
-        assert!(kept.bit_len(fs) < spent.bit_len(fs));
+        assert!(kept.bit_len() < spent.bit_len());
     }
 
     /// The conversion to `scalefac_scale` never amplifies a band less.

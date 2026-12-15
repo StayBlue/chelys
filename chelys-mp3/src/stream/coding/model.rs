@@ -482,7 +482,7 @@ impl IntensityTry {
                 (scalefactors.part2_length(compress) + below).max(positions.silent_bits())
             })
             .collect();
-        let plain_bits: usize = plain.iter().map(|granule| granule[1].bit_len(fs)).sum();
+        let plain_bits: usize = plain.iter().map(|granule| granule[1].bit_len()).sum();
         (right_bits.iter().sum::<usize>() < plain_bits).then_some(Self {
             positions,
             right_bits,
@@ -721,7 +721,7 @@ fn quantize_frame(
             if fs.version() == Version::Mpeg2 && outcome.granule.scalefactors.marks_any() {
                 return None;
             }
-            reservoir.granule_done(mean_bits, outcome.granule.bit_len(fs));
+            reservoir.granule_done(mean_bits, outcome.granule.bit_len());
             if !outcome.within_allowance && if_outside == IfOutsideAllowance::GiveUp {
                 return None;
             }

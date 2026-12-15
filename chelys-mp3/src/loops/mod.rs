@@ -57,7 +57,7 @@ pub fn quantize_granule(
         if let Some(intensity) = intensity {
             intensity.mark(&mut granule.scalefactors, &granule.values);
             assert!(
-                granule.bit_len(sampling_frequency) <= bits.available,
+                granule.bit_len() <= bits.available,
                 "the intensity stereo positions do not fit in {} bits",
                 bits.available
             );

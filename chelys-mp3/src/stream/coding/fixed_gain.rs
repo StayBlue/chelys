@@ -115,7 +115,7 @@ impl<F: FnMut(usize, usize) -> BlockType> Coding for FixedGainCoding<F> {
                     });
                     let granule =
                         QuantizedGranule::new(global_gain, values, filtered.block_type, fs);
-                    reservoir.granule_done(mean_bits, granule.bit_len(fs));
+                    reservoir.granule_done(mean_bits, granule.bit_len());
                     granule
                 })
                 .collect();

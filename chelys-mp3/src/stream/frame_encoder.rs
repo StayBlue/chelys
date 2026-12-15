@@ -647,7 +647,7 @@ impl<C: Coding> FrameEncoder<C> {
             true,
         )?;
         let used: usize = (coded.granules.iter().flatten())
-            .map(|granule| granule.bit_len(fs))
+            .map(|granule| granule.bit_len())
             .sum();
         let slot_bits = |bitrate: Bitrate| {
             main_data_bits(&self.config.frame_header(bitrate, false, false, false))
@@ -663,7 +663,7 @@ impl<C: Coding> FrameEncoder<C> {
         let shares = frame.len() * self.pcm.len();
         let mean_bits = slot_bits / shares;
         for granule in coded.granules.iter().flatten() {
-            reservoir.granule_done(mean_bits, granule.bit_len(fs));
+            reservoir.granule_done(mean_bits, granule.bit_len());
         }
         Some((
             index,
@@ -713,10 +713,9 @@ impl<C: Coding> FrameEncoder<C> {
                 false,
             )
             .expect("a frame coded in full");
-        // Counted once: each granule's bits take its Huffman coding again.
         let bit_lens = |coded: &CodedFrame| -> Vec<usize> {
             (coded.granules.iter().flatten())
-                .map(|granule| granule.bit_len(fs))
+                .map(|granule| granule.bit_len())
                 .collect()
         };
         let lens = bit_lens(&coded);

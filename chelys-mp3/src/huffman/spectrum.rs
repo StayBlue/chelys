@@ -9,7 +9,7 @@
 //! bands as [`coding_bands`](crate::scalefactor_bands::coding_bands)
 //! gives them for the granule's block type.
 
-use super::{PairTable, QuadTable, pair_table};
+use super::{Codeword, PairTable, QuadTable, pair_table};
 use crate::granule::{BlockType, GRANULE_LINES};
 use crate::header::SamplingFrequency;
 use crate::scalefactor_bands::{Band, LONG_BANDS, MIXED_LONG_LINES};
@@ -43,7 +43,8 @@ pub struct SpectrumCoding {
 
 impl SpectrumCoding {
     /// Partitions `values` of a granule of `block_type` at
-    /// `sampling_frequency` and chooses tables following clause C.1.5.4.4.
+    /// `sampling_frequency` and chooses tables following clause C.1.5.4.4,
+    /// and gives that coding with its bits.
     ///
     /// Spec reading: a mixed block's `region0_count` of 7 puts 8 bands in
     /// region 0 (clause 2.4.2.7). In ISO/IEC 11172-3 a mixed block has
@@ -78,166 +79,84 @@ impl SpectrumCoding {
         block_type: BlockType,
         bands: &[Band],
         sampling_frequency: SamplingFrequency,
-    ) -> Self {
-        Self::choose_counted(values, block_type, bands, sampling_frequency).0
-    }
-
-    /// [`choose`](Self::choose), with the [`bit_count`](Self::bit_count) of
-    /// the coding chosen, which the choice works out anyway.
-    fn choose_counted(
-        values: &[i32; GRANULE_LINES],
-        block_type: BlockType,
-        bands: &[Band],
-        sampling_frequency: SamplingFrequency,
-    ) -> (Self, usize) {
-        let counted = Self::choose_and_count(values, block_type, bands, sampling_frequency);
-        debug_assert_eq!(counted.1, counted.0.bit_count(values, bands));
-        counted
-    }
-
-    fn choose_and_count(
-        values: &[i32; GRANULE_LINES],
-        block_type: BlockType,
-        bands: &[Band],
-        sampling_frequency: SamplingFrequency,
     ) -> (Self, usize) {
         assert!(
             values.iter().all(|v| v.unsigned_abs() <= MAX_MAGNITUDE),
             "quantised magnitudes are limited to {MAX_MAGNITUDE}"
         );
-        let (start, end, zeros_end) = Self::partitions(values);
-        let run = Self::partitioned(values, start, end, block_type, bands, sampling_frequency);
-        let Some(zeros_end) = zeros_end else {
-            return run;
-        };
-        let shorter = Self::partitioned(
-            values,
-            zeros_end,
-            end,
-            block_type,
-            bands,
-            sampling_frequency,
-        );
-        if shorter.1 < run.1 { shorter } else { run }
+        let magnitudes = values.map(|value| value.unsigned_abs() as i16);
+        let (coding, bits) =
+            Self::count(&magnitudes, block_type, bands, sampling_frequency).choose();
+        debug_assert_eq!(bits, coding.bit_count(values, bands));
+        (coding, bits)
     }
 
-    /// `values` counted for the choice of their coding, so that whether its
-    /// bits fit ([`Counted::bits_between`]) and the coding itself
-    /// ([`Counted::choose`]) can both be had from one count.
+    /// The `magnitudes` of a granule's values, each at most
+    /// [`MAX_MAGNITUDE`], counted for the choice of their coding, so that
+    /// whether its bits fit ([`Counted::bits_between`]) and the coding
+    /// itself ([`Counted::choose`]) can both be had from one count.
     pub fn count(
-        values: &[i32; GRANULE_LINES],
+        magnitudes: &[i16; GRANULE_LINES],
         block_type: BlockType,
         bands: &[Band],
         sampling_frequency: SamplingFrequency,
     ) -> Counted {
-        match block_type {
-            BlockType::Normal => {
-                let (start, end, zeros_end) = Self::partitions(values);
-                let run = PartitionCounts::new(values, start, end, bands, None);
-                // The shorter run's pairs start with the run's.
-                let shorter = zeros_end
-                    .map(|start| PartitionCounts::new(values, start, end, bands, Some(&run.pairs)));
-                Counted::Normal { run, shorter }
-            }
-            _ => {
-                let (coding, bits) =
-                    Self::choose_counted(values, block_type, bands, sampling_frequency);
-                Counted::Chosen { coding, bits }
-            }
+        let (run, shorter) = Partition::to_try(magnitudes);
+        if block_type == BlockType::Normal {
+            let run = PartitionCounts::new(magnitudes, run, bands, None);
+            // The shorter run's pairs start with the run's.
+            let shorter = shorter
+                .map(|shorter| PartitionCounts::new(magnitudes, shorter, bands, Some(&run.pairs)));
+            return Counted::Normal { run, shorter };
         }
+        let coding = |partition| {
+            Self::switched(magnitudes, partition, block_type, bands, sampling_frequency)
+        };
+        let run = coding(run);
+        let (coding, bits) = match shorter.map(coding) {
+            Some(shorter) if shorter.1 < run.1 => shorter,
+            _ => run,
+        };
+        Counted::Chosen { coding, bits }
     }
 
-    /// The partitions to try: `count1` from the first line returned, or
-    /// from the third if given, to the second.
-    fn partitions(values: &[i32; GRANULE_LINES]) -> (usize, usize, Option<usize>) {
-        // C.1.5.4.4.3: pairs of zeros at the top of the spectrum ("rzero").
-        let mut end = GRANULE_LINES;
-        while end >= 2 && values[end - 2..end] == [0, 0] {
-            end -= 2;
-        }
-        // C.1.5.4.4.4: quadruples of magnitudes up to 1 below them ("count1").
-        let mut start = end;
-        while start >= 4
-            && values[start - 4..start]
-                .iter()
-                .all(|v| v.unsigned_abs() <= 1)
-        {
-            start -= 4;
-        }
-        // Spec reading: clause C.1.5.4.4.4 puts the whole run of such
-        // quadruples in "count1", where each costs a bit at least, even one
-        // of zeros. In `big_values` zeros can cost nothing, in a region coded
-        // with table 0. So `count1` is also tried from above the run's last
-        // quadruple of zeros, and the partition needing fewer bits is kept.
-        // Where little is left in a sparse spectrum, as in the right
-        // channel of a frame in intensity stereo, that saves most of the
-        // bits. It is tried only where the run holds at least 8 quadruples
-        // of zeros, as it seldom saves bits with fewer and takes a second
-        // count.
-        let mut zero_quads = (start..end)
-            .step_by(4)
-            .filter(|&quad| values[quad..quad + 4] == [0; 4]);
-        if zero_quads.clone().count() < 8 {
-            return (start, end, None);
-        }
-        let zeros_end = zero_quads.next_back().expect("quadruples of zeros") + 4;
-        (start, end, Some(zeros_end))
-    }
-
-    /// The coding of `values` with the `big_values` partition below line
-    /// `start` and the `count1` partition from it to line `end`, and its bits.
-    fn partitioned(
-        values: &[i32; GRANULE_LINES],
-        start: usize,
-        end: usize,
+    /// The coding of the `magnitudes` of a granule of `block_type`, with
+    /// `window_switching_flag` set, as `partition` splits them, and its bits.
+    fn switched(
+        magnitudes: &[i16; GRANULE_LINES],
+        partition: Partition,
         block_type: BlockType,
         bands: &[Band],
         sampling_frequency: SamplingFrequency,
     ) -> (Self, usize) {
-        let (big_values, count1) = (start / 2, (end - start) / 4);
-        let end = start;
-
-        // C.1.5.4.4.5: whichever quadruple table needs fewer bits.
-        let quads = &values[end..end + 4 * count1];
-        let (bits_a, bits_b) = (
-            quad_bits(QuadTable::A, quads),
-            quad_bits(QuadTable::B, quads),
-        );
-        let (count1_table, quad_bits) = if bits_b < bits_a {
-            (QuadTable::B, bits_b)
-        } else {
-            (QuadTable::A, bits_a)
-        };
-
+        let (count1_table, quad_bits) = partition.cheapest_quads();
         // With window_switching_flag set, region0_count and region1_count are
         // not sent but set by default: region 0 holds 8 long bands, or 9
         // short bands counted once per window, and region 1 the rest (clause
         // 2.4.2.7). A mixed block has the count of long blocks.
-        let (region0_count, region1_count) = match block_type {
-            BlockType::Normal => {
-                return PartitionCounts::new(values, end, end + 4 * count1, bands, None).coding();
-            }
-            BlockType::Start | BlockType::Stop | BlockType::Mixed => (7, 36),
-            BlockType::Short => (8, 36),
+        let region0_count = match block_type {
+            BlockType::Normal => unreachable!("a normal block has no window switching"),
+            BlockType::Start | BlockType::Stop | BlockType::Mixed => 7,
+            BlockType::Short => 8,
         };
         let mut coding = Self {
-            big_values,
-            count1,
+            big_values: partition.start / 2,
+            count1: partition.quads,
             table_select: [0; 3],
             region0_count,
-            region1_count,
+            region1_count: 36,
             mixed_region1: (block_type == BlockType::Mixed).then_some(MIXED_LONG_LINES),
             count1_table,
         };
         if block_type == BlockType::Mixed && sampling_frequency.mpeg25() {
-            let (table, pair_bits) = cheapest_table(&values[..2 * big_values]);
+            let (table, pair_bits) = cheapest_table(&magnitudes[..partition.start]);
             coding.table_select = [table, table, 0];
             return (coding, pair_bits + quad_bits);
         }
         let mut start = 0;
         let mut pair_bits = 0;
         for (region, end) in coding.region_ends(bands).into_iter().enumerate() {
-            let (table, bits) = cheapest_table(&values[start..end]);
+            let (table, bits) = cheapest_table(&magnitudes[start..end]);
             coding.table_select[region] = table;
             pair_bits += bits;
             start = end;
@@ -373,14 +292,14 @@ impl Counted {
         };
         let partitions = std::iter::once(run).chain(shorter);
         let lower = (partitions.clone())
-            .map(|partition| partition.quad_bits().1 + partition.pairs.least())
+            .map(|partition| partition.quad_bits() + partition.pairs.least())
             .min()
             .expect("a partition");
         if lower > most {
             return false;
         }
         let upper = (partitions.clone())
-            .map(|partition| partition.quad_bits().1 + partition.pairs.upper())
+            .map(|partition| partition.quad_bits() + partition.pairs.upper())
             .min()
             .expect("a partition");
         if upper < least {
@@ -393,7 +312,7 @@ impl Counted {
         // within them, and at least `least` if none has one with fewer.
         let within = |bits: usize| {
             (partitions.clone()).any(|partition| {
-                (bits.checked_sub(partition.quad_bits().1))
+                (bits.checked_sub(partition.quad_bits()))
                     .is_some_and(|pair_bits| partition.pairs.split_within(pair_bits))
             })
         };
@@ -415,55 +334,111 @@ impl Counted {
     }
 }
 
-/// One partition of a normal block's values, counted: the `big_values`
-/// pairs below line `2 * big_values` and the `count1` quadruples above.
-pub struct PartitionCounts {
-    big_values: usize,
-    count1: usize,
-    /// The quadruples' bits with tables A and B.
-    quad_bits: [usize; 2],
-    pairs: BandBits,
+/// A granule's values split into `big_values` pairs and `count1`
+/// quadruples, which are counted.
+#[derive(Clone, Copy)]
+struct Partition {
+    /// The line where `count1` begins and the pairs end.
+    start: usize,
+    quads: usize,
+    /// The quadruples' bits with tables A and B, sign bits included.
+    quad_bits: [u16; 2],
 }
 
-impl PartitionCounts {
-    /// The partition with `count1` from line `start` to line `end`, taking
-    /// over the bands that `prefix` counted whole, if given, from pairs that
-    /// these start with.
-    fn new(
-        values: &[i32; GRANULE_LINES],
-        start: usize,
-        end: usize,
-        bands: &[Band],
-        prefix: Option<&BandBits>,
-    ) -> Self {
-        let quads = &values[start..end];
-        Self {
-            big_values: start / 2,
-            count1: (end - start) / 4,
-            quad_bits: quad_bits_with_both(quads),
-            pairs: BandBits::new(&values[..start], bands, prefix),
+impl Partition {
+    /// The partitions to try of a granule's `magnitudes`: with `count1` the
+    /// whole run of quadruples that it can hold, and if it is worth trying,
+    /// only those above the run's last quadruple of zeros.
+    fn to_try(magnitudes: &[i16; GRANULE_LINES]) -> (Self, Option<Self>) {
+        // C.1.5.4.4.3: pairs of zeros at the top of the spectrum ("rzero").
+        let end = (magnitudes.iter().rposition(|&m| m != 0)).map_or(0, |last| (last + 2) & !1);
+        // C.1.5.4.4.4: quadruples of magnitudes up to 1 below them
+        // ("count1"); C.1.5.4.4.5: their bits with either table.
+        //
+        // Spec reading: clause C.1.5.4.4.4 puts the whole run of such
+        // quadruples in "count1", where each costs a bit at least, even one
+        // of zeros. In `big_values` zeros can cost nothing, in a region coded
+        // with table 0. So `count1` is also tried from above the run's last
+        // quadruple of zeros, and the partition needing fewer bits is kept.
+        // Where little is left in a sparse spectrum, as in the right
+        // channel of a frame in intensity stereo, that saves most of the
+        // bits. It is tried only where the run holds at least 8 quadruples
+        // of zeros, as it seldom saves bits with fewer and takes a second
+        // count.
+        let lens = quad_lens();
+        let mut run = Self {
+            start: end,
+            quads: 0,
+            quad_bits: [0; 2],
+        };
+        let (mut zeros, mut above_zeros) = (0, run);
+        for quad in magnitudes[..end].rchunks_exact(4) {
+            let &[v, w, x, y] = quad else {
+                unreachable!("four values")
+            };
+            if v | w | x | y > 1 {
+                break;
+            }
+            let index = 8 * v + 4 * w + 2 * x + y;
+            if index == 0 {
+                if zeros == 0 {
+                    above_zeros = run;
+                }
+                zeros += 1;
+            }
+            let [a, b] = lens[index as usize & 15];
+            run.quad_bits = [run.quad_bits[0] + a, run.quad_bits[1] + b];
+            run.quads += 1;
+            run.start -= 4;
         }
+        (run, (zeros >= 8).then_some(above_zeros))
     }
 
     /// C.1.5.4.4.5: whichever quadruple table needs fewer bits, and those
     /// bits.
-    fn quad_bits(&self) -> (QuadTable, usize) {
+    fn cheapest_quads(&self) -> (QuadTable, usize) {
         let [bits_a, bits_b] = self.quad_bits;
         if bits_b < bits_a {
-            (QuadTable::B, bits_b)
+            (QuadTable::B, bits_b.into())
         } else {
-            (QuadTable::A, bits_a)
+            (QuadTable::A, bits_a.into())
         }
+    }
+}
+
+/// One partition of a normal block's values, with its pairs counted too.
+pub struct PartitionCounts {
+    partition: Partition,
+    pairs: BandBits,
+}
+
+impl PartitionCounts {
+    /// `partition` of the `magnitudes`, taking over the bands that `prefix`
+    /// counted whole, if given, from pairs that its pairs start with.
+    fn new(
+        magnitudes: &[i16; GRANULE_LINES],
+        partition: Partition,
+        bands: &[Band],
+        prefix: Option<&BandBits>,
+    ) -> Self {
+        Self {
+            partition,
+            pairs: BandBits::new(&magnitudes[..partition.start], bands, prefix),
+        }
+    }
+
+    fn quad_bits(&self) -> usize {
+        self.partition.cheapest_quads().1
     }
 
     /// The coding with the split of the pairs that needs the fewest bits,
     /// and its bits.
     fn coding(&self) -> (SpectrumCoding, usize) {
-        let (count1_table, quad_bits) = self.quad_bits();
+        let (count1_table, quad_bits) = self.partition.cheapest_quads();
         let ((region0_count, region1_count), table_select, pair_bits) = self.pairs.split();
         let coding = SpectrumCoding {
-            big_values: self.big_values,
-            count1: self.count1,
+            big_values: self.partition.start / 2,
+            count1: self.partition.quads,
             table_select,
             region0_count,
             region1_count,
@@ -485,17 +460,17 @@ struct BandBits {
     /// with these but go on further hold the same.
     whole: usize,
     /// For each band, each set of code words' bits for the bands below it:
-    /// for a set of one table, its bits, a band it cannot code counting
-    /// nothing, as no region with it is given to it; for a set of tables
+    /// for a set of one table, its bits, pairs it cannot code counting
+    /// nothing, as no region with them is given to it; for a set of tables
     /// that differ only in `linbits`, the bits but for the escape fields,
     /// whose number is counted apart, in `escapes_below`.
     below: [[u16; CODE_SETS]; LONG_BANDS + 1],
     escapes_below: [u16; LONG_BANDS + 1],
     /// The fewest bits that the bands below each band need, each band with
     /// the table that codes it alone in the fewest: no split needs fewer.
-    least_below: [usize; LONG_BANDS + 1],
+    least_below: [u16; LONG_BANDS + 1],
     /// The largest magnitude of each band.
-    max: [u32; LONG_BANDS],
+    max: [i16; LONG_BANDS],
     /// The split, once searched: both whether a step's bits fit and the
     /// coding of the step kept can need it.
     split: std::cell::OnceCell<Split>,
@@ -511,10 +486,10 @@ type Split = ((u8, u8), [u8; 3], usize);
 type SplitFound = (usize, (u8, u8), (usize, usize));
 
 impl BandBits {
-    /// The bits of the pairs `values`, taking over the bands that `prefix`
-    /// counted whole, if given, from pairs that `values` start with.
-    fn new(values: &[i32], bands: &[Band], prefix: Option<&Self>) -> Self {
-        let lines = values.len();
+    /// The bits of the pairs of `magnitudes`, taking over the bands that `prefix`
+    /// counted whole, if given, from pairs that `magnitudes` start with.
+    fn new(magnitudes: &[i16], bands: &[Band], prefix: Option<&Self>) -> Self {
+        let lines = magnitudes.len();
         assert!(
             bands.len() <= LONG_BANDS,
             "a normal block has {LONG_BANDS} bands"
@@ -526,8 +501,8 @@ impl BandBits {
         let tables = PairTables::get();
         let mut below = [[0u16; CODE_SETS]; LONG_BANDS + 1];
         let mut escapes_below = [0u16; LONG_BANDS + 1];
-        let mut least_below = [0usize; LONG_BANDS + 1];
-        let mut max = [0u32; LONG_BANDS];
+        let mut least_below = [0u16; LONG_BANDS + 1];
+        let mut max = [0i16; LONG_BANDS];
         let first = match prefix {
             Some(prefix) => {
                 let whole = prefix.whole.min(count);
@@ -544,21 +519,16 @@ impl BandBits {
                 codes,
                 escapes,
                 largest,
-            } = PairCounts::new(&values[boundary(band)..boundary(band + 1)]);
+            } = PairCounts::new(&magnitudes[boundary(band)..boundary(band + 1)]);
             max[band] = largest;
             let previous = below[band];
             let next = &mut below[band + 1];
             for set in 0..CODE_SETS {
-                let bits = if largest <= tables.largest[set] {
-                    codes[set]
-                } else {
-                    0
-                };
-                next[set] = previous[set] + bits;
+                next[set] = previous[set] + codes[set];
             }
             escapes_below[band + 1] = escapes_below[band] + escapes;
-            let least = tables.fewest_bits(&codes, escapes, largest);
-            least_below[band + 1] = least_below[band] + least;
+            let least = tables.choices[magnitude_class(largest)].fewest_bits(&codes, escapes);
+            least_below[band + 1] = least_below[band] + least as u16;
         }
         // A granule's pairs need too few bits for the sums to overflow.
         assert!(below[count].iter().all(|&bits| bits <= i16::MAX as u16 / 2));
@@ -578,7 +548,7 @@ impl BandBits {
 
     /// No split needs fewer bits than this.
     fn least(&self) -> usize {
-        self.least_below[self.count]
+        self.least_below[self.count].into()
     }
 
     /// The bits of one split, which the best needs no more than.
@@ -604,13 +574,16 @@ impl BandBits {
     }
 
     /// [`region`](Self::region), given the largest magnitude of the bands.
-    fn region_bits(&self, range: std::ops::Range<usize>, largest: u32) -> usize {
+    #[inline]
+    fn region_bits(&self, range: std::ops::Range<usize>, largest: i16) -> usize {
+        let choice = &PairTables::get().choices[magnitude_class(largest)];
         let (bits, escapes) = self.region_counts(range);
-        PairTables::get().fewest_bits(&bits, escapes, largest)
+        choice.fewest_bits(&bits, escapes)
     }
 
     /// The bits of the bands `range` with each set of code words, but for
     /// escape fields, and their number of escapes.
+    #[inline]
     fn region_counts(&self, range: std::ops::Range<usize>) -> ([u16; CODE_SETS], u16) {
         let (end, start) = (&self.below[range.end], &self.below[range.start]);
         let escapes = self.escapes_below[range.end] - self.escapes_below[range.start];
@@ -691,15 +664,20 @@ impl BandBits {
                 largest0 = largest0.max(self.max[end0 - 1]);
             }
             let bits0 = region(0..end0, largest0);
-            let (mut end, mut largest1) = (end0, 0);
+            if bits0 + usize::from(least_below[count] - least_below[end0]) >= limit {
+                if end0 == count {
+                    break;
+                }
+                continue;
+            }
+            let mut largest1 = 0;
             for region1 in 0..8u8 {
                 let end1 = (end0 + usize::from(region1) + 1).min(count);
-                for band in end..end1 {
-                    largest1 = largest1.max(self.max[band]);
+                if end1 > end0 {
+                    largest1 = largest1.max(self.max[end1 - 1]);
                 }
-                end = end1;
                 let bits2 = last[end1];
-                let at_least = bits0 + (least_below[end1] - least_below[end0]) + bits2;
+                let at_least = bits0 + usize::from(least_below[end1] - least_below[end0]) + bits2;
                 if at_least >= limit {
                     if end1 == count {
                         break;
@@ -736,29 +714,54 @@ struct PairCounts {
     /// Their values of 15 or more, which each have an escape field.
     escapes: u16,
     /// Their largest magnitude.
-    largest: u32,
+    largest: i16,
 }
 
 impl PairCounts {
-    fn new(values: &[i32]) -> Self {
-        let tables = PairTables::get();
-        let mut counts = Self {
-            codes: [0; CODE_SETS],
-            escapes: 0,
-            largest: 0,
+    fn new(magnitudes: &[i16]) -> Self {
+        let largest = magnitudes.iter().copied().fold(0, i16::max);
+        // Most bands hold no value with an escape, and need no look for one.
+        let (codes, escapes) = match largest {
+            ..15 => (Self::codes(magnitudes, |m| m), 0),
+            _ => (
+                Self::codes(magnitudes, |m| m.min(15)),
+                magnitudes.iter().map(|&m| u16::from(m >= 15)).sum(),
+            ),
         };
-        for pair in values.chunks_exact(2) {
-            let [x, y] = [pair[0], pair[1]].map(i32::unsigned_abs);
-            counts.largest = counts.largest.max(x).max(y);
-            counts.escapes += u16::from(x >= 15) + u16::from(y >= 15);
-            let lens = &tables.lens[(16 * x.min(15) + y.min(15)) as usize];
-            for (codes, &len) in counts.codes.iter_mut().zip(lens) {
-                *codes += u16::from(len);
+        Self {
+            codes,
+            escapes,
+            largest,
+        }
+    }
+
+    /// The bits of the code words of the pairs of `magnitudes`, each taken
+    /// as the value up to 15 that `capped` gives.
+    fn codes(magnitudes: &[i16], capped: impl Fn(i16) -> i16) -> [u16; CODE_SETS] {
+        let tables = PairTables::get();
+        let mut codes = [0; CODE_SETS];
+        // The bits of a few pairs fit in a byte for each set, which takes
+        // half the vectors of wider sums.
+        for pairs in magnitudes.chunks(2 * PAIRS_IN_A_BYTE) {
+            let mut bits = [0u8; CODE_SETS];
+            for pair in pairs.chunks_exact(2) {
+                let index = 16 * capped(pair[0]) + capped(pair[1]);
+                let lens = &tables.lens[index as usize & 255];
+                for (bits, &len) in bits.iter_mut().zip(lens) {
+                    *bits = bits.wrapping_add(len);
+                }
+            }
+            for (codes, bits) in codes.iter_mut().zip(bits) {
+                *codes += u16::from(bits);
             }
         }
-        counts
+        codes
     }
 }
+
+/// The pairs whose bits in any set of code words fit in a byte together: of
+/// at most 19 bits each for the code word (clause 2.4.1.7) and 2 for signs.
+const PAIRS_IN_A_BYTE: usize = u8::MAX as usize / (19 + 2);
 
 /// The sets of code words that the pair tables use, in the order of their
 /// first table: each table but 16 to 23, which share one, and 24 to 31,
@@ -771,9 +774,6 @@ const ESCAPE_SETS: [usize; 2] = [CODE_SETS - 2, CODE_SETS - 1];
 
 /// What [`BandBits`] needs of each table that is used, worked out once.
 struct PairTables {
-    /// The largest magnitude each set of code words can code, in its own
-    /// array to be vectorised.
-    largest: [u32; CODE_SETS],
     /// What [`cheapest`](Self::cheapest) takes from each set of code words
     /// for each class of largest magnitude, indexed by [`magnitude_class`].
     choices: [Choice; MAGNITUDE_CLASSES],
@@ -785,14 +785,21 @@ struct PairTables {
 
 /// For a largest magnitude, each set of code words' first table that can
 /// code it, which of the set needs the fewest bits.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Choice {
-    /// Whether the set has such a table.
-    codes: [bool; CODE_SETS],
+    /// 0 if the set has such a table, or else `i16::MAX`, by which its bits
+    /// become the most there can be.
+    without: [i16; CODE_SETS],
     /// Its `linbits`, the bits of each escape field.
     linbits: [i16; CODE_SETS],
     table_select: [u8; CODE_SETS],
 }
+
+const NO_CHOICE: Choice = Choice {
+    without: [i16::MAX; CODE_SETS],
+    linbits: [0; CODE_SETS],
+    table_select: [0; CODE_SETS],
+};
 
 /// The classes of largest magnitude for which [`Choice`] differs: each up to
 /// 15, and above it each width of the escape field that it needs.
@@ -801,10 +808,10 @@ const MAGNITUDE_CLASSES: usize = 16 + MAX_MAGNITUDE.ilog2() as usize + 1;
 /// The class of `largest` among the [`MAGNITUDE_CLASSES`]: the magnitude up
 /// to 15, and above it 15 plus the bits of `largest - 15`, which are the
 /// fewest `linbits` that code it, as an escape field codes `largest - 15`.
-fn magnitude_class(largest: u32) -> usize {
-    match largest.checked_sub(15) {
-        None | Some(0) => largest as usize,
-        Some(escaped) => 15 + escaped.ilog2() as usize + 1,
+fn magnitude_class(largest: i16) -> usize {
+    match largest {
+        ..=15 => largest as usize,
+        _ => 15 + (largest - 15).ilog2() as usize + 1,
     }
 }
 
@@ -858,88 +865,78 @@ impl PairTables {
                     }
                 }
             }
-            let largest: [u32; CODE_SETS] = std::array::from_fn(|set| {
-                (sets[set].1.iter().map(|e| e.largest).max()).expect("a table per set")
-            });
-            let mut choices = [Choice::default(); MAGNITUDE_CLASSES];
+            let mut choices = [NO_CHOICE; MAGNITUDE_CLASSES];
             for magnitude in 0..=MAX_MAGNITUDE {
-                let mut choice = Choice::default();
+                let mut choice = NO_CHOICE;
                 for (set, (_, entries)) in sets.iter().enumerate() {
                     if let Some(first) = entries.iter().find(|entry| magnitude <= entry.largest) {
-                        choice.codes[set] = true;
+                        choice.without[set] = 0;
                         choice.linbits[set] = i16::try_from(first.linbits).expect("linbits");
                         choice.table_select[set] = first.table_select;
                     }
                 }
-                let class = &mut choices[magnitude_class(magnitude)];
-                if magnitude == 0 || magnitude_class(magnitude) != magnitude_class(magnitude - 1) {
+                let magnitude = magnitude as i16;
+                let class_of = magnitude_class(magnitude);
+                let class = &mut choices[class_of];
+                if magnitude == 0 || class_of != magnitude_class(magnitude - 1) {
                     *class = choice;
                 }
                 assert!(
-                    class.codes == choice.codes
+                    class.without == choice.without
                         && class.linbits == choice.linbits
                         && class.table_select == choice.table_select,
                     "magnitude {magnitude} chooses as its class does"
                 );
             }
-            Self {
-                largest,
-                choices,
-                lens,
-            }
+            Self { choices, lens }
         })
     }
 
     /// Of the tables that can code `largest`, the first of those needing
     /// the fewest bits, and its bits, given the bits but for escape fields
     /// with each set of code words, `bits`, and the number of `escapes`.
-    fn cheapest(&self, bits: &[u16; CODE_SETS], escapes: u16, largest: u32) -> (u8, usize) {
-        // Each set's bits with its first table that can code `largest`,
-        // which of the set needs the fewest, or i16::MAX where none can,
-        // laid out so that the compiler can vectorise it; of the fewest,
-        // the table first in order is kept.
+    fn cheapest(&self, bits: &[u16; CODE_SETS], escapes: u16, largest: i16) -> (u8, usize) {
         let choice = &self.choices[magnitude_class(largest)];
-        let lanes = Self::lanes(choice, bits, escapes);
-        let least = lanes.iter().copied().fold(i16::MAX, i16::min);
-        let set = lanes
-            .iter()
-            .position(|&bits| bits == least)
+        let least = choice.fewest_bits(bits, escapes);
+        // Of the fewest, the table first in order is kept.
+        let set = (0..CODE_SETS)
+            .position(|set| choice.bits(bits, escapes, set) as usize == least)
             .expect("table 31 codes every allowed magnitude");
-        (choice.table_select[set], least as usize)
-    }
-
-    /// The bits of [`cheapest`](Self::cheapest), without its table.
-    fn fewest_bits(&self, bits: &[u16; CODE_SETS], escapes: u16, largest: u32) -> usize {
-        let choice = &self.choices[magnitude_class(largest)];
-        let lanes = Self::lanes(choice, bits, escapes);
-        lanes.iter().copied().fold(i16::MAX, i16::min) as usize
-    }
-
-    /// Each set's bits with its first table that can code the largest
-    /// magnitude of `choice`, or i16::MAX where none can.
-    fn lanes(choice: &Choice, bits: &[u16; CODE_SETS], escapes: u16) -> [i16; CODE_SETS] {
-        let mut lanes = [0i16; CODE_SETS];
-        for set in 0..CODE_SETS {
-            lanes[set] = if choice.codes[set] {
-                bits[set] as i16 + escapes as i16 * choice.linbits[set]
-            } else {
-                i16::MAX
-            };
-        }
-        lanes
+        (choice.table_select[set], least)
     }
 }
 
-/// Chooses a table for a region's `values`: of every table that can code
+impl Choice {
+    /// The bits with the first table of `set` that can code the largest
+    /// magnitude, or `i16::MAX` where none can, given those of every set but
+    /// for its escape fields, and the number of `escapes`.
+    #[inline]
+    fn bits(&self, bits: &[u16; CODE_SETS], escapes: u16, set: usize) -> i16 {
+        // As no bits are negative, those of `i16::MAX` give it whatever they
+        // are.
+        (bits[set] as i16 + escapes as i16 * self.linbits[set]) | self.without[set]
+    }
+
+    /// The fewest [`bits`](Self::bits) of any set, a loop that the compiler
+    /// can vectorise.
+    #[inline]
+    fn fewest_bits(&self, bits: &[u16; CODE_SETS], escapes: u16) -> usize {
+        (0..CODE_SETS)
+            .map(|set| self.bits(bits, escapes, set))
+            .fold(i16::MAX, i16::min) as usize
+    }
+}
+
+/// Chooses a table for the `magnitudes` of a region's values: of every table that can code
 /// their largest magnitude, the one needing the fewest bits. Spec gap:
 /// clause C.1.5.4.4.7 gives choosing by that magnitude as "a simple way",
 /// and "additional coding gain" from "trying all" the tables of the same
 /// size. Spec reading: tables of a larger size are tried too, as one can
 /// need fewer bits.
 ///
-/// Returns the table and the bits of `values` with it.
-fn cheapest_table(values: &[i32]) -> (u8, usize) {
-    let counts = PairCounts::new(values);
+/// Returns the table and the bits of the values with it.
+fn cheapest_table(magnitudes: &[i16]) -> (u8, usize) {
+    let counts = PairCounts::new(magnitudes);
     PairTables::get().cheapest(&counts.codes, counts.escapes, counts.largest)
 }
 
@@ -980,24 +977,16 @@ fn quad_bits(table: QuadTable, values: &[i32]) -> usize {
         .sum()
 }
 
-/// [`quad_bits`] with tables A and B, in that order, indexing each
-/// quadruple once.
-fn quad_bits_with_both(values: &[i32]) -> [usize; 2] {
-    static LENS: std::sync::OnceLock<[[u8; 2]; 16]> = std::sync::OnceLock::new();
-    // For each index, the length of its code word in each table with its
-    // sign bits.
-    let lens = LENS.get_or_init(|| {
+/// For each index of a quadruple, the length of its code word in tables A
+/// and B with its sign bits.
+fn quad_lens() -> &'static [[u16; 2]; 16] {
+    static LENS: std::sync::OnceLock<[[u16; 2]; 16]> = std::sync::OnceLock::new();
+    LENS.get_or_init(|| {
         std::array::from_fn(|vwxy| {
             let vwxy = vwxy as u8;
-            [QuadTable::A, QuadTable::B].map(|table| {
-                u8::try_from(table.codeword(vwxy).len + vwxy.count_ones())
-                    .expect("code words are short")
-            })
+            [QuadTable::A, QuadTable::B]
+                .map(|table| (table.codeword(vwxy).len + vwxy.count_ones()) as u16)
         })
-    });
-    values.chunks_exact(4).fold([0, 0], |[a, b], quad| {
-        let [len_a, len_b] = lens[usize::from(vwxy(quad))];
-        [a + usize::from(len_a), b + usize::from(len_b)]
     })
 }
 
@@ -1027,28 +1016,37 @@ fn write_pair(table: &PairTable, x: i32, y: i32, w: &mut BitWriter) {
             table.linbits
         );
     }
-    let code = table.codeword(mx.min(15) as usize, my.min(15) as usize);
-    w.write(code.bits, code.len);
+    // The bits not yet written, and how many, written together while they
+    // fit in 32: a code word takes at most 19 and a value 14.
+    let Codeword { mut bits, mut len } = table.codeword(mx.min(15) as usize, my.min(15) as usize);
     for (value, magnitude) in [(x, mx), (y, my)] {
         if magnitude >= 15 && table.linbits > 0 {
-            w.write(magnitude - 15, table.linbits);
+            if len + table.linbits + 1 > 32 {
+                w.write(bits, len);
+                (bits, len) = (0, 0);
+            }
+            bits = (bits << table.linbits) | (magnitude - 15);
+            len += table.linbits;
         }
         if value != 0 {
-            w.write_bool(value < 0);
+            bits = (bits << 1) | u32::from(value < 0);
+            len += 1;
         }
     }
+    w.write(bits, len);
 }
 
 /// One `count1` quadruple: the code word, then the signs of the nonzero values
 /// in order.
 fn write_quad(table: QuadTable, quad: &[i32], w: &mut BitWriter) {
-    let code = table.codeword(vwxy(quad));
-    w.write(code.bits, code.len);
+    let Codeword { mut bits, mut len } = table.codeword(vwxy(quad));
     for &value in quad {
         if value != 0 {
-            w.write_bool(value < 0);
+            bits = (bits << 1) | u32::from(value < 0);
+            len += 1;
         }
     }
+    w.write(bits, len);
 }
 
 #[cfg(test)]
@@ -1056,8 +1054,12 @@ mod tests {
     use super::*;
     use chelys_core::__private::bitstream::binary_digits;
 
+    fn magnitudes(values: &[i32]) -> Vec<i16> {
+        values.iter().map(|v| v.unsigned_abs() as i16).collect()
+    }
+
     fn select_table(values: &[i32]) -> u8 {
-        cheapest_table(values).0
+        cheapest_table(&magnitudes(values)).0
     }
     use crate::header::SamplingFrequency;
     use crate::scalefactor_bands::{coding_bands, long_bands};
@@ -1085,7 +1087,7 @@ mod tests {
     #[test]
     fn silence_codes_to_nothing() {
         let values = [0; GRANULE_LINES];
-        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS);
+        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS).0;
         assert_eq!(coding.big_values, 0);
         assert_eq!(coding.count1, 0);
         assert_eq!(coding.table_select, [0; 3]);
@@ -1097,7 +1099,7 @@ mod tests {
     fn partitions_into_big_values_count1_and_zeros() {
         // Pairs: (5, 0) (0, 1); quadruples: (1, -1, 0, 0) (0, 0, 0, 1); then zeros.
         let values = spectrum(&[5, 0, 0, 1, 1, -1, 0, 0, 0, 0, 0, 1]);
-        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS);
+        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS).0;
         assert_eq!(coding.big_values, 2);
         assert_eq!(coding.count1, 2);
     }
@@ -1106,7 +1108,7 @@ mod tests {
     fn zeros_inside_the_top_nonzero_pair_stay_in_count1() {
         // Zero pairs are counted whole: line 9 is zero but line 8 is not.
         let values = spectrum(&[2, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
-        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS);
+        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS).0;
         assert_eq!((coding.big_values, coding.count1), (1, 2));
     }
 
@@ -1131,6 +1133,7 @@ mod tests {
     #[test]
     fn takes_over_the_whole_bands_of_shorter_pairs() {
         for values in varied_spectra() {
+            let values = magnitudes(&values);
             for short in (0..=GRANULE_LINES).step_by(10) {
                 let prefix = BandBits::new(&values[..short], bands(), None);
                 for long in (short..=GRANULE_LINES).step_by(14) {
@@ -1156,7 +1159,7 @@ mod tests {
     #[test]
     fn subdivides_where_the_fewest_bits_are_needed() {
         for values in varied_spectra() {
-            let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS);
+            let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS).0;
             let chosen = coding.bit_count(&values, bands());
             for region0_count in 0..16 {
                 for region1_count in 0..8 {
@@ -1187,7 +1190,7 @@ mod tests {
     fn zeros_below_a_lone_value_go_to_big_values() {
         let mut values = [0; GRANULE_LINES];
         values[201] = 1;
-        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS);
+        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS).0;
         // Line 201 lies in the quadruple of lines 198 to 201.
         assert_eq!((coding.big_values, coding.count1), (99, 1));
         // The run: from line 2, as lines 0 and 1 are left a pair.
@@ -1202,7 +1205,7 @@ mod tests {
     #[test]
     fn region_ends_stop_at_big_values() {
         let values = spectrum(&[3; 40]);
-        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS);
+        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS).0;
         assert_eq!(coding.big_values, 20);
         let ends = coding.region_ends(bands());
         assert_eq!(ends[2], 40);
@@ -1217,7 +1220,7 @@ mod tests {
         let fs = SamplingFrequency::Hz44100;
         let values = spectrum(&[3; 200]);
         for block_type in [BlockType::Start, BlockType::Stop] {
-            let coding = SpectrumCoding::choose(&values, block_type, long_bands(fs), fs);
+            let coding = SpectrumCoding::choose(&values, block_type, long_bands(fs), fs).0;
             assert_eq!(
                 coding.region_ends(long_bands(fs)),
                 [long_bands(fs)[8].start, 200, 200]
@@ -1225,7 +1228,7 @@ mod tests {
             assert_eq!(coding.table_select[2], 0);
         }
         let short = coding_bands(BlockType::Short, fs);
-        let coding = SpectrumCoding::choose(&values, BlockType::Short, short, fs);
+        let coding = SpectrumCoding::choose(&values, BlockType::Short, short, fs).0;
         assert_eq!(coding.region_ends(short), [36, 200, 200]);
     }
 
@@ -1244,7 +1247,7 @@ mod tests {
             SamplingFrequency::Hz11025,
         ] {
             let mixed = coding_bands(BlockType::Mixed, fs);
-            let coding = SpectrumCoding::choose(&values, BlockType::Mixed, mixed, fs);
+            let coding = SpectrumCoding::choose(&values, BlockType::Mixed, mixed, fs).0;
             assert_eq!((coding.region0_count, coding.region1_count), (7, 36));
             assert_eq!(coding.region_ends(mixed), [36, 200, 200], "{fs:?}");
             let [region0, region1, _] = coding.table_select;
@@ -1308,7 +1311,7 @@ mod tests {
                 .map(|(t, table)| (t, pair_bits(table, &values)))
                 .min_by_key(|&(_, bits)| bits)
                 .unwrap();
-            assert_eq!(cheapest_table(&values), expected, "{values:?}");
+            assert_eq!(cheapest_table(&magnitudes(&values)), expected, "{values:?}");
         }
     }
 
@@ -1351,7 +1354,7 @@ mod tests {
                 _ => 0,
             };
         }
-        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS);
+        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS).0;
         assert_eq!(
             written(&values, &coding).len(),
             coding.bit_count(&values, bands())
@@ -1370,7 +1373,7 @@ mod tests {
                 _ => 0,
             };
         }
-        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS);
+        let coding = SpectrumCoding::choose(&values, BlockType::Normal, bands(), FS).0;
         let below = |end| coding.bit_count_below(&values, bands(), end);
         let total = coding.bit_count(&values, bands());
         assert_eq!(below(0), 0);

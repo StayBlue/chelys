@@ -51,6 +51,8 @@ pub struct QuantizedGranule {
     /// 2.4.2.7), and for mixed blocks so above their two lowest subbands.
     pub values: [i32; GRANULE_LINES],
     pub coding: SpectrumCoding,
+    /// The bits of the values with that coding.
+    huffman_bits: usize,
 }
 
 impl QuantizedGranule {
@@ -60,13 +62,12 @@ impl QuantizedGranule {
     /// # Panics
     ///
     /// If a scalefactor is above its limit.
-    pub fn bit_len(&self, sampling_frequency: SamplingFrequency) -> usize {
+    pub fn bit_len(&self) -> usize {
         let compress = self
             .scalefactors
             .compress()
             .expect("scalefactors within their limits");
-        let bands = scalefactor_bands::coding_bands(self.block_type, sampling_frequency);
-        self.scalefactors.part2_length(compress) + self.coding.bit_count(&self.values, bands)
+        self.scalefactors.part2_length(compress) + self.huffman_bits
     }
 
     /// Partitions `values` of a granule of `block_type` and chooses Huffman
@@ -78,21 +79,21 @@ impl QuantizedGranule {
         sampling_frequency: SamplingFrequency,
     ) -> Self {
         let bands = scalefactor_bands::coding_bands(block_type, sampling_frequency);
-        let coding = SpectrumCoding::choose(&values, block_type, bands, sampling_frequency);
-        Self::with_coding(global_gain, values, block_type, sampling_frequency, coding)
+        let coded = SpectrumCoding::choose(&values, block_type, bands, sampling_frequency);
+        Self::with_coding(global_gain, values, block_type, sampling_frequency, coded)
     }
 
-    /// [`new`](Self::new), with the coding that it would choose already
-    /// chosen, as [`SpectrumCoding::count`] gives it.
+    /// [`new`](Self::new), with the coding that it would choose, and its
+    /// bits, already worked out, as [`SpectrumCoding::count`] gives them.
     pub fn with_coding(
         global_gain: u8,
         values: [i32; GRANULE_LINES],
         block_type: BlockType,
         sampling_frequency: SamplingFrequency,
-        coding: SpectrumCoding,
+        (coding, huffman_bits): (SpectrumCoding, usize),
     ) -> Self {
         debug_assert_eq!(
-            coding,
+            (coding.clone(), huffman_bits),
             SpectrumCoding::choose(
                 &values,
                 block_type,
@@ -106,6 +107,7 @@ impl QuantizedGranule {
             scalefactors: Scalefactors::new(block_type, sampling_frequency.version()),
             values,
             coding,
+            huffman_bits,
         }
     }
 

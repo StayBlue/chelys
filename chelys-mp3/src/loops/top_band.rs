@@ -82,7 +82,7 @@ pub fn level_above_bands(
     let mut kept =
         QuantizedGranule::new(granule.global_gain, values, block_type, sampling_frequency);
     kept.scalefactors = granule.scalefactors.clone();
-    (kept.bit_len(sampling_frequency) <= available_bits).then_some(kept)
+    (kept.bit_len() <= available_bits).then_some(kept)
 }
 
 /// Whether the lines above the highest scalefactor band of a long block at
@@ -153,7 +153,7 @@ mod tests {
         let mut xr = [0.0; GRANULE_LINES];
         xr[lines.clone()].fill(0.7);
         let granule = QuantizedGranule::new(210, [0; GRANULE_LINES], BlockType::Normal, FS);
-        let bits = granule.bit_len(FS);
+        let bits = granule.bit_len();
         assert!(level_above_bands(&granule, &xr, FS, bits).is_none());
         assert!(level_above_bands(&granule, &xr, FS, usize::MAX).is_some());
     }
