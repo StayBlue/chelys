@@ -24,7 +24,7 @@
 
 use std::f64::consts::PI;
 
-use crate::fft::{Complex, Fft};
+use crate::fft::{Complex, Fft, Pair};
 
 /// The most lines of any window: the 1024 of a long one.
 const MAX_LINES: usize = 1024;
@@ -38,11 +38,12 @@ fn unit(angle: f64) -> Complex {
 /// The MDCT of one window length, with its twiddle factors precomputed.
 #[derive(Debug)]
 pub struct Mdct {
-    /// `e^(-i pi (4p + 1) / 4M)` for `p < M/2`.
-    pre: Vec<Complex>,
+    /// `e^(-i pi (4p + 1) / 4M)` for `p < M/2`, those of `p` and `p + M/4`
+    /// together.
+    pre: Vec<Pair>,
     /// `2 e^(-i pi q / M)` for `q < M/2`: the twiddle after the DFT, with
     /// the MDCT's factor of 2.
-    post: Vec<Complex>,
+    post: Vec<Pair>,
     fft: Fft,
 }
 
@@ -60,18 +61,21 @@ impl Mdct {
         );
         let lines = window_len / 2;
         let m = lines as f64;
+        let pre = |p: usize| unit(-PI * (4 * p + 1) as f64 / (4.0 * m));
+        let post = |q: usize| {
+            let w = unit(-PI * q as f64 / m);
+            Complex {
+                re: 2.0 * w.re,
+                im: 2.0 * w.im,
+            }
+        };
         Self {
-            pre: (0..lines / 2)
-                .map(|p| unit(-PI * (4 * p + 1) as f64 / (4.0 * m)))
+            pre: (0..lines / 4)
+                .map(|p| Pair::new([p, p + lines / 4].map(pre)))
                 .collect(),
             post: (0..lines / 2)
-                .map(|q| {
-                    let w = unit(-PI * q as f64 / m);
-                    Complex {
-                        re: 2.0 * w.re,
-                        im: 2.0 * w.im,
-                    }
-                })
+                .step_by(2)
+                .map(|q| Pair::new([q, q + 1].map(post)))
                 .collect(),
             fft: Fft::new(lines / 2),
         }
@@ -79,7 +83,7 @@ impl Mdct {
 
     /// The lines of each window, `N/2`.
     pub fn lines(&self) -> usize {
-        2 * self.pre.len()
+        4 * self.pre.len()
     }
 
     /// The lines `X_k` of the windowed samples `z`, into `lines`.
@@ -92,20 +96,20 @@ impl Mdct {
         let m = self.lines();
         assert_eq!(z.len(), 2 * m, "a window's samples");
         assert_eq!(lines.len(), m, "a window's lines");
-        let u = |m_: usize| {
-            if m_ < m / 2 {
-                -z[3 * m / 2 - 1 - m_] - z[3 * m / 2 + m_]
-            } else {
-                z[m_ - m / 2] - z[3 * m / 2 - 1 - m_]
-            }
-        };
-        let mut v = [Complex::default(); MAX_LINES / 2];
-        let v = &mut v[..m / 2];
+        // `v_p` and `v_{p + M/4}`, for `p < M/4`, fold the samples at the
+        // same places of the window's quarters.
+        let half = m / 2;
+        let (first, second) = z.split_at(m);
+        let (a, b) = first.split_at(half);
+        let (c, d) = second.split_at(half);
+        let mut v = [Pair::default(); MAX_LINES / 4];
+        let v = &mut v[..m / 4];
         self.fft.transform_from(
             |p| {
-                let folded = Complex {
-                    re: u(2 * p),
-                    im: u(m - 1 - 2 * p),
+                let (up, down) = (2 * p, half - 1 - 2 * p);
+                let folded = Pair {
+                    re: [-c[down] - d[up], a[up] - b[down]],
+                    im: [a[down] - b[up], -c[up] - d[down]],
                 };
                 folded * self.pre[p]
             },
@@ -113,8 +117,10 @@ impl Mdct {
         );
         for (q, (v, &post)) in v.iter().zip(&self.post).enumerate() {
             let w = *v * post;
-            lines[2 * q] = w.re;
-            lines[m - 1 - 2 * q] = -w.im;
+            let up = &mut lines[4 * q..][..3];
+            (up[0], up[2]) = (w.re[0], w.re[1]);
+            let down = &mut lines[m - 3 - 4 * q..][..3];
+            (down[2], down[0]) = (-w.im[0], -w.im[1]);
         }
     }
 }
