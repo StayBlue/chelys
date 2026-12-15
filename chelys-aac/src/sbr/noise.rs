@@ -128,28 +128,30 @@ impl InverseFiltering {
 /// (4.6.18.6.2), from the covariances of `x` over `n` from 2 on: `x[n]`
 /// against `x[n - i]` and `x[n - j]`.
 fn prediction(x: &[Complex]) -> (Complex, Complex) {
-    let mut phi = [[Complex::default(); 3]; 3];
-    for n in 2..x.len() {
-        for i in 0..3 {
-            for j in 1..3 {
-                phi[i][j] = add(phi[i][j], mul(x[n - i], conj(x[n - j])));
-            }
-        }
+    let [mut phi01, mut phi02, mut phi12] = [Complex::default(); 3];
+    let (mut phi11, mut phi22) = (0.0, 0.0);
+    // Each sample's terms of phi01 and phi11 are those of phi12 and phi22
+    // a sample later.
+    let mut term12 = mul(x[1], conj(x[0]));
+    let mut squares = [x[1].norm_sqr(), x[0].norm_sqr()];
+    for x in x.windows(3) {
+        let term01 = mul(x[2], conj(x[1]));
+        phi01 = add(phi01, term01);
+        phi02 = add(phi02, mul(x[2], conj(x[0])));
+        phi12 = add(phi12, term12);
+        phi11 += squares[0];
+        phi22 += squares[1];
+        term12 = term01;
+        squares = [x[2].norm_sqr(), squares[0]];
     }
-    let d = phi[2][2].re * phi[1][1].re - phi[1][2].norm_sqr() / (1.0 + EPS_INV);
+    let d = phi22 * phi11 - phi12.norm_sqr() / (1.0 + EPS_INV);
     let a1 = if d != 0.0 {
-        scale(
-            sub(mul(phi[0][1], phi[1][2]), mul(phi[0][2], phi[1][1])),
-            1.0 / d,
-        )
+        scale(sub(mul(phi01, phi12), scale(phi02, phi11)), 1.0 / d)
     } else {
         Complex::default()
     };
-    let a0 = if phi[1][1].re != 0.0 {
-        scale(
-            add(phi[0][1], mul(a1, conj(phi[1][2]))),
-            -1.0 / phi[1][1].re,
-        )
+    let a0 = if phi11 != 0.0 {
+        scale(add(phi01, mul(a1, conj(phi12))), -1.0 / phi11)
     } else {
         Complex::default()
     };
@@ -169,9 +171,9 @@ fn prediction_energies(x: &[Complex]) -> (f64, f64) {
     let (a0, a1) = prediction(x);
     let mut energy = 0.0;
     let mut residual = 0.0;
-    for n in 2..x.len() {
-        energy += x[n].norm_sqr();
-        residual += add(x[n], add(mul(a0, x[n - 1]), mul(a1, x[n - 2]))).norm_sqr();
+    for x in x.windows(3) {
+        energy += x[2].norm_sqr();
+        residual += add(x[2], add(mul(a0, x[1]), mul(a1, x[0]))).norm_sqr();
     }
     (energy, residual)
 }
