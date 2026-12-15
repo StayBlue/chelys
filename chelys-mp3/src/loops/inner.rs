@@ -43,7 +43,8 @@ pub fn quantize(xr: &[f64; GRANULE_LINES], global_gain: u8) -> Option<[i32; GRAN
     (Lines::new(xr).quantize(global_gain)).map(|magnitudes| with_signs(&magnitudes, xr))
 }
 
-/// The quantised values of the lines `xr`, given their magnitudes.
+/// The quantised values of the lines `xr`, given their magnitudes. A line of
+/// -0.0 counts as positive, as where a band of intensity stereo is filled.
 pub fn with_signs(
     magnitudes: &[i16; GRANULE_LINES],
     xr: &[f64; GRANULE_LINES],
@@ -51,11 +52,7 @@ pub fn with_signs(
     let mut values = [0; GRANULE_LINES];
     for ((value, &magnitude), xr) in values.iter_mut().zip(magnitudes).zip(xr) {
         let magnitude = i32::from(magnitude);
-        *value = if xr.is_sign_negative() {
-            -magnitude
-        } else {
-            magnitude
-        };
+        *value = if *xr < 0.0 { -magnitude } else { magnitude };
     }
     values
 }
@@ -532,6 +529,14 @@ fn bisect_between(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_of_negative_zero_takes_a_positive_value() {
+        let mut xr = [0.0; GRANULE_LINES];
+        xr[..3].copy_from_slice(&[-0.0, -1.0, 1.0]);
+        let values = with_signs(&[1; GRANULE_LINES], &xr);
+        assert_eq!(values[..3], [1, -1, 1]);
+    }
 
     /// The decoder restores `sign(ix) * |ix|^(4/3) * 2^((global_gain - 210) / 4)`
     /// (clause 2.4.3.4.7.1), so values on the quantizer's grid come back
