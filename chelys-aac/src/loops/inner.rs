@@ -323,6 +323,7 @@ fn coarsest_step(
     allowed: f64,
     search: Search,
 ) -> Option<u8> {
+    debug_assert!(lines.len() % 4 == 0);
     let energy: f64 = lines.iter().zip(weights).map(|(x, w)| x * x * w).sum();
     if energy <= allowed {
         return None;
@@ -339,13 +340,23 @@ fn coarsest_step(
             return false;
         }
         // The sum of errors, none of them negative, only grows: once past
-        // `allowed`, it stays past it.
+        // `allowed`, it stays past it. Looked at every 4 lines, of which
+        // every band has a multiple, it lets their errors be vectorized.
         let mut distortion = 0.0;
-        for ((&scaled, &x), &weight) in scaled.iter().zip(lines).zip(weights) {
-            let magnitude = truncate((scaled * scale + MAGIC_NUMBER).min(BEYOND_MAGNITUDE));
-            let requantized = powers[(magnitude as u32).min(MAX_MAGNITUDE) as usize];
-            let error = x.abs() - requantized * gain;
-            distortion += error * error * weight;
+        let fours = scaled.chunks_exact(4).zip(lines.chunks_exact(4));
+        for ((scaled, lines), weights) in fours.zip(weights.chunks_exact(4)) {
+            let magnitudes: [i32; 4] = std::array::from_fn(|i| {
+                truncate((scaled[i] * scale + MAGIC_NUMBER).min(BEYOND_MAGNITUDE))
+            });
+            let requantized =
+                magnitudes.map(|magnitude| powers[(magnitude as u32).min(MAX_MAGNITUDE) as usize]);
+            let errors: [f64; 4] = std::array::from_fn(|i| {
+                let error = lines[i].abs() - requantized[i] * gain;
+                error * error * weights[i]
+            });
+            for error in errors {
+                distortion += error;
+            }
             if distortion > allowed {
                 return false;
             }
