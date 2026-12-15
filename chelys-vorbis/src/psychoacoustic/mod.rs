@@ -572,8 +572,10 @@ impl Tables {
 #[derive(Debug)]
 struct FftTables {
     partitions: Vec<Partition>,
-    /// `sprdngf(bval(bb), bval(b))` at `bb * n + b`, for `n` partitions.
-    spreading: Vec<f64>,
+    /// For each partition `bb`, the partitions that it spreads into, those
+    /// `b` from the first to the last whose `sprdngf(bval(bb), bval(b))` is
+    /// not 0, and those values.
+    spreading: Vec<(Range<usize>, Vec<f64>)>,
     /// `rnorm(b)` (step 6).
     rnorm: Vec<f64>,
     /// The threshold in quiet of each partition as an energy of the FFT.
@@ -593,15 +595,23 @@ impl FftTables {
     fn new(sample_rate: u32, fft: Fft) -> Self {
         let partitions = partitions::partitions(sample_rate, fft);
         let n = partitions.len();
-        let mut spreading = vec![0.0; n * n];
-        for (bb, from) in partitions.iter().enumerate() {
-            for (b, to) in partitions.iter().enumerate() {
-                spreading[bb * n + b] = spreading_function(from.bval, to.bval);
+        let spreading: Vec<(Range<usize>, Vec<f64>)> = (partitions.iter())
+            .map(|from| {
+                let row: Vec<f64> = (partitions.iter())
+                    .map(|to| spreading_function(from.bval, to.bval))
+                    .collect();
+                let start = row.iter().position(|&s| s != 0.0).expect("its own");
+                let end = row.iter().rposition(|&s| s != 0.0).expect("its own") + 1;
+                (start..end, row[start..end].to_vec())
+            })
+            .collect();
+        let mut sums = vec![0.0; n];
+        for (reach, row) in &spreading {
+            for (sum, &sprdngf) in sums[reach.clone()].iter_mut().zip(row) {
+                *sum += sprdngf;
             }
         }
-        let rnorm = (0..n)
-            .map(|b| 1.0 / (0..n).map(|bb| spreading[bb * n + b]).sum::<f64>())
-            .collect();
+        let rnorm = sums.into_iter().map(|sum| 1.0 / sum).collect();
         let samples = 2 * fft.lines();
         let (widths, trebles) = band_weights(&partitions, f64::from(sample_rate) / samples as f64);
         let bands = (partitions.iter())
@@ -662,17 +672,17 @@ impl FftTables {
         }
     }
 
-    /// Each partition's values convolved with the spreading function (step
-    /// 6).
-    fn spread(&self, values: &[f64], out: &mut [f64]) {
-        let n = self.partitions.len();
-        out.fill(0.0);
-        for (bb, &value) in values.iter().enumerate() {
-            if value != 0.0 {
-                let row = &self.spreading[bb * n..(bb + 1) * n];
-                for (out, &sprdngf) in out.iter_mut().zip(row) {
-                    *out += value * sprdngf;
-                }
+    /// Two values of each partition, each convolved with the spreading
+    /// function (step 6).
+    fn spread(&self, values: [&[f64]; 2], out: [&mut [f64]; 2]) {
+        let [first, second] = out;
+        first.fill(0.0);
+        second.fill(0.0);
+        for ((&a, &b), (reach, row)) in values[0].iter().zip(values[1]).zip(&self.spreading) {
+            let (first, second) = (&mut first[reach.clone()], &mut second[reach.clone()]);
+            for ((first, second), &sprdngf) in first.iter_mut().zip(second).zip(row) {
+                *first += a * sprdngf;
+                *second += b * sprdngf;
             }
         }
     }
@@ -772,25 +782,42 @@ fn power_ratio(tb: f64) -> f64 {
     10f64.powf(-snr / 10.0)
 }
 
+/// The normalized unpredictability from which a partition is wholly a
+/// noise, its tonality 0, and that to which it is wholly a tone, its
+/// tonality 1: [`tonality`] reaches 0 at `e^(-0.299 / 0.43)`, 0.499, and 1
+/// at `e^(-1.299 / 0.43)`, 0.0488, and these lie past them by a margin,
+/// whatever the rounding of its logarithm.
+const WHOLLY_NOISE: f64 = 0.51;
+const WHOLLY_TONE: f64 = 0.045;
+
 /// The magnitude and phase of each line of an FFT's last two blocks, from
 /// which steps 3 and 4 predict the next.
 #[derive(Debug)]
 struct Predictor {
-    /// Of each line, the magnitude and `e^(i f)` of the last block and of
-    /// the block before it.
-    last: Vec<(f64, Complex)>,
-    before_last: Vec<(f64, Complex)>,
+    last: Lines,
+    before_last: Lines,
 }
 
-/// A line of the silence the model starts from: no magnitude, and the
-/// phase 0 (ISO/IEC 13818-7, clause C.1.1).
-const SILENT_LINE: (f64, Complex) = (0.0, Complex { re: 1.0, im: 0.0 });
+/// The magnitude `r` and phase, as `e^(i f)`, of each line of a block.
+#[derive(Clone, Debug)]
+struct Lines {
+    r: Vec<f64>,
+    cos: Vec<f64>,
+    sin: Vec<f64>,
+}
 
 impl Predictor {
+    /// The predictor of `lines` lines, which start from silence: no
+    /// magnitude, and the phase 0 (ISO/IEC 13818-7, clause C.1.1).
     fn new(lines: usize) -> Self {
+        let silence = Lines {
+            r: vec![0.0; lines],
+            cos: vec![1.0; lines],
+            sin: vec![0.0; lines],
+        };
         Self {
-            last: vec![SILENT_LINE; lines],
-            before_last: vec![SILENT_LINE; lines],
+            last: silence.clone(),
+            before_last: silence,
         }
     }
 
@@ -803,34 +830,67 @@ impl Predictor {
     /// and none predicted is wholly unpredictable, 1, as in chelys's AAC
     /// encoder.
     fn unpredictability(&mut self, x: &[Complex], c: &mut [f64]) {
-        for (w, (x, c)) in x.iter().zip(c).enumerate() {
-            let ((r1, f1), (r2, f2)) = (self.last[w], self.before_last[w]);
-            let r_pred = 2.0 * r1 - r2;
-            let conj = Complex {
-                re: f2.re,
-                im: -f2.im,
-            };
-            let predicted = f1 * f1 * conj;
-            let r = (x.re * x.re + x.im * x.im).sqrt();
-            let dre = x.re - r_pred * predicted.re;
-            let dim = x.im - r_pred * predicted.im;
-            let scale = r + r_pred.abs();
-            *c = if scale == 0.0 {
-                1.0
-            } else {
-                (dre * dre + dim * dim).sqrt() / scale
-            };
-            let phase = if r == 0.0 {
-                SILENT_LINE.1
-            } else {
-                Complex {
-                    re: x.re / r,
-                    im: x.im / r,
-                }
-            };
-            self.before_last[w] = self.last[w];
-            self.last[w] = (r, phase);
-        }
+        // The block before the last gives way to this one.
+        let (last, now) = (&self.last, &mut self.before_last);
+        predict(
+            x,
+            c,
+            &last.r,
+            &last.cos,
+            &last.sin,
+            &mut now.r,
+            &mut now.cos,
+            &mut now.sin,
+        );
+        std::mem::swap(&mut self.last, &mut self.before_last);
+    }
+}
+
+/// 1 for 0, and 0 for any other value.
+fn one_if_zero(x: f64) -> f64 {
+    if x == 0.0 { 1.0 } else { 0.0 }
+}
+
+/// [`Predictor::unpredictability`] of the lines `x`, into `c`, from those of
+/// the last block, `r1`, `cos1` and `sin1`, and of the block before it, `r`,
+/// `cos` and `sin`, whose place the lines `x` then take.
+///
+/// A function of its own, each slice a parameter, so that the compiler knows
+/// that none overlaps another and takes two lines at a time.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn predict(
+    x: &[Complex],
+    c: &mut [f64],
+    r1: &[f64],
+    cos1: &[f64],
+    sin1: &[f64],
+    r: &mut [f64],
+    cos: &mut [f64],
+    sin: &mut [f64],
+) {
+    let n = x.len();
+    let (r1, cos1, sin1) = (&r1[..n], &cos1[..n], &sin1[..n]);
+    let (c, r, cos, sin) = (&mut c[..n], &mut r[..n], &mut cos[..n], &mut sin[..n]);
+    for w in 0..n {
+        let r_pred = 2.0 * r1[w] - r[w];
+        // e^(i f_pred), as e^(2 i f(t-1)) e^(-i f(t-2)).
+        let cos2 = cos1[w] * cos1[w] - sin1[w] * sin1[w];
+        let sin2 = cos1[w] * sin1[w] + sin1[w] * cos1[w];
+        let cos_pred = cos2 * cos[w] + sin2 * sin[w];
+        let sin_pred = sin2 * cos[w] - cos2 * sin[w];
+        let x = x[w];
+        let now = (x.re * x.re + x.im * x.im).sqrt();
+        let dre = x.re - r_pred * cos_pred;
+        let dim = x.im - r_pred * sin_pred;
+        let scale = now + r_pred.abs();
+        // 1 in place of a divisor of 0, added where the quotient is then to
+        // be 1 too, and 0 elsewhere: cheaper than choosing between results.
+        let (silent, unscaled) = (one_if_zero(now), one_if_zero(scale));
+        c[w] = ((dre * dre + dim * dim).sqrt() + unscaled) / (scale + unscaled);
+        r[w] = now;
+        cos[w] = (x.re + silent) / (now + silent);
+        sin[w] = x.im / (now + silent);
     }
 }
 
@@ -1006,10 +1066,10 @@ impl Partitioned {
         }
     }
 
-    /// Steps 5 to 12 for a block of the FFT of `tables`, from the energy
+    /// Steps 5 to 11 for a block of the FFT of `tables`, from the energy
     /// `r(w)^2` and the unpredictability `c(w)` of each of its lines, with
     /// pre-echo control by `rpelev`: the threshold of each partition, into
-    /// `thresholds`, and the block's perceptual entropy.
+    /// `thresholds`.
     ///
     /// A short block shares its first half with the second half of the one
     /// before it, whose `nb(b)` an onset in that half has already raised,
@@ -1029,37 +1089,52 @@ impl Partitioned {
         c: &[f64],
         rpelev: f64,
         thresholds: &mut Vec<f64>,
-    ) -> f64 {
+    ) {
         thresholds.resize(tables.partitions.len(), 0.0);
         // Step 5: each partition's energy and weighted unpredictability.
         for (b, p) in tables.partitions.iter().enumerate() {
-            let lines = p.lines.clone();
-            self.e[b] = energy[lines.clone()].iter().sum();
-            self.weighted[b] = (energy[lines.clone()].iter())
-                .zip(&c[lines])
-                .map(|(&e, &c)| e * c)
-                .sum();
+            let (mut sum, mut weighted) = (0.0, 0.0);
+            for (&e, &c) in energy[p.lines.clone()].iter().zip(&c[p.lines.clone()]) {
+                sum += e;
+                weighted += e * c;
+            }
+            (self.e[b], self.weighted[b]) = (sum, weighted);
         }
 
         // Step 6: spread.
-        tables.spread(&self.e, &mut self.ecb);
-        tables.spread(&self.weighted, &mut self.ct);
+        tables.spread([&self.e, &self.weighted], [&mut self.ecb, &mut self.ct]);
 
-        // Steps 7 to 12, each partition's threshold.
-        let mut entropy = 0.0;
-        for (b, p) in tables.partitions.iter().enumerate() {
+        // Steps 7 to 11, each partition's threshold.
+        let (tone, noise) = (power_ratio(1.0), power_ratio(0.0));
+        for (b, threshold) in thresholds.iter_mut().enumerate() {
             let ecb = self.ecb[b];
             // Without energy, `cb(b)` is undefined, and the threshold 0
             // whatever the tonality.
             let cb = if ecb == 0.0 { 0.0 } else { self.ct[b] / ecb };
-            let nb = ecb * tables.rnorm[b] * power_ratio(tonality(cb));
+            let bc = if cb >= WHOLLY_NOISE {
+                noise
+            } else if cb <= WHOLLY_TONE {
+                tone
+            } else {
+                power_ratio(tonality(cb))
+            };
+            let nb = ecb * tables.rnorm[b] * bc;
             let limited = nb.min(self.nb_last[b] * rpelev);
             self.nb_last[b] = nb;
-            let thr = tables.quiet[b].max(limited);
-            // Step 12, each partition weighed by one less than its lines,
-            // as chelys's AAC encoder reads it.
-            entropy -= (p.lines.len() - 1) as f64 * (thr / (self.e[b] + ENTROPY_UNIT)).log10();
-            thresholds[b] = thr;
+            *threshold = tables.quiet[b].max(limited);
+        }
+    }
+
+    /// Step 12: the perceptual entropy of the block whose thresholds
+    /// [`threshold`](Self::threshold) last gave, `thresholds`, each
+    /// partition weighed by one less than its lines, as chelys's AAC
+    /// encoder reads it.
+    fn entropy(&self, tables: &FftTables, thresholds: &[f64]) -> f64 {
+        let mut entropy = 0.0;
+        for ((p, &thr), &e) in tables.partitions.iter().zip(thresholds).zip(&self.e) {
+            if p.lines.len() > 1 {
+                entropy -= (p.lines.len() - 1) as f64 * (thr / (e + ENTROPY_UNIT)).log10();
+            }
         }
         entropy
     }
@@ -1192,13 +1267,14 @@ impl Model {
         // Steps 5 to 12 for each short block.
         let mut entropies = [0.0; SHORT_BLOCKS];
         for (k, (thresholds, entropy)) in out.short.iter_mut().zip(&mut entropies).enumerate() {
-            *entropy = self.short.threshold(
+            self.short.threshold(
                 &tables.short,
                 &self.short_energy[k],
                 &self.short_c[k],
                 RPELEV_SHORT,
                 thresholds,
             );
+            *entropy = self.short.entropy(&tables.short, thresholds);
         }
 
         // Step 13: each short block rises from the most of the eight before
