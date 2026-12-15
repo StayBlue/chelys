@@ -79,6 +79,9 @@ pub(in crate::stream) struct ModelCoding {
     /// Whether each granule's lines above its highest scalefactor band are
     /// given back their level (see [`loops::level_above_bands`]).
     keeps_level: bool,
+    /// Whether the excess of each frame is measured (see
+    /// [`CodedFrame::excess`]).
+    measures_excess: bool,
     sampling_frequency: SamplingFrequency,
     /// Whether the frame being coded is coded in MS stereo, and its
     /// granules as every try at coding it starts from, both worked out
@@ -115,6 +118,7 @@ impl ModelCoding {
             steered: !by_noise,
             max_ratio: least_band_snr_db(config).map_or(f64::INFINITY, |db| 10f64.powf(-db / 10.0)),
             keeps_level: !by_noise && loops::keeps_level_above_bands(fs),
+            measures_excess: matches!(config.rate, StreamRate::Variable(_)),
             sampling_frequency: fs,
             ms_stereo: false,
             prepared: Vec::new(),
@@ -226,6 +230,7 @@ impl Coding for ModelCoding {
             fixed_bands_within: self.fixed_bands_within,
             steered: self.steered,
             keeps_level: self.keeps_level,
+            measures_excess: self.measures_excess,
             ms_stereo,
             sampling_frequency: fs,
         };
@@ -316,6 +321,8 @@ struct FrameToQuantize<'a> {
     /// Whether each granule's lines above its highest scalefactor band are
     /// given back their level.
     keeps_level: bool,
+    /// Whether the excess of each granule is measured.
+    measures_excess: bool,
     ms_stereo: bool,
     sampling_frequency: SamplingFrequency,
 }
@@ -342,8 +349,8 @@ struct FrameTry {
     /// Whether every granule was within its allowed distortion, as the
     /// outer loop judges it.
     within_allowance: bool,
-    /// The largest [`loops::excess`] of its granules.
-    excess: f64,
+    /// The largest [`loops::excess`] of its granules, if measured.
+    excess: Option<f64>,
     reservoir: Reservoir,
 }
 
@@ -615,6 +622,7 @@ fn quantize_frame(
         fixed_bands_within,
         steered,
         keeps_level,
+        measures_excess,
         ms_stereo,
         sampling_frequency: fs,
     } = to_quantize;
@@ -622,7 +630,7 @@ fn quantize_frame(
     // Each channel's first granule, for scfsi in the second.
     let mut first: Vec<Option<(GranuleSummary, Scalefactors)>> = vec![None; frame[0].len()];
     let mut within_allowance = true;
-    let mut excess: f64 = 0.0;
+    let mut excess = measures_excess.then_some(0.0);
     let mut granules = Vec::with_capacity(frame.len());
     for (gr, granule) in frame.iter().enumerate() {
         let mut lines = prepared[gr].lines.clone();
@@ -718,9 +726,11 @@ fn quantize_frame(
                 return None;
             }
             within_allowance &= outcome.within_allowance;
-            excess = excess.max(loops::excess(xr, xmin, &outcome.granule, fs));
-            if excess > 1.0 && if_outside == IfOutsideAllowance::GiveUpBeyond {
-                return None;
+            if let Some(excess) = &mut excess {
+                *excess = f64::max(*excess, loops::excess(xr, xmin, &outcome.granule, fs));
+                if *excess > 1.0 && if_outside == IfOutsideAllowance::GiveUpBeyond {
+                    return None;
+                }
             }
             quantized.push(outcome.granule);
         }

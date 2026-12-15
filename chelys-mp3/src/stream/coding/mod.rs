@@ -31,8 +31,16 @@ pub(super) struct CodedFrame {
     pub(super) ms_stereo: bool,
     pub(super) intensity_stereo: bool,
     /// The largest [`loops::excess`](crate::loops::excess) of its granules: at most 1 if all are
-    /// within their allowed distortion.
-    pub(super) excess: f64,
+    /// within their allowed distortion. `None` where the bitrate does not
+    /// depend on it, at a constant or mean one.
+    pub(super) excess: Option<f64>,
+}
+
+impl CodedFrame {
+    /// The [`excess`](Self::excess) of a frame at a variable bitrate.
+    pub(super) fn measured_excess(&self) -> f64 {
+        self.excess.expect("measured at a variable bitrate")
+    }
 }
 
 /// How [`FrameEncoder`](super::frame_encoder::FrameEncoder) analyses and quantises granules.

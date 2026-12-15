@@ -125,7 +125,7 @@ impl<F: FnMut(usize, usize) -> BlockType> Coding for FixedGainCoding<F> {
             granules,
             ms_stereo: self.ms_stereo,
             intensity_stereo: false,
-            excess: 0.0,
+            excess: None,
         })
     }
 }

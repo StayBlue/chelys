@@ -500,7 +500,8 @@ impl<C: Coding> FrameEncoder<C> {
                             ancillary_bits,
                             index != highest,
                         );
-                        let within = at.as_ref().is_some_and(|at| at.coded.excess <= 1.0);
+                        let within =
+                            (at.as_ref()).is_some_and(|at| at.coded.measured_excess() <= 1.0);
                         (at, within)
                     });
                     let kept =
@@ -764,7 +765,7 @@ impl<C: Coding> FrameEncoder<C> {
         account.credit(frame_bits as isize - used as isize);
         if let Schedule::Budget { budget, .. } = &mut self.schedule {
             budget.account = account;
-            budget.demand.frame_done(kept.coded.excess);
+            budget.demand.frame_done(kept.coded.measured_excess());
             #[cfg(test)]
             self.budget_log.push(BudgetFrame {
                 used: logged.0,
