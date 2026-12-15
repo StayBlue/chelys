@@ -149,6 +149,31 @@ pub fn convert<S: Sample>(sample: S) -> f64 {
     x.clamp(-MAX_MAGNITUDE, MAX_MAGNITUDE)
 }
 
+/// Appends to each of `channels` its samples of interleaved input, one of
+/// each channel in turn, [converted](convert).
+///
+/// # Panics
+///
+/// If there are no `channels`, or `samples` does not hold as many samples
+/// of each.
+pub fn append_interleaved<S: Sample>(samples: &[S], channels: &mut [Vec<f64>]) {
+    let count = channels.len();
+    assert!(
+        samples.len() % count == 0,
+        "{} samples are not as many of each of {count} channels",
+        samples.len(),
+    );
+    for (c, channel) in channels.iter_mut().enumerate() {
+        // With a count known as the code is compiled, the compiler converts
+        // several samples at once.
+        match count {
+            1 => channel.extend(samples.iter().map(|&s| convert(s))),
+            2 => channel.extend(samples.chunks_exact(2).map(|s| convert(s[c]))),
+            _ => channel.extend(samples.chunks_exact(count).map(|s| convert(s[c]))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +191,21 @@ mod tests {
         assert_eq!(convert(1e12f64), MAX_MAGNITUDE);
         assert_eq!(convert(-f32::MAX), -MAX_MAGNITUDE);
         assert_eq!(convert(MAX_MAGNITUDE), MAX_MAGNITUDE);
+    }
+
+    #[test]
+    fn appends_each_channel_its_samples() {
+        for count in [1, 2, 3, 6] {
+            let samples: Vec<f32> = (0..5 * count).map(|i| i as f32 / 64.0).collect();
+            let mut channels = vec![vec![-1.0]; count];
+            append_interleaved(&samples, &mut channels);
+            append_interleaved::<f32>(&[], &mut channels);
+            for (c, channel) in channels.iter().enumerate() {
+                let given = (0..5).map(|i| (c + i * count) as f64 / 64.0);
+                let expected: Vec<f64> = std::iter::once(-1.0).chain(given).collect();
+                assert_eq!(channel, &expected, "channel {c} of {count}");
+            }
+        }
     }
 
     fn at(channel: usize, sample: usize) -> Result<(), NonFiniteSample> {
