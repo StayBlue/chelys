@@ -49,6 +49,9 @@ pub const LEAD: usize = 2;
 /// end, the most of `bs_var_bord_1`.
 pub const WINDOW: usize = LEAD + RATE * (16 + 3);
 
+/// The subband samples of a frame.
+const FRAME: usize = RATE * 16;
+
 /// How much nearer, in the logarithm of `1 +` the tone, a stronger level
 /// of inverse filtering must bring the generated band to the original's
 /// to be chosen over a weaker one, so that noise in the estimates does not
@@ -222,27 +225,43 @@ fn tone(energy: f64, residual: f64) -> f64 {
     (energy / residual / NOISE_GAIN - 1.0).max(0.0)
 }
 
+/// The energy of a signal and that of its prediction's residual (see
+/// [`prediction_energies`]).
+type Energies = (f64, f64);
+
+/// The levels of inverse filtering, `bs_invf_mode`.
+const LEVELS: usize = 4;
+
 /// The analysis of a channel's frame for its inverse filtering and noise
 /// floors.
 pub struct ChannelAnalysis<'a> {
     /// The frame's subband samples, from [`LEAD`] before its first, of
     /// [`WINDOW`] at least.
     x: &'a [[Complex; 64]],
+    kx: usize,
     /// `α0` and `α1` of each subband below `kx`, as a decoder would find
     /// them over the frame.
     alphas: Vec<(Complex, Complex)>,
     /// For each subband of the SBR range, from `kx`, the subband below
     /// `kx` that the decoder patches to it, if any.
     sources: Vec<Option<usize>>,
+    /// The chirp factors of each subband of the SBR range that each level
+    /// sent for its noise band gives.
+    chirps: Vec<[f64; LEVELS]>,
+    /// For each subband of the SBR range, the energies over the frame of
+    /// the original, and of the generated band by the level sent.
+    frame: Vec<(Energies, [Energies; LEVELS])>,
 }
 
 impl<'a> ChannelAnalysis<'a> {
-    pub fn new(x: &'a [[Complex; 64]], bands: &BandTables) -> Self {
+    /// The analysis of `x`, its decoder holding `state` from the frame
+    /// before.
+    pub fn new(x: &'a [[Complex; 64]], state: &InverseFiltering, bands: &BandTables) -> Self {
         assert!(x.len() >= WINDOW, "{} subband samples", x.len());
         let kx = bands.kx();
         // The decoder's covariances run over numTimeSlots * RATE + 6
         // samples of X_Low from tHFAdj before the frame (4.6.18.6.2).
-        let span = 16 * RATE + 6 + LEAD;
+        let span = FRAME + 6 + LEAD;
         let alphas = (0..kx)
             .map(|p| {
                 let s: Vec<Complex> = x[..span.min(x.len())].iter().map(|row| row[p]).collect();
@@ -259,25 +278,69 @@ impl<'a> ChannelAnalysis<'a> {
                 k += 1;
             }
         }
-        Self { x, alphas, sources }
+        let chirps = (bands.noise.windows(2).enumerate())
+            .flat_map(|(band, borders)| {
+                let chirps = std::array::from_fn(|level| state.chirp(band, level as u8));
+                std::iter::repeat_n(chirps, borders[1] - borders[0])
+            })
+            .collect();
+        let mut analysis = Self {
+            x,
+            kx,
+            alphas,
+            sources,
+            chirps,
+            frame: Vec::new(),
+        };
+        analysis.frame = (0..bands.m())
+            .map(|k| {
+                (
+                    analysis.original(k, 0, FRAME),
+                    std::array::from_fn(|level| analysis.generated(k, level as u8, 0, FRAME)),
+                )
+            })
+            .collect();
+        analysis
     }
 
-    /// The subband `k` of the SBR range as the decoder's HF generator
-    /// makes it with the chirp factor `bw`, from the frame's subband
+    /// The subband samples analyzed, from the frame's first.
+    pub fn frame_samples(&self) -> &[[Complex; 64]] {
+        &self.x[LEAD..]
+    }
+
+    /// The energies, from the frame's subband sample `from` to `to`, of the
+    /// original's subband `k` of the SBR range, and of the generated one
+    /// where `level` is sent.
+    fn energies(&self, k: usize, level: u8, from: usize, to: usize) -> (Energies, Energies) {
+        if (from, to) == (0, FRAME) {
+            let (original, generated) = &self.frame[k];
+            (*original, generated[usize::from(level)])
+        } else {
+            (
+                self.original(k, from, to),
+                self.generated(k, level, from, to),
+            )
+        }
+    }
+
+    /// The energies of the subband `k` of the SBR range as the decoder's HF
+    /// generator makes it where `level` is sent, from the frame's subband
     /// sample `from` (or [`LEAD`] earlier, as far as the low band reaches)
     /// to `to` (4.6.18.6.3).
-    fn generated(&self, k: usize, bw: f64, from: usize, to: usize) -> Vec<Complex> {
+    fn generated(&self, k: usize, level: u8, from: usize, to: usize) -> Energies {
         let Some(p) = self.sources[k] else {
-            return Vec::new();
+            return (0.0, 0.0);
         };
+        let bw = self.chirps[k][usize::from(level)];
         let (a0, a1) = self.alphas[p];
         let (a0, a1) = (scale(a0, bw), scale(a1, bw * bw));
         // The low band's sample at the frame's subband sample l is x[l +
         // LEAD], back to l = -LEAD.
         let s = |l: usize| self.x[l][p];
-        (from.max(LEAD)..to + LEAD)
+        let generated: Vec<Complex> = (from.max(LEAD)..to + LEAD)
             .map(|i| add(s(i), add(mul(a0, s(i - 1)), mul(a1, s(i - 2)))))
-            .collect()
+            .collect();
+        prediction_energies(&generated)
     }
 
     /// The energy of the original's subband `k` (from 0) from the frame's
@@ -289,50 +352,33 @@ impl<'a> ChannelAnalysis<'a> {
     }
 
     /// The energies of the original's subband `k` of the SBR range from
-    /// the frame's subband sample `from` to `to`, and of its prediction's
-    /// residual.
-    fn original(&self, kx: usize, k: usize, from: usize, to: usize) -> (f64, f64) {
+    /// the frame's subband sample `from` to `to`.
+    fn original(&self, k: usize, from: usize, to: usize) -> Energies {
         let s: Vec<Complex> = self.x[from..to + LEAD]
             .iter()
-            .map(|row| row[kx + k])
+            .map(|row| row[self.kx + k])
             .collect();
         prediction_energies(&s)
     }
 }
 
 /// The tones of the original and of the generated band, each as strong as
-/// the noise beside it times the value, of noise band `band` of the
-/// channels from the frame's subband sample `from` to `to`, the band
-/// generated with the chirp factor of each channel in `bw`.
+/// the noise beside it times the value, of the subbands `subbands` (from 0,
+/// not `kx`) of the channels from the frame's subband sample `from` to
+/// `to`, where `level` is sent for their noise band.
 fn tones(
-    channels: &[ChannelAnalysis],
-    bands: &BandTables,
-    band: usize,
-    bw: &[f64],
-    from: usize,
-    to: usize,
-) -> (f64, f64) {
-    let subbands = bands.noise[band]..bands.noise[band + 1];
-    tones_of(channels, bands.kx(), subbands, bw, from, to)
-}
-
-/// The tones of the original and of the generated band, as [`tones`]
-/// gives them, of the subbands `subbands` (from 0, not `kx`).
-fn tones_of(
-    channels: &[ChannelAnalysis],
-    kx: usize,
+    channels: &[&ChannelAnalysis],
     subbands: std::ops::Range<usize>,
-    bw: &[f64],
+    level: u8,
     from: usize,
     to: usize,
 ) -> (f64, f64) {
     let (mut original, mut generated) = ((0.0, 0.0), (0.0, 0.0));
-    for (channel, &bw) in channels.iter().zip(bw) {
-        for k in subbands.start - kx..subbands.end - kx {
-            let (e, r) = channel.original(kx, k, from, to);
-            original = (original.0 + e, original.1 + r);
-            let (e, r) = prediction_energies(&channel.generated(k, bw, from, to));
-            generated = (generated.0 + e, generated.1 + r);
+    for channel in channels {
+        for k in subbands.start - channel.kx..subbands.end - channel.kx {
+            let (o, g) = channel.energies(k, level, from, to);
+            original = (original.0 + o.0, original.1 + o.1);
+            generated = (generated.0 + g.0, generated.1 + g.1);
         }
     }
     let generated = if generated.0 <= original.0 * FAINT_GENERATED {
@@ -344,7 +390,7 @@ fn tones_of(
 }
 
 /// The energy of a generated band, against the original's, at or below
-/// which [`tones_of`] takes it to hold no tone: 60 dB below.
+/// which [`tones`] takes it to hold no tone: 60 dB below.
 //
 // Spec gap: chelys's own. The encoder's subbands below kx hold what the
 // QMF bank leaks of the original's high band, some 90 dB below it; where
@@ -375,7 +421,7 @@ pub const HELD_TONE: (f64, f64) = (4.0, 2.0);
 
 /// For each band of high resolution of a channel, whether the original
 /// holds a strong tone over the frame that the band generated with the
-/// chirp factors `bw` misses, so that it is sent as a sinusoid to add;
+/// levels `modes` sent misses, so that it is sent as a sinusoid to add;
 /// `held` those the frame before sent.
 ///
 /// Spec gap: 4.B.18.5 has the encoder assess "where a strong tonal
@@ -388,28 +434,20 @@ pub const HELD_TONE: (f64, f64) = (4.0, 2.0);
 /// [`HELD_TONE`]'s where the frame before sent it.
 pub fn missing_tones(
     channel: &ChannelAnalysis,
-    bw: &[f64],
+    modes: &[u8],
     bands: &BandTables,
     held: &[bool],
 ) -> Vec<bool> {
-    let frame = RATE * 16;
     // Every subband, those beside the SBR range too: a tone just below kx
     // or just above k2 leaks into the range's edge bands.
-    let energy: Vec<f64> = (0..64).map(|k| channel.energy(k, 0, frame)).collect();
+    let energy: Vec<f64> = (0..64).map(|k| channel.energy(k, 0, FRAME)).collect();
     (0..bands.n_high())
         .map(|i| {
             let (low, high) = (bands.high[i], bands.high[i + 1]);
             let band = (bands.noise.windows(2))
                 .position(|w| w[0] <= low && low < w[1])
                 .expect("a band of high resolution within a noise band");
-            let (original, generated) = tones_of(
-                std::slice::from_ref(channel),
-                bands.kx(),
-                low..high,
-                &bw[band..=band],
-                0,
-                frame,
-            );
+            let (original, generated) = tones(&[channel], low..high, modes[band], 0, FRAME);
             let (least, ratio) = if held.get(i) == Some(&true) {
                 HELD_TONE
             } else {
@@ -447,20 +485,14 @@ fn near_the_middle(energy: &[f64], low: usize, high: usize) -> bool {
 }
 
 /// The levels of inverse filtering of the noise bands of `channels`, sent
-/// once for them all (as a coupled pair's are), each channel's decoder
-/// holding `states` from the frame before.
-pub fn inverse_filtering(
-    channels: &[ChannelAnalysis],
-    states: &[&InverseFiltering],
-    bands: &BandTables,
-) -> Vec<u8> {
-    let frame = RATE * 16;
+/// once for them all (as a coupled pair's are).
+pub fn inverse_filtering(channels: &[&ChannelAnalysis], bands: &BandTables) -> Vec<u8> {
     (0..bands.n_q())
         .map(|band| {
             let mut best = (f64::INFINITY, 0);
-            for mode in 0..4 {
-                let bw: Vec<f64> = states.iter().map(|s| s.chirp(band, mode)).collect();
-                let (original, generated) = tones(channels, bands, band, &bw, 0, frame);
+            for mode in 0..LEVELS as u8 {
+                let subbands = bands.noise[band]..bands.noise[band + 1];
+                let (original, generated) = tones(channels, subbands, mode, 0, FRAME);
                 let (o, g) = ((1.0 + original).ln(), (1.0 + generated).ln());
                 let distance = if g >= o { g - o } else { 2.0 * (o - g) };
                 // The weakest of levels about as near.
@@ -475,22 +507,21 @@ pub fn inverse_filtering(
 
 /// The noise floor scalefactor `Q` of each noise band of a channel in each
 /// noise floor between `borders` (`tQ`, in time slots), its band generated
-/// with the chirp factors `bw` (see the module's spec gap).
+/// with the levels `modes` sent (see the module's spec gap).
 pub fn noise_floors(
     channel: &ChannelAnalysis,
-    bw: &[f64],
+    modes: &[u8],
     borders: &[usize],
     bands: &BandTables,
 ) -> Vec<Vec<f64>> {
-    let channels = std::slice::from_ref(channel);
     borders
         .windows(2)
         .map(|segment| {
             let (from, to) = (RATE * segment[0], RATE * segment[1]);
             (0..bands.n_q())
                 .map(|band| {
-                    let (original, generated) =
-                        tones(channels, bands, band, &bw[band..=band], from, to);
+                    let subbands = bands.noise[band]..bands.noise[band + 1];
+                    let (original, generated) = tones(&[channel], subbands, modes[band], from, to);
                     let original = original.max(LEAST_TONE);
                     if generated <= original {
                         0.0
@@ -588,10 +619,9 @@ mod tests {
             row[..t.kx()].copy_from_slice(&low[..t.kx()]);
         }
         let frame = &x[20..20 + WINDOW];
-        let channel = ChannelAnalysis::new(frame, t);
-        let state = InverseFiltering::default();
-        let modes = inverse_filtering(std::slice::from_ref(&channel), &[&state], t);
-        let q = noise_floors(&channel, &state.chirps(&modes), &[0, 16], t);
+        let channel = ChannelAnalysis::new(frame, &InverseFiltering::default(), t);
+        let modes = inverse_filtering(&[&channel], t);
+        let q = noise_floors(&channel, &modes, &[0, 16], t);
         (modes, q[0].clone())
     }
 
@@ -634,10 +664,9 @@ mod tests {
             row[..t.kx()].copy_from_slice(&low[..t.kx()]);
         }
         let frame = &x[20..20 + WINDOW];
-        let channel = ChannelAnalysis::new(frame, t);
-        let state = InverseFiltering::default();
-        let modes = inverse_filtering(std::slice::from_ref(&channel), &[&state], t);
-        missing_tones(&channel, &state.chirps(&modes), t, &[])
+        let channel = ChannelAnalysis::new(frame, &InverseFiltering::default(), t);
+        let modes = inverse_filtering(&[&channel], t);
+        missing_tones(&channel, &modes, t, &[])
     }
 
     /// Noise with a tone at the centre of subband `k`.

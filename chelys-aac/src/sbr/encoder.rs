@@ -240,6 +240,7 @@ impl ElementEncoder {
         let windows: Vec<Vec<[Complex; 64]>> = (self.channels.iter())
             .map(|c| window(&c.history, self.analyzed - c.history.len() as i64, start))
             .collect();
+        let analyses = self.analyses(&windows, bands);
         // A header resets the decoder that starts with it: nothing is
         // coded in time from before it.
         if send {
@@ -258,7 +259,7 @@ impl ElementEncoder {
         if ps.is_none_or(|ps| ps.bits() <= MAX_PS_BITS) {
             let one = || one_envelope(windows.len());
             for (grids, flat) in [(chosen, false), (one(), false), (one(), true)] {
-                let next = self.plan(&windows, grids, header, bands, send, flat, ps);
+                let next = self.plan(&analyses, grids, header, bands, send, flat, ps);
                 if next.bits() <= budget {
                     plan = Some(next);
                     break;
@@ -274,7 +275,7 @@ impl ElementEncoder {
                 }
             });
             let plan = self.plan(
-                &windows,
+                &analyses,
                 one_envelope(windows.len()),
                 header,
                 bands,
@@ -317,14 +318,25 @@ impl ElementEncoder {
         self.bands = Some(bands);
     }
 
-    /// The payload of the frame of `windows` with `grids`, its values
+    /// The analysis of each channel's frame of `windows`.
+    fn analyses<'a>(
+        &self,
+        windows: &'a [Vec<[Complex; 64]>],
+        bands: &BandTables,
+    ) -> Vec<ChannelAnalysis<'a>> {
+        (windows.iter().zip(&self.channels))
+            .map(|(x, channel)| ChannelAnalysis::new(x, &channel.filtering, bands))
+            .collect()
+    }
+
+    /// The payload of the frame of `analyses` with `grids`, its values
     /// [flat](Self::flat_bits) where `flat`, carrying `ps`, and what a
     /// decoder holds of each channel after it; of a pair, with or without
     /// coupling, whichever takes fewer bits.
     #[allow(clippy::too_many_arguments)]
     fn plan(
         &self,
-        windows: &[Vec<[Complex; 64]>],
+        analyses: &[ChannelAnalysis],
         grids: Vec<Grid>,
         header: &Header,
         bands: &BandTables,
@@ -333,7 +345,7 @@ impl ElementEncoder {
         ps: Option<&PsData>,
     ) -> Plan {
         let ps = ps.cloned();
-        let (data, states, coupled) = match windows {
+        let (data, states, coupled) = match analyses {
             [x] => {
                 let (data, state) = single(&self.channels[0], x, &grids[0], header, bands, flat);
                 (data, vec![state], None)
@@ -404,9 +416,10 @@ impl ElementEncoder {
         }
         let encoder = Self::new(kind);
         let silence = vec![vec![[Complex::default(); 64]; WINDOW]; kind.channels()];
+        let analyses = encoder.analyses(&silence, bands);
         let grids = one_envelope(kind.channels());
         let ps = ps.map(PsData::flat_header);
-        (encoder.plan(&silence, grids, header, bands, true, true, ps.as_ref())).bits()
+        (encoder.plan(&analyses, grids, header, bands, true, true, ps.as_ref())).bits()
     }
 }
 
@@ -628,23 +641,6 @@ fn code_channel(
     )
 }
 
-/// The noise floors of a channel, `Q` of each noise floor and band, its
-/// band generated with the levels `modes`.
-fn noise_floors(
-    analysis: &ChannelAnalysis,
-    channel: &Channel,
-    modes: &[u8],
-    grid: &Grid,
-    bands: &BandTables,
-) -> Vec<Vec<f64>> {
-    noise::noise_floors(
-        analysis,
-        &channel.filtering.chirps(modes),
-        &grid.noise_borders(),
-        bands,
-    )
-}
-
 /// A channel's energies of the envelopes of `grid`, its noise floors and
 /// its sinusoids to add (none where `flat`), the levels `modes` of inverse
 /// filtering applied: the energies of a band with a sinusoid made what
@@ -653,21 +649,19 @@ fn noise_floors(
 fn estimate(
     channel: &Channel,
     analysis: &ChannelAnalysis,
-    x: &[[Complex; 64]],
     modes: &[u8],
     grid: &Grid,
     bands: &BandTables,
     flat: bool,
 ) -> (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<bool>) {
-    let q = noise_floors(analysis, channel, modes, grid, bands);
+    let q = noise::noise_floors(analysis, modes, &grid.noise_borders(), bands);
     let harmonics = if flat {
         Vec::new()
     } else {
-        let bw = channel.filtering.chirps(modes);
-        noise::missing_tones(analysis, &bw, bands, &channel.harmonics)
+        noise::missing_tones(analysis, modes, bands, &channel.harmonics)
     };
     let e = with_sinusoids(
-        energies(&x[LEAD..], grid, bands),
+        energies(analysis.frame_samples(), grid, bands),
         grid,
         bands,
         &harmonics,
@@ -755,20 +749,15 @@ const MAX_BOOST: f64 = 1.584_893_192 * 1.584_893_192;
 /// `flat` (see [`ElementEncoder::flat_bits`]).
 fn single(
     channel: &Channel,
-    x: &[[Complex; 64]],
+    analysis: &ChannelAnalysis,
     grid: &Grid,
     header: &Header,
     bands: &BandTables,
     flat: bool,
 ) -> (ElementData, ChannelState) {
     let amp_res = header.amp_res && !grid.forces_fine_steps();
-    let analysis = ChannelAnalysis::new(x, bands);
-    let modes = noise::inverse_filtering(
-        std::slice::from_ref(&analysis),
-        &[&channel.filtering],
-        bands,
-    );
-    let (e, q, harmonics) = estimate(channel, &analysis, x, &modes, grid, bands, flat);
+    let modes = noise::inverse_filtering(&[analysis], bands);
+    let (e, q, harmonics) = estimate(channel, analysis, &modes, grid, bands, flat);
     let envelopes: Vec<Vec<i32>> = (e.iter())
         .map(|e| {
             e.iter()
@@ -808,7 +797,7 @@ fn single(
 #[allow(clippy::too_many_arguments)]
 fn pair(
     channels: &[Channel],
-    [left, right]: [&[[Complex; 64]]; 2],
+    analyses: [&ChannelAnalysis; 2],
     grids: [Grid; 2],
     header: &Header,
     bands: &BandTables,
@@ -816,11 +805,6 @@ fn pair(
     continues: bool,
     flat: bool,
 ) -> (ElementData, [ChannelState; 2]) {
-    let analyses = [
-        ChannelAnalysis::new(left, bands),
-        ChannelAnalysis::new(right, bands),
-    ];
-    let states = [&channels[0].filtering, &channels[1].filtering];
     if coupled {
         let [g0, g1] = grids;
         let grid = &if g1.envelopes() > g0.envelopes() {
@@ -829,9 +813,9 @@ fn pair(
             g0
         };
         let amp_res = header.amp_res && !grid.forces_fine_steps();
-        let modes = noise::inverse_filtering(&analyses, &states, bands);
-        let (el, ql, hl) = estimate(&channels[0], &analyses[0], left, &modes, grid, bands, flat);
-        let (er, qr, hr) = estimate(&channels[1], &analyses[1], right, &modes, grid, bands, flat);
+        let modes = noise::inverse_filtering(&analyses, bands);
+        let (el, ql, hl) = estimate(&channels[0], analyses[0], &modes, grid, bands, flat);
+        let (er, qr, hr) = estimate(&channels[1], analyses[1], &modes, grid, bands, flat);
         let [level, balance] = coupled_values(&el, &er, amp_res);
         let noise_level: Vec<Vec<i32>> = (ql.iter().zip(&qr))
             .map(|(l, r)| {
@@ -890,14 +874,10 @@ fn pair(
     } else {
         let grids = agree_on_amp_res(grids, header.amp_res);
         let amp_res = header.amp_res && !grids.iter().any(Grid::forces_fine_steps);
-        let mut coded = (analyses.iter().zip(channels).zip([left, right]).zip(&grids)).map(
-            |(((analysis, channel), x), grid)| {
-                let modes = noise::inverse_filtering(
-                    std::slice::from_ref(analysis),
-                    &[&channel.filtering],
-                    bands,
-                );
-                let (e, q, harmonics) = estimate(channel, analysis, x, &modes, grid, bands, flat);
+        let mut coded =
+            (analyses.into_iter().zip(channels).zip(&grids)).map(|((analysis, channel), grid)| {
+                let modes = noise::inverse_filtering(&[analysis], bands);
+                let (e, q, harmonics) = estimate(channel, analysis, &modes, grid, bands, flat);
                 let envelopes: Vec<Vec<i32>> = (e.iter())
                     .map(|e| {
                         e.iter()
@@ -925,8 +905,7 @@ fn pair(
                     modes,
                     harmonics,
                 )
-            },
-        );
+            });
         let (c0, s0) = coded.next().expect("left");
         let (c1, s1) = coded.next().expect("right");
         (ElementData::Independent(grids, [c0, c1]), [s0, s1])
