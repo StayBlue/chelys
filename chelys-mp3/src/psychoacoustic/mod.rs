@@ -295,6 +295,15 @@ impl Default for Polar {
     }
 }
 
+/// What [`Analysis::next_block`] works out of a block besides its energies.
+#[derive(Clone, Copy)]
+struct UseOfBlock {
+    /// Its lines' unpredictabilities, from the two blocks remembered last.
+    predicted: bool,
+    /// Its spectrum, for the blocks after.
+    remembered: bool,
+}
+
 /// One FFT of the model with its Hann window, and the spectra of the two
 /// blocks before, from which it predicts the next (clause D.2.4 c)).
 struct Analysis {
@@ -330,10 +339,11 @@ impl Analysis {
     }
 
     /// Transforms the windowed `samples` and returns the energies of the
-    /// lines from DC to Nyquist and the unpredictabilities `c` of the lines
-    /// predicted (clause D.2.4 b) to d)), remembering their spectrum for the
-    /// next block.
-    fn next_block(&mut self, samples: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    /// lines from DC to Nyquist and, if `use_of.predicted`, the
+    /// unpredictabilities `c` of the lines predicted (clause D.2.4 b) to d)),
+    /// or none. If `use_of.remembered`, their spectrum is remembered for the
+    /// blocks after.
+    fn next_block(&mut self, samples: &[f64], use_of: UseOfBlock) -> (Vec<f64>, Vec<f64>) {
         // Exact: the size is a power of two, so multiplying by its
         // reciprocal divides by it, without a division for each sample.
         let reciprocal = 1.0 / self.window.len() as f64;
@@ -350,8 +360,40 @@ impl Analysis {
         // speed. Only the predicted lines need it (clause D.2.4 c) and d)).
         // The energies are the same but for rounding.
         let energy: Vec<f64> = x.iter().map(|x| x.re * x.re + x.im * x.im).collect();
-        let mut c = Vec::with_capacity(self.predicted);
-        for (w, x) in x[..self.predicted].iter().enumerate() {
+        let mut c = Vec::new();
+        if use_of.predicted {
+            c.reserve_exact(self.predicted);
+            let lines = x.iter().zip(&energy).zip(&self.last).zip(&self.before_last);
+            c.extend(lines.map(|(((x, energy), last), before_last)| {
+                let predicted_r = 2.0 * last.r - before_last.r;
+                // cos and sin of 2 f(t-1), then of 2 f(t-1) - f(t-2).
+                let (cos_double, sin_double) = (
+                    last.cos * last.cos - last.sin * last.sin,
+                    2.0 * last.cos * last.sin,
+                );
+                let (predicted_cos, predicted_sin) = (
+                    cos_double * before_last.cos + sin_double * before_last.sin,
+                    sin_double * before_last.cos - cos_double * before_last.sin,
+                );
+                let (re, im) = (
+                    x.re - predicted_r * predicted_cos,
+                    x.im - predicted_r * predicted_sin,
+                );
+                let distance = (re * re + im * im).sqrt();
+                let scale = energy.sqrt() + predicted_r.abs();
+                // Spec gap: silence that was predicted to stay silent divides
+                // zero by zero. The line has no energy, so its
+                // unpredictability carries no weight and any value does.
+                if scale == 0.0 { 0.0 } else { distance / scale }
+            }));
+        }
+        if !use_of.remembered {
+            return (energy, c);
+        }
+        // The spectrum before last is not needed again, and takes this
+        // block's, to become the last.
+        let lines = x.iter().zip(&energy).zip(&mut self.before_last);
+        for ((x, energy), polar) in lines {
             // Spec reading: clause D.2.4 c) predicts the phase as
             // `2 f(t-1) - f(t-2)`, of which clause D.2.4 d) takes only the
             // cosine and sine. Those are had here from the cosines and sines
@@ -362,7 +404,7 @@ impl Analysis {
             // same but for rounding. A line without magnitude is taken to
             // have the phase 0, as `atan2(0, 0)` gives and the stored spectra
             // start with.
-            let polar = match energy[w].sqrt() {
+            *polar = match energy.sqrt() {
                 0.0 => Polar::default(),
                 r => Polar {
                     r,
@@ -370,30 +412,6 @@ impl Analysis {
                     sin: x.im / r,
                 },
             };
-            let (last, before_last) = (self.last[w], self.before_last[w]);
-            let predicted_r = 2.0 * last.r - before_last.r;
-            // cos and sin of 2 f(t-1), then of 2 f(t-1) - f(t-2).
-            let (cos_double, sin_double) = (
-                last.cos * last.cos - last.sin * last.sin,
-                2.0 * last.cos * last.sin,
-            );
-            let (predicted_cos, predicted_sin) = (
-                cos_double * before_last.cos + sin_double * before_last.sin,
-                sin_double * before_last.cos - cos_double * before_last.sin,
-            );
-            let (re, im) = (
-                x.re - predicted_r * predicted_cos,
-                x.im - predicted_r * predicted_sin,
-            );
-            let distance = (re * re + im * im).sqrt();
-            let scale = polar.r + predicted_r.abs();
-            // Spec gap: silence that was predicted to stay silent divides zero
-            // by zero. The line has no energy, so its unpredictability carries
-            // no weight and any value does.
-            c.push(if scale == 0.0 { 0.0 } else { distance / scale });
-            // The spectrum before last is not needed again, and takes this
-            // block's, line by line, to become the last.
-            self.before_last[w] = polar;
         }
         std::mem::swap(&mut self.last, &mut self.before_last);
         (energy, c)
@@ -405,14 +423,12 @@ impl Analysis {
 pub struct PsychoacousticModel {
     partitions: &'static [Partition],
     band_weights: [BandWeights; LONG_BANDS],
-    /// For each partition `b`, the partitions `bb` that spread into it, with
-    /// `sprdngf(bval(bb), bval(b))`, in order: those with a spread of zero
-    /// are left out, as adding nothing to the sums they are in changes none.
-    spread_into: Vec<Vec<(usize, f64)>>,
+    /// For each partition, the partitions that spread into it.
+    spread_into: Vec<SpreadInto>,
     short_partitions: &'static [ShortPartition],
     short_band_weights: [BandWeights; SHORT_BANDS],
     /// As `spread_into`, between the short partitions.
-    short_spread_into: Vec<Vec<(usize, f64)>>,
+    short_spread_into: Vec<SpreadInto>,
     /// The normalising constant of each short partition.
     short_norm: Vec<f64>,
     /// The ratio of the threshold to the spread energy of each short
@@ -511,38 +527,38 @@ impl PsychoacousticModel {
 
         let (energy_short, cw_short) = self.short_blocks();
         let long_start = BLOCK_CENTRE - LONG_FFT / 2;
-        let (energy, cw_long) = self
-            .long
-            .next_block(&self.history[long_start..][..LONG_FFT]);
-        let cw = |w: usize| match w {
-            ..LONG_CW_LINES => cw_long[w],
-            LONG_CW_LINES..SHORT_CW_LINES => cw_short[(w + 2) / 4],
-            _ => HIGH_CW,
-        };
+        let (energy, cw_long) = self.long.next_block(
+            &self.history[long_start..][..LONG_FFT],
+            UseOfBlock {
+                predicted: true,
+                remembered: true,
+            },
+        );
+        let low = (cw_long.iter().copied())
+            .chain((LONG_CW_LINES..SHORT_CW_LINES).map(|w| cw_short[(w + 2) / 4]));
 
-        // Figure C.6.b: energy and unpredictability in each partition...
-        let weighted: Vec<f64> = (energy.iter().enumerate())
-            .map(|(w, &energy)| cw(w) * energy)
-            .collect();
-        let (eb, cb): (Vec<f64>, Vec<f64>) = self
-            .partitions
-            .iter()
+        // Figure C.6.b: energy and unpredictability in each partition, as
+        // pairs, whose sums are vectorised...
+        let (low_energy, high_energy) = energy.split_at(SHORT_CW_LINES);
+        let mut weighted = Vec::with_capacity(energy.len());
+        weighted.extend(low_energy.iter().zip(low).map(|(&e, cw)| [e, cw * e]));
+        weighted.extend(high_energy.iter().map(|&e| [e, HIGH_CW * e]));
+        let eb_cb: Vec<[f64; 2]> = (self.partitions.iter())
             .map(|p| {
-                let lines = p.start..p.start + p.width;
-                (energy[lines.clone()].iter().zip(&weighted[lines]))
-                    .fold((0.0, 0.0), |(e, c), (de, dc)| (e + de, c + dc))
+                (weighted[p.start..p.start + p.width].iter())
+                    .fold([0.0, 0.0], |[e, c], [de, dc]| [e + de, c + dc])
             })
-            .unzip();
+            .collect();
+        let eb: Vec<f64> = eb_cb.iter().map(|&[eb, _]| eb).collect();
 
         // ...convolved with the spreading function, to give the tonality,
         // the required SNR and the threshold...
         let mut nb = Vec::with_capacity(self.partitions.len());
         for (b, p) in self.partitions.iter().enumerate() {
-            let (mut ecb, mut ct) = (0.0, 0.0);
-            for &(bb, spreading) in &self.spread_into[b] {
-                ecb += eb[bb] * spreading;
-                ct += cb[bb] * spreading;
-            }
+            let [ecb, ct] = (self.spread_into[b].of(&eb_cb))
+                .fold([0.0, 0.0], |[ecb, ct], ([eb, cb], spreading)| {
+                    [ecb + eb * spreading, ct + cb * spreading]
+                });
             // Spec gap: with no energy `ct / ecb` is undefined. Taking it as 0
             // makes ln(0) give a fully tonal partition, whose threshold is
             // zero anyway.
@@ -677,8 +693,8 @@ impl PsychoacousticModel {
             .iter()
             .enumerate()
             .map(|(b, _)| {
-                let ecb: f64 = (self.short_spread_into[b].iter())
-                    .map(|&(bb, spreading)| eb[bb] * spreading)
+                let ecb: f64 = (self.short_spread_into[b].of(&eb))
+                    .map(|(eb, spreading)| eb * spreading)
                     .sum();
                 let nbb = ecb * self.short_norm[b] * self.short_snr[b];
                 self.short_noise_in_quiet[b].max(nbb)
@@ -691,14 +707,20 @@ impl PsychoacousticModel {
     /// unpredictability of the lines of the second (clause C.1.5.3.2.1). The
     /// short blocks are 192 samples apart and centred on the long block, as
     /// the three short windows are in the filterbank's block (clause
-    /// C.1.5.3.3), and each is predicted from the two short blocks before
-    /// it.
+    /// C.1.5.3.3), and the second is predicted from the two short blocks
+    /// before it: the first, and the third of the granule before. Its own
+    /// spectrum would predict only blocks whose unpredictability is not
+    /// used, and is not kept.
     fn short_blocks(&mut self) -> ([Vec<f64>; SHORT_WINDOWS], Vec<f64>) {
         let mut middle = Vec::new();
         let r = std::array::from_fn(|block| {
             let centre = BLOCK_CENTRE + block * SHORT_SHIFT - SHORT_SHIFT;
             let samples = &self.history[centre - SHORT_FFT / 2..][..SHORT_FFT];
-            let (energy, c) = self.short.next_block(samples);
+            let use_of = UseOfBlock {
+                predicted: block == 1,
+                remembered: block != 1,
+            };
+            let (energy, c) = self.short.next_block(samples, use_of);
             if block == 1 {
                 middle = c;
             }
@@ -755,20 +777,42 @@ fn noise_in_quiet(partitions: impl Iterator<Item = (f64, usize, f64)>) -> Vec<f6
         .collect()
 }
 
-/// `sprdngf(bval(bb), bval(b))` between all partitions, indexed `[bb][b]`.
-/// For each partition `b`, the partitions `bb` with a spread
-/// `spreading[bb][b]` other than zero, and their spread, in order.
-fn spread_into(spreading: &[Vec<f64>]) -> Vec<Vec<(usize, f64)>> {
+/// The partitions that spread into a partition `b`: those from `first` up to
+/// the last whose spread is not zero, with `sprdngf(bval(bb), bval(b))` of
+/// each. Those left out have a spread of zero, and adding nothing to the sums
+/// they are in changes none.
+struct SpreadInto {
+    first: usize,
+    spreading: Vec<f64>,
+}
+
+impl SpreadInto {
+    /// The `values` of these partitions, given those of all, each with its
+    /// spread, in order.
+    fn of<'a, T: Copy>(&'a self, values: &'a [T]) -> impl Iterator<Item = (T, f64)> + 'a {
+        (values[self.first..].iter().copied()).zip(self.spreading.iter().copied())
+    }
+}
+
+/// What spreads into each partition, from the `spreading` between all
+/// partitions.
+fn spread_into(spreading: &[Vec<f64>]) -> Vec<SpreadInto> {
     (0..spreading.len())
         .map(|b| {
-            (spreading.iter().enumerate())
-                .map(|(bb, from)| (bb, from[b]))
-                .filter(|&(_, spread)| spread != 0.0)
-                .collect()
+            let spreads = |&bb: &usize| spreading[bb][b] != 0.0;
+            let first = (0..spreading.len()).find(spreads).unwrap_or(0);
+            let end = (0..spreading.len())
+                .rfind(spreads)
+                .map_or(0, |last| last + 1);
+            SpreadInto {
+                first,
+                spreading: spreading[first..end].iter().map(|from| from[b]).collect(),
+            }
         })
         .collect()
 }
 
+/// `sprdngf(bval(bb), bval(b))` between all partitions, indexed `[bb][b]`.
 fn spreading_matrix(bval: impl Iterator<Item = f64> + Clone) -> Vec<Vec<f64>> {
     bval.clone()
         .map(|from| {
@@ -1074,7 +1118,7 @@ mod tests {
             let short = short.unwrap();
             let partitions = partitions::short_partitions(fs);
             let offset = |b: usize| {
-                let spread: f64 = model.short_spread_into[b].iter().map(|&(_, s)| s).sum();
+                let spread: f64 = model.short_spread_into[b].spreading.iter().sum();
                 10.0 * (model.short_norm[b] * spread).log10()
             };
             for (w, ratio) in short.ratio.iter().enumerate() {
