@@ -427,6 +427,11 @@ pub const HELD_TONE: (f64, f64) = (4.0, 2.0);
 /// resolution. So the tone must be as strong, by the same first value,
 /// against all else that the envelope band holds: a band of several tones is
 /// better left to the patch, at its level, than sent as one of them.
+///
+/// The decoder adds the sinusoid in the band's middle, wherever the tone
+/// lies, so that a tone further than [`MIDDLE_REACH`] from it is left to the
+/// patch; but where the patch is empty, the tone would be lost, and is sent,
+/// up to 1.2 kHz from its place in the widest bands at 44.1 kHz.
 pub fn missing_tones(
     channel: &ChannelAnalysis,
     modes: &[u8],
@@ -444,6 +449,7 @@ pub fn missing_tones(
                 .position(|w| w[0] <= low && low < w[1])
                 .expect("a band of high resolution within a noise band");
             let (original, generated) = tones(&[channel], low..high, modes[band]);
+            let empty = generated.is_none();
             let generated = generated.unwrap_or(0.0);
             let envelope_band = (table.windows(2))
                 .find(|w| w[0] <= low && low < w[1])
@@ -456,7 +462,8 @@ pub fn missing_tones(
             };
             original >= least
                 && 1.0 + original >= ratio * (1.0 + generated)
-                && near_the_middle(&energy, peak, low, high)
+                && (empty || peak.abs_diff((low + high) / 2) <= MIDDLE_REACH)
+                && peaks_within(&energy, peak, low, high)
                 && stands_out(&energy, peak, envelope_band[0]..envelope_band[1], least)
         })
         .collect()
@@ -464,7 +471,7 @@ pub fn missing_tones(
 
 /// The subbands from the middle of a band of high resolution, where the
 /// decoder adds its sinusoid (4.6.18.7.2), that the original's tone may
-/// lie at to be sent as one.
+/// lie at to be sent as one where the patch holds anything.
 const MIDDLE_REACH: usize = 1;
 
 /// Whether a tone in the subband `peak`, which its neighbours share, is at
@@ -535,19 +542,14 @@ fn strongest(energy: &[f64], low: usize, high: usize) -> usize {
 }
 
 /// Whether `peak`, the strongest of the subbands `low..high` of `energy`
-/// (each subband's over the frame, from 0), is within [`MIDDLE_REACH`] of the
-/// band's middle, and not the edge of a stronger subband outside the
-/// band, whose tone would then be another band's, or the core's or beyond
-/// the SBR range.
-fn near_the_middle(energy: &[f64], peak: usize, low: usize, high: usize) -> bool {
-    let middle = (low + high) / 2;
-    let beyond = |k: Option<usize>| {
-        k.and_then(|k| energy.get(k))
-            .is_some_and(|&e| e > energy[peak])
-    };
-    peak.abs_diff(middle) <= MIDDLE_REACH
-        && !(peak == low && beyond(low.checked_sub(1)))
-        && !(peak == high - 1 && beyond(Some(high)))
+/// (each subband's over the frame, from 0), is not the edge of a stronger
+/// subband outside the band, whose tone would then be another band's, or the
+/// core's or beyond the SBR range.
+fn peaks_within(energy: &[f64], peak: usize, low: usize, high: usize) -> bool {
+    let stronger = |k: usize| energy.get(k).is_some_and(|&e| e > energy[peak]);
+    let of_below = peak == low && low.checked_sub(1).is_some_and(stronger);
+    let of_above = peak == high - 1 && stronger(high);
+    !of_below && !of_above
 }
 
 /// The levels of inverse filtering of the noise bands of `channels`, sent
@@ -942,5 +944,22 @@ mod tests {
             .map(|n| 0.25 * (TAU * 41.5 / 128.0 * n as f64).sin())
             .collect();
         assert!(missing(&input, &input, &t)[band]);
+    }
+
+    /// Over a silent low band, a faint tone is missing wherever it lies in
+    /// its band; over noise there, at the band's edge, it is left to the
+    /// patch.
+    #[test]
+    fn a_tone_at_a_bands_edge_is_missing_over_a_silent_low_band_alone() {
+        let t = tables();
+        let band = t.n_high() - 1;
+        let (low, middle) = (t.high[band], (t.high[band] + t.high[band + 1]) / 2);
+        assert!(middle - low > MIDDLE_REACH);
+        let len = 64 * 64;
+        let faint: Vec<f64> = (0..len)
+            .map(|n| 0.001 * (TAU * (low as f64 + 0.5) / 128.0 * n as f64).sin())
+            .collect();
+        assert!(missing(&faint, &faint, &t)[band]);
+        assert!(!missing(&noise(len, 5), &faint, &t)[band]);
     }
 }
