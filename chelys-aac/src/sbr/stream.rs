@@ -105,14 +105,7 @@ pub fn default_header(core: &StreamConfig) -> Option<Header> {
         sbr_core: true,
         ..*core
     };
-    let channels: f64 = (core.channel_configuration.elements().iter())
-        .map(|kind| match kind {
-            ElementKind::Single => 1.0,
-            ElementKind::Pair => PAIR_CHANNELS,
-            ElementKind::Lfe => 0.0,
-        })
-        .sum();
-    let rate = f64::from(core.bits_per_second) / channels.max(1.0);
+    let rate = f64::from(core.bits_per_second) / core.rate_channels();
     let spans: &[Span] = match core.codes_noise() {
         true => &SPANS,
         false => &SPANS_WITHOUT_NOISE,
@@ -127,19 +120,11 @@ pub fn default_header(core: &StreamConfig) -> Option<Header> {
     })
 }
 
-/// The channels a channel pair element counts as in [`default_header`]'s
-/// rate: fewer than two, as its channels are coded jointly.
-//
-// Spec gap: chelys's own. At 1.5, the rates at which the spans of [`SPANS`]
-// were graded best line up between mono and stereo: stereo at 48 kbit/s
-// with mono at 32, and stereo at 32 with mono at 24.
-const PAIR_CHANNELS: f64 = 1.5;
-
 /// A frequency range for SBR, from a rate up.
 #[derive(Clone, Copy)]
 struct Span {
     /// The least rate of the span, in bits per second for each channel
-    /// (see [`PAIR_CHANNELS`]).
+    /// ([counted](StreamConfig::rate_channels) for its rate).
     least_rate: f64,
     /// The crossover sought, in Hz.
     crossover_hz: f64,

@@ -72,9 +72,8 @@ pub const INTENSITY_BITS_PER_SAMPLE: f64 = 0.75;
 /// 1.45 bits a sample, on the tuning set of 51 tracks at 44.1 kHz, every
 /// track at 48 kbit/s and 48 at 64, and 0.058 and 0.102 on the 25 held-out
 /// tracks, where [`INTENSITY_BITS_PER_SAMPLE`] would leave it out. The
-/// limit is set at that of [`SBR_NOISE_BITS_PER_SAMPLE`], untested at
-/// higher rates. It applies at every rate control, as that limit does, at
-/// a variable rate to its nominal rate, rather than the ramp by the noise
+/// limit is untested at higher rates. It applies at every rate control, as
+/// [`SBR_NOISE_BITS_PER_SAMPLE`] does, at a variable rate to its nominal rate, rather than the ramp by the noise
 /// offset of [`StreamConfig::intensity_border`], which was tuned without
 /// SBR; graded at constant rates only.
 pub const SBR_INTENSITY_BITS_PER_SAMPLE: f64 = 1.5;
@@ -119,18 +118,44 @@ pub const SBR_INTENSITY_BITS_PER_SAMPLE: f64 = 1.5;
 /// is, the music's grades moved by 0.02 at most.
 pub const NOISE_BITS_PER_SAMPLE: f64 = 1.3;
 
-/// [`NOISE_BITS_PER_SAMPLE`] of the AAC core of SBR, whose bits, at the
-/// rates of SBR, are spread over a band of at most half its sampling
-/// frequency, below the subbands that SBR rebuilds.
+/// [`NOISE_BITS_PER_SAMPLE`] of the AAC core of SBR, for each sample of
+/// each of its [`rate_channels`](StreamConfig::rate_channels).
 ///
-/// Spec gap: as for [`NOISE_BITS_PER_SAMPLE`]. Graded with SBR (PEAQ,
-/// black box, the tuning set of 51 tracks at 44.1 kHz, the limiter off),
-/// perceptual noise substitution gained 0.39 in stereo at 64 kbit/s, 1.45
-/// bits a sample, with SBR from 11.0 to 22.05 kHz, and 0.07 in mono at 32
-/// kbit/s, also 1.45, from 6.5 to 17.6 kHz, where
-/// [`NOISE_BITS_PER_SAMPLE`] would leave it out. The limit is set just
-/// above them, untested at higher rates.
-pub const SBR_NOISE_BITS_PER_SAMPLE: f64 = 1.5;
+/// Spec gap: as for [`NOISE_BITS_PER_SAMPLE`]. The core codes at most half
+/// its band's lines, the more finely the more bits it has, and SBR patches
+/// the treble from them. Graded with SBR (PEAQ, black box, 15 tracks of the
+/// tuning set at 44.1 kHz), perceptual noise substitution gained 0.09 in
+/// mono at 32 kbit/s, 1.45 bits a sample, and 0.02 in stereo at 56, 1.69.
+/// In stereo at 64 kbit/s, it lost 0.11, at 1.93 bits a sample, and 0.09 at
+/// 48 kHz, at 1.78, at the crossovers that graded best without it.
+pub const SBR_NOISE_BITS_PER_SAMPLE: f64 = 1.75;
+
+/// The lower border frequency, in Hz, above which perceptual noise
+/// substitution codes the AAC core of SBR, for each bit a sample that
+/// [`SBR_NOISE_BITS_PER_SAMPLE`] counts, and the least of it.
+///
+/// Spec gap: Annex 4.B.11 gives "e.g. 4 kHz" (see
+/// [`noise_substitution::BORDER_HZ`]) and no rule by rate. The fewer bits a
+/// line has, the further down its quantized lines are worse than noise.
+/// Graded as for that limit, on 15 tracks, against 4 kHz at every rate: in
+/// stereo at 24 and 32 kbit/s, borders of 2.2 and 2.9 kHz gained 0.078 and
+/// 0.047; in mono at 16, 24 and 32, 2.2, 3.3 and 4.4 kHz gained 0.138,
+/// 0.009 and 0.018; with parametric stereo alike 0.107, 0.016 and 0.006;
+/// and stereo at 48, 4.4 kHz, lost 0.005. Borders of 2 kHz at 1.09 bits a
+/// sample lost up to 0.086, and of 3.3 kHz a bit gained less at the lowest
+/// rates. The least lies just below the lowest border graded.
+pub const SBR_NOISE_BORDER_HZ_PER_BIT: f64 = 3000.0;
+pub const SBR_NOISE_LEAST_BORDER_HZ: f64 = 2000.0;
+
+/// The channels a channel pair element counts as in the rate by which the
+/// AAC core of SBR and SBR's frequency range are chosen: fewer than two, as
+/// its channels are coded jointly.
+//
+// Spec gap: chelys's own. At 1.5, the rates at which SBR's ranges were
+// graded best line up between mono and stereo (see `sbr::stream`): stereo
+// at 48 kbit/s with mono at 32, and stereo at 32 with mono at 24; and so do
+// those up to which perceptual noise substitution pays.
+const PAIR_CHANNELS: f64 = 1.5;
 
 /// The most bits for each sample of each channel at which the model takes
 /// the threshold in quiet as printed; above, it takes it as noise has it
@@ -404,15 +429,36 @@ impl StreamConfig {
     /// perceptual noise substitution, if they are: Annex 4.B.11's (see
     /// [`noise_substitution::BORDER_HZ`]), where the stream codes them so
     /// and has at most [`NOISE_BITS_PER_SAMPLE`] bits for each sample of
-    /// each channel of the NCC, or [`SBR_NOISE_BITS_PER_SAMPLE`] where it
-    /// is the AAC core of SBR.
+    /// each channel of the NCC; where it is the AAC core of SBR, the
+    /// [border for its rate](SBR_NOISE_BORDER_HZ_PER_BIT), up to
+    /// [`SBR_NOISE_BITS_PER_SAMPLE`].
     fn noise_border(&self) -> Option<f64> {
-        let limit = match self.sbr_core {
-            true => SBR_NOISE_BITS_PER_SAMPLE,
-            false => NOISE_BITS_PER_SAMPLE,
+        let (bits, limit, border) = if self.sbr_core {
+            let samples = self.rate_channels() * f64::from(self.sampling_frequency.hz());
+            let bits = f64::from(self.bits_per_second) / samples;
+            let border = (bits * SBR_NOISE_BORDER_HZ_PER_BIT).max(SBR_NOISE_LEAST_BORDER_HZ);
+            (bits, SBR_NOISE_BITS_PER_SAMPLE, border)
+        } else {
+            (
+                self.bits_per_sample(),
+                NOISE_BITS_PER_SAMPLE,
+                noise_substitution::BORDER_HZ,
+            )
         };
-        (self.noise_substitution && self.bits_per_sample() <= limit)
-            .then_some(noise_substitution::BORDER_HZ)
+        (self.noise_substitution && bits <= limit).then_some(border)
+    }
+
+    /// The channels that the bits of the AAC core of SBR are taken to be
+    /// spread over: a pair counts as [`PAIR_CHANNELS`], and a low frequency
+    /// enhancement channel as none.
+    pub fn rate_channels(&self) -> f64 {
+        (self.channel_configuration.elements().iter())
+            .map(|kind| match kind {
+                ElementKind::Single => 1.0,
+                ElementKind::Pair => PAIR_CHANNELS,
+                ElementKind::Lfe => 0.0,
+            })
+            .sum()
     }
 
     /// Whether channels are coded by perceptual noise substitution (see
@@ -2271,8 +2317,36 @@ mod tests {
                 };
                 let border = few.then_some(intensity::BORDER_HZ);
                 assert_eq!(config.intensity_border(), border, "{control:?}");
-                assert_eq!(config.codes_noise(), few, "{control:?}");
+                assert_eq!(config.codes_noise(), bits_per_second < 64_000);
             }
+        }
+    }
+
+    /// The core of SBR substitutes noise from a border that rises with its
+    /// bits a sample, a pair counted as one and a half channels, and from
+    /// none where they are many.
+    #[test]
+    fn the_core_of_sbr_substitutes_noise_further_up_the_more_bits_it_has() {
+        use ChannelConfiguration::{FiveOne, Mono, Stereo};
+        let border = |channel_configuration, bits_per_second| {
+            let config = StreamConfig {
+                sampling_frequency: SamplingFrequency::Hz24000,
+                channel_configuration,
+                sbr_core: true,
+                noise_substitution: true,
+                ..config(Framing::Raw, bits_per_second)
+            };
+            config.noise_border()
+        };
+        assert_eq!(border(Stereo, 18_000), Some(2000.0));
+        assert_eq!(border(Stereo, 36_000), Some(3000.0));
+        assert_eq!(border(Stereo, 48_000), Some(4000.0));
+        assert_eq!(border(Stereo, 63_000), Some(5250.0));
+        assert_eq!(border(Stereo, 63_100), None);
+        for bits_per_second in [18_000, 36_000, 42_000, 43_000] {
+            let mono = border(Mono, bits_per_second);
+            assert_eq!(mono, border(Stereo, bits_per_second * 3 / 2));
+            assert_eq!(mono, border(FiveOne, bits_per_second * 4));
         }
     }
 

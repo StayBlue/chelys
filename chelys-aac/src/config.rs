@@ -345,8 +345,9 @@ impl Config {
     /// channel but the LFE, about 115 kbit/s in stereo at 44.1 kHz, above
     /// which it costs more than it saves; at a variable rate, where the
     /// rate it is taken as is (see [`Rate::Variable`]). Under HE-AAC and
-    /// HE-AAC v2, up to 1.5 bits for each sample of the AAC-LC they code at
-    /// half the sample rate.
+    /// HE-AAC v2, up to 1.75 bits for each sample of the AAC-LC they code at
+    /// half the sample rate, a pair counted as one and a half channels: about
+    /// 57 kbit/s in stereo at 44.1 kHz, and 38 in mono.
     ///
     /// Perceptual noise substitution is a tool of MPEG-4 AAC, which MPEG-2
     /// AAC does not have: where it is used, each ADTS header says that the

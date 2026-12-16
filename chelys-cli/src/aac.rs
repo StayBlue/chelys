@@ -115,9 +115,10 @@ which tells a player the input's exact length.
                      AAC alone may not decode (default: off)
   --no-noise-substitution
                      with he and he-v2, which code noise-like bands so at
-                     up to 1.5 bits a sample of each channel of the
-                     AAC-LC they code at half the sample rate, do not
-                     (default: they do)
+                     up to 1.75 bits a sample of the AAC-LC they code at
+                     half the sample rate, a pair counted as 1.5 channels
+                     (about 57 in stereo at 44.1 kHz), do not (default:
+                     they do)
   --crc              protect each frame's header and the start of its audio
                      with a CRC-16 check word, 16 bits a frame (default:
                      off)
