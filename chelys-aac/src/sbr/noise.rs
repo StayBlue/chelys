@@ -33,7 +33,9 @@
 //! floor of each band is then what brings the generated band's tone to
 //! the original's ratio to noise: with tones `t` and `t_o` as strong as
 //! the noise beside them, `(t / t_o - 1) / (1 + t)`, and none where `t` is
-//! below `t_o`; tones weaker than `LEAST_TONE` are taken as that strong.
+//! below `t_o`; tones weaker than `LEAST_TONE` are taken as that strong. A
+//! band generated empty has no noise of its own, as one of tones alone, and
+//! is given all of the original's: `1 / t_o`.
 
 use super::bitstream::RATE;
 use super::frequency::BandTables;
@@ -353,8 +355,13 @@ impl<'a> ChannelAnalysis<'a> {
 /// The tones of the original and of the generated band, each as strong as
 /// the noise beside it times the value, of the subbands `subbands` (from 0,
 /// not `kx`) of the channels over the frame, where `level` is sent for
-/// their noise band.
-fn tones(channels: &[&ChannelAnalysis], subbands: std::ops::Range<usize>, level: u8) -> (f64, f64) {
+/// their noise band; none of the generated band where it is empty, and the
+/// original's is not.
+fn tones(
+    channels: &[&ChannelAnalysis],
+    subbands: std::ops::Range<usize>,
+    level: u8,
+) -> (f64, Option<f64>) {
     let (mut original, mut generated) = ((0.0, 0.0), (0.0, 0.0));
     for channel in channels {
         for k in subbands.start - channel.kx..subbands.end - channel.kx {
@@ -364,16 +371,13 @@ fn tones(channels: &[&ChannelAnalysis], subbands: std::ops::Range<usize>, level:
             generated = (generated.0 + g.0, generated.1 + g.1);
         }
     }
-    let generated = if generated.0 <= original.0 * FAINT_GENERATED {
-        0.0
-    } else {
-        tone(generated.0, generated.1)
-    };
+    let empty = generated.0 < original.0 * FAINT_GENERATED;
+    let generated = (!empty).then(|| tone(generated.0, generated.1));
     (tone(original.0, original.1), generated)
 }
 
-/// The energy of a generated band, against the original's, at or below
-/// which [`tones`] takes it to hold no tone: 60 dB below.
+/// The energy of a generated band, against the original's, below which
+/// [`tones`] takes it to be empty: 60 dB below.
 //
 // Spec gap: chelys's own. The encoder's subbands below kx hold what the
 // QMF bank leaks of the original's high band, some 90 dB below it; where
@@ -440,6 +444,7 @@ pub fn missing_tones(
                 .position(|w| w[0] <= low && low < w[1])
                 .expect("a band of high resolution within a noise band");
             let (original, generated) = tones(&[channel], low..high, modes[band]);
+            let generated = generated.unwrap_or(0.0);
             let envelope_band = (table.windows(2))
                 .find(|w| w[0] <= low && low < w[1])
                 .expect("a band of high resolution within an envelope band");
@@ -499,6 +504,7 @@ pub fn inverse_filtering(channels: &[&ChannelAnalysis], bands: &BandTables) -> V
             for mode in 0..LEVELS as u8 {
                 let subbands = bands.noise[band]..bands.noise[band + 1];
                 let (original, generated) = tones(channels, subbands, mode);
+                let generated = generated.unwrap_or(0.0);
                 let (o, g) = ((1.0 + original).ln(), (1.0 + generated).ln());
                 let distance = if g >= o { g - o } else { 2.0 * (o - g) };
                 // The weakest of levels about as near.
@@ -520,10 +526,10 @@ pub fn noise_floor(channel: &ChannelAnalysis, modes: &[u8], bands: &BandTables) 
             let subbands = bands.noise[band]..bands.noise[band + 1];
             let (original, generated) = tones(&[channel], subbands, modes[band]);
             let original = original.max(LEAST_TONE);
-            if generated <= original {
-                0.0
-            } else {
-                (generated / original - 1.0) / (1.0 + generated)
+            match generated {
+                None => 1.0 / original,
+                Some(generated) if generated <= original => 0.0,
+                Some(generated) => (generated / original - 1.0) / (1.0 + generated),
             }
         })
         .collect()
@@ -653,19 +659,26 @@ mod tests {
 
     /// Tones patched up where the original is noise are given as much noise
     /// as [`LEAST_TONE`] asks, all that brings them to a tone as strong as
-    /// the noise beside it.
+    /// the noise beside it; noise over a silent low band, whose generated
+    /// band is empty, is given as much; and silence over one, none.
     #[test]
     fn noise_is_added_where_the_generated_band_has_none() {
         let t = tables();
         let len = 64 * 64;
-        let (low, mut x) = (analyze(&tones_and_noise(len)), analyze(&noise(len, 8)));
-        for (row, low) in x.iter_mut().zip(&low) {
-            row[..t.kx()].copy_from_slice(&low[..t.kx()]);
+        let white = noise(len, 8);
+        for low in [tones_and_noise(len), vec![0.0; len]] {
+            let (low, mut x) = (analyze(&low), analyze(&white));
+            for (row, low) in x.iter_mut().zip(&low) {
+                row[..t.kx()].copy_from_slice(&low[..t.kx()]);
+            }
+            let frame = &x[20..20 + WINDOW];
+            let channel = ChannelAnalysis::new(frame, &InverseFiltering::default(), &t);
+            let q = noise_floor(&channel, &vec![0; t.n_q()], &t);
+            assert!(q.iter().all(|q| (0.8..=1.0).contains(q)), "{q:?}");
         }
-        let frame = &x[20..20 + WINDOW];
-        let channel = ChannelAnalysis::new(frame, &InverseFiltering::default(), &t);
-        let q = noise_floor(&channel, &vec![0; t.n_q()], &t);
-        assert!(q.iter().all(|q| (0.8..=1.0).contains(q)), "{q:?}");
+        let silence = vec![0.0; len];
+        let (_, q) = estimate(&silence, &silence, &t);
+        assert!(q.iter().all(|&q| q == 0.0), "{q:?}");
     }
 
     /// The bands of high resolution in which a frame whose subbands below
