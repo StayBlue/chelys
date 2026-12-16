@@ -474,9 +474,11 @@ impl Plan {
 /// envelopes of low frequency resolution; but [`ONE_ENVELOPE`] where the frame
 /// is silent or its bits do not hold four.
 ///
-/// Spec gap: 4.B.18.3 has the grid follow from an analysis of the input,
-/// and leaves both to the encoder. A frame that is not silent is coded with
-/// the finest resolution in time of its class: the patched low band brings its own
+/// Spec reading: 4.B.18.3 has an analysis of the input "used to choose the
+/// appropriate time/frequency resolution of the current SBR frame", without
+/// saying how. This deliberately departs from it: no analysis is made but for
+/// silence, and frames are coded with the finest resolution in time of their
+/// class. The bitstream allows that. The patched low band brings its own
 /// changes of level into the band, and one envelope a frame, of 46 ms at
 /// 44.1 kHz, neither takes them out nor puts the original's in, in steady
 /// music too.
