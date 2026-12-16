@@ -703,6 +703,45 @@ fn ffmpeg_and_faad_decode_a_tone_over_a_silent_core_at_its_level() {
     }
 }
 
+/// Steady tones in the core beside clicks, whose frames are coded with short
+/// windows, grouped, keep their level: the lines the core leaves to SBR are
+/// left out of each window, not of the order the lines are sent in, where
+/// those in mid-spectrum would be lost.
+#[test]
+fn ffmpeg_and_faad_decode_a_tone_beside_clicks_at_its_level() {
+    for (fs, bits_per_second) in [(44_100, 48_000), (44_100, 64_000), (48_000, 64_000)] {
+        let (config, header, _) = by_default(fs, 2, bits_per_second, true);
+        let len = 2 * fs as usize;
+        let line = |hz: f64| (hz * 65536.0 / f64::from(fs)).round() as usize;
+        for hz in (900..4000).step_by(300).map(f64::from) {
+            let tone = |t: usize| 0.05 * (TAU * hz * t as f64 / f64::from(fs)).sin();
+            let input: Vec<f64> = (0..len)
+                .map(|t| tone(t) + if t % 4001 == 0 { 0.7 } else { 0.0 })
+                .collect();
+            let mut encoder = SbrStreamEncoder::new(config, header).unwrap();
+            let mut stream = Vec::new();
+            encoder.encode(&[&input[..], &input], &mut stream);
+            encoder.finish(&mut stream);
+            let from = 8192;
+            let peak = |s: &[f64]| s[line(hz - 3.0)..line(hz + 3.0)].iter().sum::<f64>();
+            let original = peak(&spectrum(&input, from));
+            for (name, decode) in [
+                ("ffmpeg", ffmpeg_decode as fn(&[u8]) -> _),
+                ("faad", faad_decode),
+            ] {
+                let (decoded, _, channels) = decode(&stream);
+                assert_eq!(decoded.diagnostics, "", "{name}");
+                let s = spectrum(&channel(&decoded.samples, channels, 0), DELAY + from);
+                let level = 10.0 * (peak(&s) / original).log10();
+                assert!(
+                    level.abs() < 3.0,
+                    "{name}, {fs} Hz, {bits_per_second} bit/s, {hz} Hz: {level:.1} dB"
+                );
+            }
+        }
+    }
+}
+
 /// The largest exponents `x` of the energies `64 * 2^x` that the
 /// envelopes of `stream`, of `channels` at `fs` coded with `header` and
 /// `bands`, dequantize to (4.6.18.3.5): of channels coded alone, `E / a`,

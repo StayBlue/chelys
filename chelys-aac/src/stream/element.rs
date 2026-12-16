@@ -455,6 +455,9 @@ impl ElementEncoder {
     pub fn limit_lines(&mut self, lines: usize) {
         if self.kind != ElementKind::Lfe {
             self.line_limit = Some(lines);
+            for channel in &mut self.channels {
+                channel.filterbank.limit_lines(lines);
+            }
         }
     }
 
@@ -687,15 +690,6 @@ impl ElementEncoder {
             (channel.filterbank).spectrum(block, windows, &mut prepared.spectrum);
             if self.kind == ElementKind::Lfe {
                 prepared.spectrum[LFE_LINES..].fill(0.0);
-            } else if let Some(lines) = self.line_limit {
-                match windows.sequence.transform() {
-                    Transform::Long => prepared.spectrum[lines..].fill(0.0),
-                    Transform::Short => {
-                        for window in prepared.spectrum.chunks_exact_mut(FRAME_SAMPLES / 8) {
-                            window[lines / 8..].fill(0.0);
-                        }
-                    }
-                }
             }
         }
         self.common_window = match &self.prepared[..] {

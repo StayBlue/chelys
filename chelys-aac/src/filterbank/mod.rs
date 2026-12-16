@@ -63,6 +63,9 @@ pub struct Filterbank {
     previous: Box<[f64; FRAME_SAMPLES]>,
     /// The windows of the frame before, `None` before the first frame.
     previous_windows: Option<Windows>,
+    /// The lines of a long window given, the rest zero (see
+    /// [`limit_lines`](Self::limit_lines)).
+    line_limit: usize,
     // Buffers kept from one frame to the next for their memory.
     /// `x'_{i,n}` (clause C.3.1.1): the block before, then this one.
     samples: Box<[f64; LONG_WINDOW]>,
@@ -87,10 +90,17 @@ impl Filterbank {
             sampling_frequency,
             previous: Box::new([0.0; FRAME_SAMPLES]),
             previous_windows: None,
+            line_limit: FRAME_LINES,
             samples: Box::new([0.0; LONG_WINDOW]),
             windowed: Box::new([0.0; LONG_WINDOW]),
             by_window: Box::new([0.0; FRAME_LINES]),
         }
+    }
+
+    /// Gives each line of a long window from `lines` up as zero, and each
+    /// of a short window from `lines / 8` up.
+    pub fn limit_lines(&mut self, lines: usize) {
+        self.line_limit = lines;
     }
 
     /// The spectrum of the frame whose block is `block`, the next 1024
@@ -137,6 +147,9 @@ impl Filterbank {
         match windows.sequence {
             WindowSequence::EightShort { .. } => {
                 self.eight_short(left_shape, windows.shape);
+                for window in self.by_window.chunks_exact_mut(SHORT_LINES) {
+                    window[self.line_limit / SHORT_WINDOWS..].fill(0.0);
+                }
                 // Interleave the windows' lines, group by group (clause
                 // C.8.4).
                 let groups = windows.groups(self.sampling_frequency);
@@ -145,6 +158,7 @@ impl Filterbank {
             sequence => {
                 self.long_window(sequence, left_shape, windows.shape);
                 self.long.transform(&*self.windowed, lines);
+                lines[self.line_limit..].fill(0.0);
             }
         }
     }
@@ -569,5 +583,45 @@ mod tests {
         // The last group, of windows 6 and 7, ends with band 13 (lines 112
         // to 127) of window 7.
         assert_eq!(grouped[1024 - 16..], ungrouped[1024 - 16..]);
+    }
+
+    /// A limit zeroes the lines above it in each window, and no other,
+    /// however the windows are grouped.
+    #[test]
+    fn a_line_limit_holds_within_each_window() {
+        let fs = SamplingFrequency::Hz22050;
+        let input = signal(2048);
+        let grouping = Grouping::from_starts([true, false, false, true, true, true, true, false]);
+        for sequence in [
+            WindowSequence::OnlyLong,
+            WindowSequence::EightShort {
+                grouping: Grouping::NONE,
+            },
+            WindowSequence::EightShort { grouping },
+        ] {
+            let windows = Windows {
+                sequence,
+                shape: WindowShape::Sine,
+            };
+            let by_window = |limit: Option<usize>| {
+                let mut filterbank = Filterbank::new(fs);
+                if let Some(limit) = limit {
+                    filterbank.limit_lines(limit);
+                }
+                let (mut sent, mut lines) = ([0.0; 1024], [0.0; 1024]);
+                for block in input.chunks_exact(1024) {
+                    filterbank.spectrum(block.try_into().unwrap(), windows, &mut sent);
+                }
+                crate::scalefactor_bands::deinterleave(windows.groups(fs), &sent, &mut lines);
+                lines
+            };
+            let (whole, limited) = (by_window(None), by_window(Some(416)));
+            let window = sequence.transform().lines();
+            for (n, (&whole, limited)) in whole.iter().zip(limited).enumerate() {
+                let kept = n % window < 416 * window / 1024;
+                let expected = if kept { whole } else { 0.0 };
+                assert_eq!(limited, expected, "{sequence:?}, line {n}");
+            }
+        }
     }
 }
