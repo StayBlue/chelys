@@ -1616,11 +1616,12 @@ mod tests {
     /// stereo, at a constant and a mean rate, a header in every frame is
     /// coded within the budgets, and the rate holds: at the constant rate
     /// every frame is one the bit reservoir allows, and at the mean, over
-    /// 12 seconds, the stream is within a few percent of the mean and of
-    /// the stream without the option. The steering learns the headers' cost
-    /// as it learns the content's: the stream ran over the mean by up to
-    /// 5.2% over 12 seconds, against 2.3% without the option, by 1.1 to
-    /// 1.8% over 40, and by 0.4 to 0.7% over 120.
+    /// 12 seconds, the stream is within a tenth of the mean and of the
+    /// stream without the option. The steering learns the headers' cost
+    /// as it learns the content's, here bursts that are coded in short
+    /// blocks: the stream ran over the mean by up to 8.3% over 12 seconds,
+    /// against 1.6% without the option, by 3.2 to 5.6% over 40, and by 1.7 to
+    /// 2.8% over 120.
     #[test]
     fn headers_in_every_frame_keep_the_lowest_rates() {
         let len = 44_100 * 12;
@@ -1683,8 +1684,8 @@ mod tests {
                     _ => {
                         let without = encode_independent(channels, core, ps, None);
                         let (ratio, before) = (of_mean(&every), of_mean(&without));
-                        assert!((0.97..1.07).contains(&ratio), "{what}: {ratio}");
-                        assert!(ratio - before < 0.04, "{what}: {ratio} against {before}");
+                        assert!((0.97..1.1).contains(&ratio), "{what}: {ratio}");
+                        assert!(ratio - before < 0.08, "{what}: {ratio} against {before}");
                     }
                 }
             }

@@ -87,7 +87,9 @@ use crate::window::{Grouping, SHORT_WINDOWS, WindowSequence, WindowShape};
 /// more of those sounds exceed, 8.7%. Graded with PEAQ against 100, the 51 tracks of
 /// the tuning corpus gained 0.040, 0.020 and 0.015 at 64, 128 and 192
 /// kbit/s, 0.034 in mono at 64 kbit/s, and 0.005 in 0.9% fewer bits at a
-/// variable bitrate.
+/// variable bitrate; as the AAC core of SBR, 0.032, 0.039 and 0.021 at 32, 48
+/// and 64 kbit/s, 0.034 in mono at 24 kbit/s, and 0.014 with parametric
+/// stereo at 24 kbit/s.
 ///
 /// The most of the eight blocks before alone misses an attack soon after a
 /// louder one, which still holds that most: a click of 0.3 at a frame's
@@ -129,14 +131,6 @@ use crate::window::{Grouping, SHORT_WINDOWS, WindowSequence, WindowShape};
 /// than all at 64 kbit/s, where they count treble lost.
 const SWITCH_PE: f64 = 50.0;
 
-/// [`SWITCH_PE`] in the AAC core of SBR. SBR copies the core's spectrum to
-/// the treble, and with it what the few lines of short windows lose of a
-/// harmonic sound: with [`SWITCH_PE`] at 50, the 51 tracks of the tuning
-/// corpus graded 0.039 lower in HE-AAC at 48 kbit/s, by PEAQ's measures of
-/// modulation and of harmonics in the error, where AAC-LC alone at the
-/// core's 22.05 kHz and 48 kbit/s graded 0.033 higher on 15 of them.
-const SBR_CORE_SWITCH_PE: f64 = 100.0;
-
 /// A frame has an attack too when the perceptual entropy of one of its
 /// short blocks rises by more than this above the one before it, though
 /// not above the most of the eight before (see [`SWITCH_PE`]).
@@ -146,10 +140,9 @@ const SWITCH_PE_STEP: f64 = 200.0;
 /// in its short FFT, is within this factor of every other's in the group.
 const GROUPING_RATIO: f64 = 10.0;
 
-/// Whether the frame analyzed as `analysis` has an attack (step 13), with
-/// `switch_pe` as [`SWITCH_PE`].
-fn attack(analysis: &Analysis, switch_pe: f64) -> bool {
-    analysis.entropy_rise > switch_pe || analysis.entropy_step > SWITCH_PE_STEP
+/// Whether the frame analyzed as `analysis` has an attack (step 13).
+fn attack(analysis: &Analysis) -> bool {
+    analysis.entropy_rise > SWITCH_PE || analysis.entropy_step > SWITCH_PE_STEP
 }
 
 /// The model of one channel, with its output delayed by a frame, so that a
@@ -159,8 +152,6 @@ fn attack(analysis: &Analysis, switch_pe: f64) -> bool {
 #[derive(Debug)]
 pub struct BlockSwitching {
     model: Model,
-    /// [`SWITCH_PE`] or [`SBR_CORE_SWITCH_PE`].
-    switch_pe: f64,
     /// The analysis of the frame whose windows are chosen next, once
     /// the model has analyzed the frame after it.
     current: Box<Analysis>,
@@ -186,7 +177,6 @@ impl BlockSwitching {
     pub fn new(sampling_frequency: SamplingFrequency, quiet: impl Into<Quiet>) -> Self {
         Self {
             model: Model::new(sampling_frequency, quiet),
-            switch_pe: SWITCH_PE,
             current: Box::new(Analysis::new(sampling_frequency)),
             ahead: Box::new(Analysis::new(sampling_frequency)),
             primed: false,
@@ -210,12 +200,6 @@ impl BlockSwitching {
     pub fn without_noise_measures(mut self) -> Self {
         self.model = self.model.without_noise_measures();
         self
-    }
-
-    /// Takes the channel as one of the AAC core of SBR (see
-    /// [`SBR_CORE_SWITCH_PE`]).
-    pub fn set_sbr_core(&mut self) {
-        self.switch_pe = SBR_CORE_SWITCH_PE;
     }
 
     /// Analyzes the next block of the channel, at full scale 1.0, and gives
@@ -256,8 +240,8 @@ impl BlockSwitching {
         self.model.finish(&mut self.ahead);
         let primed = std::mem::replace(&mut self.primed, true);
         primed.then(|| Attacks {
-            this: attack(&self.current, self.switch_pe),
-            next: attack(&self.ahead, self.switch_pe),
+            this: attack(&self.current),
+            next: attack(&self.ahead),
         })
     }
 
