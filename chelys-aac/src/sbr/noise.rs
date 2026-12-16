@@ -355,12 +355,13 @@ impl<'a> ChannelAnalysis<'a> {
 /// The tones of the original and of the generated band, each as strong as
 /// the noise beside it times the value, of the subbands `subbands` (from 0,
 /// not `kx`) of the channels over the frame, where `level` is sent for
-/// their noise band; none of the generated band where it is empty, and the
-/// original's is not.
+/// their noise band; none of the generated band where it is empty, its
+/// energy below `faint` times the original's.
 fn tones(
     channels: &[&ChannelAnalysis],
     subbands: std::ops::Range<usize>,
     level: u8,
+    faint: f64,
 ) -> (f64, Option<f64>) {
     let (mut original, mut generated) = ((0.0, 0.0), (0.0, 0.0));
     for channel in channels {
@@ -371,7 +372,7 @@ fn tones(
             generated = (generated.0 + g.0, generated.1 + g.1);
         }
     }
-    let empty = generated.0 < original.0 * FAINT_GENERATED;
+    let empty = generated.0 < original.0 * faint;
     let generated = (!empty).then(|| tone(generated.0, generated.1));
     (tone(original.0, original.1), generated)
 }
@@ -387,6 +388,12 @@ fn tones(
 // missing; measured, it hid such tones, which were then not sent as
 // sinusoids.
 const FAINT_GENERATED: f64 = 1e-6;
+
+/// [`FAINT_GENERATED`] for a band that the frame before sent a sinusoid in,
+/// 10 dB higher, so that a steady tone over noise near the limit is not
+/// sent as a sinusoid in one frame and left to the patch in the next: the
+/// noise's energy changes by a few dB from frame to frame.
+const HELD_FAINT_GENERATED: f64 = 1e-5;
 
 /// The weakest tone, as strong as the noise beside it times the value, of
 /// a band of high resolution of the original that is sent as a sinusoid
@@ -448,18 +455,18 @@ pub fn missing_tones(
             let band = (bands.noise.windows(2))
                 .position(|w| w[0] <= low && low < w[1])
                 .expect("a band of high resolution within a noise band");
-            let (original, generated) = tones(&[channel], low..high, modes[band]);
+            let ((least, ratio), faint) = if held.get(i) == Some(&true) {
+                (HELD_TONE, HELD_FAINT_GENERATED)
+            } else {
+                (MISSING_TONE, FAINT_GENERATED)
+            };
+            let (original, generated) = tones(&[channel], low..high, modes[band], faint);
             let empty = generated.is_none();
             let generated = generated.unwrap_or(0.0);
             let envelope_band = (table.windows(2))
                 .find(|w| w[0] <= low && low < w[1])
                 .expect("a band of high resolution within an envelope band");
             let peak = strongest(&energy, low, high);
-            let (least, ratio) = if held.get(i) == Some(&true) {
-                HELD_TONE
-            } else {
-                MISSING_TONE
-            };
             original >= least
                 && 1.0 + original >= ratio * (1.0 + generated)
                 && (empty || peak.abs_diff((low + high) / 2) <= MIDDLE_REACH)
@@ -560,7 +567,7 @@ pub fn inverse_filtering(channels: &[&ChannelAnalysis], bands: &BandTables) -> V
             let mut best = (f64::INFINITY, 0);
             for mode in 0..LEVELS as u8 {
                 let subbands = bands.noise[band]..bands.noise[band + 1];
-                let (original, generated) = tones(channels, subbands, mode);
+                let (original, generated) = tones(channels, subbands, mode, FAINT_GENERATED);
                 let generated = generated.unwrap_or(0.0);
                 let (o, g) = ((1.0 + original).ln(), (1.0 + generated).ln());
                 let distance = if g >= o { g - o } else { 2.0 * (o - g) };
@@ -581,7 +588,7 @@ pub fn noise_floor(channel: &ChannelAnalysis, modes: &[u8], bands: &BandTables) 
     (0..bands.n_q())
         .map(|band| {
             let subbands = bands.noise[band]..bands.noise[band + 1];
-            let (original, generated) = tones(&[channel], subbands, modes[band]);
+            let (original, generated) = tones(&[channel], subbands, modes[band], FAINT_GENERATED);
             let original = original.max(LEAST_TONE);
             match generated {
                 None => 1.0 / original,
@@ -944,6 +951,54 @@ mod tests {
             .map(|n| 0.25 * (TAU * 41.5 / 128.0 * n as f64).sin())
             .collect();
         assert!(missing(&input, &input, &t)[band]);
+    }
+
+    /// Over noise in the low band about 60 dB below it, a tone at a band's
+    /// edge is missing in a frame after one that sent it, and left to the
+    /// patch in one after one that did not, until the noise is well below or
+    /// above that.
+    #[test]
+    fn a_tone_at_a_bands_edge_is_held_near_the_limit_of_an_empty_patch() {
+        let t = tables();
+        let band = t.n_high() - 1;
+        let len = 64 * 64;
+        let tone: Vec<f64> = (0..len)
+            .map(|n| (TAU * (t.high[band] as f64 + 0.5) / 128.0 * n as f64).sin())
+            .collect();
+        let found = |gain: f64, held: bool| {
+            let low: Vec<f64> = noise(len, 5).iter().map(|x| gain * x).collect();
+            let (low, mut x) = (analyze(&low), analyze(&tone));
+            for (row, low) in x.iter_mut().zip(&low) {
+                row[..t.kx()].copy_from_slice(&low[..t.kx()]);
+            }
+            let frame = &x[20..20 + WINDOW];
+            let channel = ChannelAnalysis::new(frame, &InverseFiltering::default(), &t);
+            let modes = inverse_filtering(&[&channel], &t);
+            let held = vec![held; t.n_high()];
+            missing_tones(&channel, &modes, &t, &held, &t.high)[band]
+        };
+        // The noise's energy in the generated band, against the tone's.
+        let energy = |x: &[f64], k: std::ops::Range<usize>| -> f64 {
+            let x = analyze(x);
+            (x[20 + LEAD..20 + LEAD + FRAME].iter())
+                .flat_map(|row| row[k.clone()].iter().map(|x| x.norm_sqr()))
+                .sum()
+        };
+        let sources = t.high[band] - t.kx()..t.high[band + 1] - t.kx();
+        let one = energy(&noise(len, 5), sources) / energy(&tone, t.high[band]..t.high[band + 1]);
+        let at = |db: f64| (10f64.powf(db / 10.0) / one).sqrt();
+        assert_eq!(
+            [false, true].map(|held| found(at(-55.0), held)),
+            [false, true]
+        );
+        assert_eq!(
+            [false, true].map(|held| found(at(-70.0), held)),
+            [true, true]
+        );
+        assert_eq!(
+            [false, true].map(|held| found(at(-45.0), held)),
+            [false, false]
+        );
     }
 
     /// Over a silent low band, a faint tone is missing wherever it lies in
