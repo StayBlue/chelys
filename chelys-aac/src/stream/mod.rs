@@ -73,9 +73,10 @@ pub const INTENSITY_BITS_PER_SAMPLE: f64 = 0.75;
 /// track at 48 kbit/s and 48 at 64, and 0.058 and 0.102 on the 25 held-out
 /// tracks, where [`INTENSITY_BITS_PER_SAMPLE`] would leave it out. The
 /// limit is untested at higher rates. It applies at every rate control, as
-/// [`SBR_NOISE_BITS_PER_SAMPLE`] does, at a variable rate to its nominal rate, rather than the ramp by the noise
-/// offset of [`StreamConfig::intensity_border`], which was tuned without
-/// SBR; graded at constant rates only.
+/// [`SBR_NOISE_BITS_PER_SAMPLE`] does, at a variable rate to its nominal
+/// rate, rather than the ramp by the noise offset of
+/// [`StreamConfig::intensity_border`], which was tuned without SBR; graded
+/// at constant rates only.
 pub const SBR_INTENSITY_BITS_PER_SAMPLE: f64 = 1.5;
 
 /// The most bits for each sample of each channel at which channels are
