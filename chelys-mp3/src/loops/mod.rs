@@ -10,7 +10,7 @@ mod outer;
 pub mod scfsi;
 mod top_band;
 
-pub use inner::Unscaled;
+pub use inner::{Unscaled, approximate_log2};
 #[cfg(any(test, feature = "unstable"))]
 pub use inner::{inner_loop, quantize};
 pub use outer::{Bits, Outcome, Reuse, SAVING_NOISE_DB, Saving, excess, outer_loop_with};

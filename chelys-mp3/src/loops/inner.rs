@@ -497,7 +497,7 @@ impl StepEstimate {
 /// mantissa `m` the fraction, approximating `log2(1 + m)` with `m`. It
 /// takes no call to the C library, and its error is within half of the
 /// 3/16 of a bit between steps.
-fn approximate_log2(x: f64) -> f64 {
+pub fn approximate_log2(x: f64) -> f64 {
     const MANTISSA_BITS: u32 = 52;
     const EXPONENT_BIAS: f64 = 1023.0;
     // The bits of a positive `x` are below 2^63, so they convert as an `i64`

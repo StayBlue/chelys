@@ -619,6 +619,27 @@ fn alike_channels_use_ms_stereo_at_the_lower_sampling_frequencies() {
     }
 }
 
+/// Tones with nothing in common in the two channels are coded in left/right
+/// stereo, whether the bitrate is too low for the noise it is allowed or has
+/// bits to spare.
+#[test]
+fn tones_apart_use_left_right_stereo() {
+    let fs = SamplingFrequency::Hz44100;
+    let joint = Mode::JointStereo {
+        intensity_stereo: false,
+        ms_stereo: true,
+    };
+    let left = tones(44_100.0, 1.0);
+    // The same tones at 1 / 1.3 of their frequencies.
+    let right = tones(1.3 * 44_100.0, 1.0);
+    for kbps in [32, 64, 192] {
+        let stream = encode_pcm(&config(kbps, fs, joint), &[&left, &right[..left.len()]]);
+        let ms = ms_stereo_frames(&stream);
+        let on = ms.iter().filter(|&&on| on).count();
+        assert!(on < ms.len() / 10, "{kbps} kbit/s: {ms:?}");
+    }
+}
+
 /// The amplitude of the sine at `frequency` in the decoded `channel` of a
 /// stereo stream at `fs` Hz, over its steady middle part.
 fn amplitude(samples: &[f32], fs: f64, channel: usize, frequency: f64) -> f64 {
@@ -630,6 +651,39 @@ fn amplitude(samples: &[f32], fs: f64, channel: usize, frequency: f64) -> f64 {
         (c + y * phase.cos(), s + y * phase.sin())
     });
     2.0 * cos.hypot(sin) / n
+}
+
+/// MS stereo sends no side lines above the highest scalefactor band, which
+/// ends at 16 kHz at 44.1 kHz: a tone above it in one channel beside faint
+/// noise in the other decodes at its level in its own channel, and not in the
+/// other.
+#[test]
+fn a_tone_above_the_bands_stays_in_its_channel() {
+    const FREQUENCY: f64 = 17_200.0;
+    let fs = SamplingFrequency::Hz44100;
+    let joint = Mode::JointStereo {
+        intensity_stereo: false,
+        ms_stereo: true,
+    };
+    let mut seed = 11u64;
+    let mut noise = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        1e-4 * ((seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5)
+    };
+    let (left, right): (Vec<f64>, Vec<f64>) = (0..2 * 44_100)
+        .map(|t| {
+            let tone = 0.3 * (TAU * FREQUENCY * f64::from(t) / 44_100.0).sin();
+            (tone + noise(), noise())
+        })
+        .unzip();
+    for kbps in [128, 320] {
+        let decoded = ffmpeg::decode_mp3(&encode_pcm(&config(kbps, fs, joint), &[&left, &right]));
+        assert_eq!(decoded.diagnostics, "");
+        let [own, other] =
+            [0, 1].map(|channel| amplitude(&decoded.samples, 44_100.0, channel, FREQUENCY));
+        assert!((own / 0.3 - 1.0).abs() < 0.1, "{kbps} kbit/s: {own}");
+        assert!(other < 1e-3, "{kbps} kbit/s: {other} in the other channel");
+    }
 }
 
 /// In dual channel, two programmes, each of four tones at frequencies of its

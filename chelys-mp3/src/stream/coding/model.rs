@@ -82,6 +82,8 @@ pub(in crate::stream) struct ModelCoding {
     /// Whether the excess of each frame is measured (see
     /// [`CodedFrame::excess`]).
     measures_excess: bool,
+    /// The stream's [`bits_per_line`], which the choice of MS stereo takes.
+    bits_per_line: Option<f64>,
     sampling_frequency: SamplingFrequency,
     /// Whether the frame being coded is coded in MS stereo, and its
     /// granules as every try at coding it starts from, both worked out
@@ -119,6 +121,7 @@ impl ModelCoding {
             max_ratio: least_band_snr_db(config).map_or(f64::INFINITY, |db| 10f64.powf(-db / 10.0)),
             keeps_level: !by_noise && loops::keeps_level_above_bands(fs),
             measures_excess: matches!(config.rate, StreamRate::Variable(_)),
+            bits_per_line: bits_per_line(config),
             sampling_frequency: fs,
             ms_stereo: false,
             prepared: Vec::new(),
@@ -201,7 +204,7 @@ impl Coding for ModelCoding {
                 *xmin = masking.allowed_distortion(&filtered.xr, fs, self.noise_factor);
             }
         }
-        self.ms_stereo = self.ms_allowed && middle_side_frame(frame);
+        self.ms_stereo = self.ms_allowed && middle_side_frame(frame, self.bits_per_line, fs);
         self.prepared = (frame.iter())
             .map(|granule| PreparedGranule::new(granule, self.ms_stereo, fs))
             .collect();
@@ -358,26 +361,32 @@ struct FrameTry {
 /// of its scalefactors, in the order they are sent.
 type Analysis = (SwitchedMasking, Vec<f64>);
 
-/// Whether to code a stereo frame in MS stereo (Annex G.2 a)).
+/// Whether to code a stereo frame in MS stereo (see
+/// [`stereo::middle_side::Estimate::prefers_middle_side`]).
 ///
 /// The normative decoding needs both channels of a granule to have the same
 /// block type in MS stereo (clause 2.4.3.4.9). Spec gap: Annex G does not
 /// say what to do when they do not; such frames are coded in left/right
 /// stereo.
-fn middle_side_frame(frame: &[Vec<Filtered<Analysis>>]) -> bool {
-    let same_types = frame
-        .iter()
-        .all(|granule| granule[0].block_type == granule[1].block_type);
-    let spectra: Vec<_> = frame
-        .iter()
-        .map(|granule| {
-            (
-                granule[0].analysis.0.spectrum(),
-                granule[1].analysis.0.spectrum(),
-            )
-        })
-        .collect();
-    same_types && stereo::middle_side::switches_on(&spectra)
+fn middle_side_frame(
+    frame: &[Vec<Filtered<Analysis>>],
+    bits_per_line: Option<f64>,
+    sampling_frequency: SamplingFrequency,
+) -> bool {
+    let mut estimate = stereo::middle_side::Estimate::default();
+    for granule in frame {
+        let [left, right] = &granule[..] else {
+            unreachable!("joint stereo has two channels")
+        };
+        if left.block_type != right.block_type {
+            return false;
+        }
+        estimate.add_granule(
+            [left, right].map(|channel| (&channel.xr, &channel.analysis.1[..])),
+            scalefactor_bands::coding_bands(left.block_type, sampling_frequency),
+        );
+    }
+    estimate.prefers_middle_side(bits_per_line)
 }
 
 /// Whether a stereo frame may be coded in intensity stereo: if each of its
@@ -791,6 +800,13 @@ fn quantize_frame(
 /// (`--vbr-noise`), with the floor applied before the offset, floors of 6,
 /// 8 and 11 dB graded 0.012, 0.016 and 0.018 lower at 211 kbit/s.
 fn least_band_snr_db(config: &StreamConfig) -> Option<f64> {
+    let floor_db = FLOOR_DB_PER_BIT * (bits_per_line(config)? - FLOOR_FROM_BITS);
+    (floor_db > 0.0).then_some(floor_db.min(MOST_FLOOR_DB))
+}
+
+/// The bits per line per channel of a constant or mean bitrate, or of a
+/// budget. `None` at a variable bitrate by the noise.
+fn bits_per_line(config: &StreamConfig) -> Option<f64> {
     let bits_per_second = match config.rate {
         StreamRate::Constant(bitrate) => bitrate.bits_per_second(),
         StreamRate::Mean(mean) => mean.bits_per_second(),
@@ -798,9 +814,7 @@ fn least_band_snr_db(config: &StreamConfig) -> Option<f64> {
     };
     let lines_per_second =
         config.mode.channels() as f64 * f64::from(config.sampling_frequency.hz());
-    let bits_per_line = f64::from(bits_per_second) / lines_per_second;
-    let floor_db = FLOOR_DB_PER_BIT * (bits_per_line - FLOOR_FROM_BITS);
-    (floor_db > 0.0).then_some(floor_db.min(MOST_FLOOR_DB))
+    Some(f64::from(bits_per_second) / lines_per_second)
 }
 
 /// How much the least signal to noise ratio of [`least_band_snr_db`] rises,

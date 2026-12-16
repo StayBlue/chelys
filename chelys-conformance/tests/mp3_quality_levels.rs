@@ -500,3 +500,48 @@ fn quiet_and_sparse_signals_keep_their_level_as_at_the_lower_sampling_frequencie
         }
     });
 }
+
+/// A tone in one channel beside 16-bit dither or another tone in the other
+/// has nothing in common with it, and few bits hold it: in joint stereo its
+/// stream is no larger than in left/right stereo, where MS stereo would code
+/// the tone in both channels.
+#[test]
+fn a_tone_in_one_channel_takes_no_more_bits_in_joint_stereo() {
+    const SAMPLE_RATE: u32 = 44_100;
+    let tone = |frequency: f64, amplitude: f64| -> Vec<f64> {
+        (0..3 * SAMPLE_RATE)
+            .map(|t| amplitude * (TAU * frequency * f64::from(t) / f64::from(SAMPLE_RATE)).sin())
+            .collect()
+    };
+    // To 16 bits, with triangular dither of its own in each channel.
+    let dithered = |input: [Vec<f64>; 2]| -> [Vec<f64>; 2] {
+        let noise = white_noise(SAMPLE_RATE, 4, 3.0);
+        std::array::from_fn(|c| {
+            (input[c].iter().zip(&noise[2 * c]).zip(&noise[2 * c + 1]))
+                .map(|((x, a), b)| (x * 32_767.0 + a + b).round() / 32_768.0)
+                .collect()
+        })
+    };
+    let cases: [(&str, [Vec<f64>; 2]); 4] = [
+        (
+            "beside dither",
+            dithered([tone(440.0, 0.3), tone(440.0, 0.0)]),
+        ),
+        (
+            "right of dither",
+            dithered([tone(440.0, 0.0), tone(440.0, 0.3)]),
+        ),
+        ("beside a tone", [tone(440.0, 0.3), tone(660.0, 0.3)]),
+        ("beside a quiet tone", [tone(440.0, 0.3), tone(660.0, 0.03)]),
+    ];
+    for (label, input) in cases {
+        let [joint, stereo] = [JOINT, ChannelMode::Stereo].map(|mode| {
+            let config = Config::new(SAMPLE_RATE, mode, quality(80));
+            encode(config, &input).0.len() as f64
+        });
+        assert!(
+            joint <= 1.02 * stereo,
+            "{label}: {joint} bytes in joint stereo against {stereo}"
+        );
+    }
+}

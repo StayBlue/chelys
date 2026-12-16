@@ -21,7 +21,6 @@ use chelys_core::__private::fft::RealFft;
 use super::granule::{BlockType, GRANULE_LINES};
 use super::header::{SamplingFrequency, Version};
 use super::scalefactor_bands::{self, LONG_BANDS, SHORT_BANDS, SHORT_WINDOWS};
-use super::stereo::middle_side;
 use partitions::{BandWeights, Partition, ShortPartition};
 
 const LONG_FFT: usize = 1024;
@@ -137,12 +136,12 @@ pub struct Masking {
     pub ratio: [f64; LONG_BANDS],
     /// The perceptual entropy `pe` (clause C.1.5.3.2.1).
     pub perceptual_entropy: f64,
-    /// The energy `r(w)^2` of each line of the long FFT below line 512, for
-    /// the MS stereo decision (Annex G.2 a)).
+    /// The energy `r(w)^2` of each line of the long FFT below line 512.
+    #[cfg(test)]
     pub spectrum: Vec<f64>,
     /// The threshold `thr(b)` of each threshold calculation partition of
     /// [`partitions::partitions`] (figure C.6.b), on the scale of
-    /// [`spectrum`](Self::spectrum).
+    /// the energies `r(w)^2` of the long FFT.
     pub threshold: Vec<f64>,
     /// The least allowed distortion of each long scalefactor band, as an
     /// energy per line of `xr`: its threshold in quiet (see
@@ -219,9 +218,6 @@ pub struct ShortMasking {
     /// The perceptual entropy `pe`, which figure C.6.a computes from the
     /// long-block threshold whatever the block type.
     pub perceptual_entropy: f64,
-    /// As [`Masking::spectrum`]: the long FFT is computed whatever the block
-    /// type.
-    pub spectrum: Vec<f64>,
     /// As [`Masking::quiet`], for each short scalefactor band, the same in
     /// every window.
     pub quiet: [f64; SHORT_BANDS],
@@ -273,7 +269,6 @@ fn floored(xmin: f64, quiet: f64, noise_factor: f64) -> f64 {
 struct ShortSpectra {
     energy: [Vec<f64>; SHORT_WINDOWS],
     perceptual_entropy: f64,
-    spectrum: Vec<f64>,
 }
 
 /// The magnitude `r` and phase `f` of one FFT line (clause D.2.4 b)), the
@@ -642,18 +637,17 @@ impl PsychoacousticModel {
             .sum::<f64>();
 
         // Figure C.6.c: the partitions converted to scalefactor bands.
-        let spectrum: Vec<f64> = energy[..middle_side::CRITERION_LINES].to_vec();
         let long = Masking {
             ratio: band_ratio(&self.band_weights, &allowed, &eb),
             perceptual_entropy,
-            spectrum: spectrum.clone(),
+            #[cfg(test)]
+            spectrum: energy[..512].to_vec(),
             threshold: thr,
             quiet: self.quiet,
         };
         let short = ShortSpectra {
             energy: energy_short,
             perceptual_entropy,
-            spectrum,
         };
         (long, short)
     }
@@ -665,7 +659,6 @@ impl PsychoacousticModel {
         ShortMasking {
             ratio: spectra.energy.map(|energy| self.short_ratio(&energy)),
             perceptual_entropy: spectra.perceptual_entropy,
-            spectrum: spectra.spectrum,
             quiet: self.short_quiet,
         }
     }
