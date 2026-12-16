@@ -444,9 +444,9 @@ pub const HELD_TONE: (f64, f64) = (4.0, 2.0);
 /// better left to the patch, at its level, than sent as one of them.
 ///
 /// The decoder adds the sinusoid in the band's middle, wherever the tone
-/// lies, so that a tone further than [`MIDDLE_REACH`] from it is left to the
+/// lies, so that a tone further than `MIDDLE_REACH` from it is left to the
 /// patch, which gives noise at its level; but where the patch is as good as
-/// empty (see [`FAINT_GENERATED`]), the tone is sent, up to 1.2 kHz from its
+/// empty (see `FAINT_GENERATED`), the tone is sent, up to 1.2 kHz from its
 /// place in the widest bands at 44.1 kHz: over a low band that the core
 /// leaves silent, it would be lost.
 pub fn missing_tones(
@@ -520,7 +520,7 @@ fn tone_and_rest(energy: &[f64], peak: usize, subbands: std::ops::Range<usize>) 
 /// gets `1 / (1 + Q)` of the envelope's energy and each other subband `2 * Q
 /// / (1 + Q)`, half of it noise added and half the patch turned down. So `Q`
 /// is at least half the original's energy in a subband beside the tone, over
-/// the tone's: so little, as the tone [stands out](stands_out), that the noise
+/// the tone's: so little, as the tone stands out (`stands_out`), that the noise
 /// band's other envelope bands hardly change.
 pub fn keep_noise_beside_sinusoids(
     channel: &ChannelAnalysis,

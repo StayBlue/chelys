@@ -113,8 +113,8 @@ const DEAREST_HOLE: f64 = 1e30;
 ///   the noise of tones and sweeps 3 to 7 dB higher; 0.8 and `n^(1/4)`
 ///   graded lower.
 /// - Energy that a band lacks is heard as more than noise of that energy:
-///   what its lines as decoded, divided by [`KEPT_ENERGY`], fall short of
-///   its energy costs [`LACK_COST`] times as much as distortion, besides
+///   what its lines as decoded, divided by `KEPT_ENERGY`, fall short of
+///   its energy costs `LACK_COST` times as much as distortion, besides
 ///   the distortion it is. A band left without lines costs 16 times its
 ///   energy so. Coarse steps always lose some energy, as more lines are
 ///   rounded down than up; counted from the first loss on, every band asks
@@ -125,8 +125,8 @@ const DEAREST_HOLE: f64 = 1e30;
 ///   [`Quiet`](crate::psychoacoustic::Quiet)), so that they ask for no
 ///   bits. With bits to spare, such bands would still never be worth one
 ///   here, where one step for all bands coded them. The `xmin` of the bands
-///   of [`TREBLE`] is lowered by as much and [`TREBLE_LOWERED_DB`] more, but
-///   to no less than [`TREBLE_ALLOWANCE`] times the band's energy, 15 dB
+///   of `TREBLE` is lowered by as much and `TREBLE_LOWERED_DB` more, but
+///   to no less than `TREBLE_ALLOWANCE` times the band's energy, 15 dB
 ///   above it. Lowered by 20 dB at every rate, four quiet tracks lost
 ///   treble from 15 kHz up at 192 kbit/s; by 40 at every rate, the quietest
 ///   took its bits from the rest at 64 kbit/s, and graded 0.46 lower.
@@ -140,10 +140,10 @@ const DEAREST_HOLE: f64 = 1e30;
 /// One `p` for both channels of a pair, in place of their shares of its
 /// bits, changed the means of those 15 by -0.028, 0.012 and 0.032.
 ///
-/// The steps of a band that are tried are those within [`REACH`] of the
+/// The steps of a band that are tried are those within `REACH` of the
 /// step at which, for lines of many levels, a bit buys `p` (see
-/// [`Band::step`]), or, where the scalefactors of two bands could not
-/// differ by as much, the nearest that can be sent (see [`connect`]).
+/// `Band::step`), or, where the scalefactors of two bands could not
+/// differ by as much, the nearest that can be sent (see `connect`).
 pub fn choose_steps(counting: &mut Counting<'_>, xmin: &[[f64; MAX_BANDS]]) -> Option<u8> {
     let mut search = Search::new(counting, xmin);
     if search.bands.is_empty() {

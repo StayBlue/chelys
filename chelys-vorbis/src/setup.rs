@@ -54,7 +54,7 @@ pub const BLOCKSIZES: [usize; 2] = [256, 2048];
 /// block in whichever took fewer bytes, the tuning set's 51 tracks at 44.1
 /// kHz in stereo took 1.4% fewer bytes than coupled throughout, before the
 /// angles were narrowed (see `coupling`) and the residue had classes for
-/// partitions without angles (see [`residue`](super::residue)). Where the
+/// partitions without angles (see `residue`). Where the
 /// channels are unlike, coupling costs more: a channel whose floor is
 /// unused is decoded all the same where coupled (clause 4.3.3), and its
 /// angles, all 0, are coded interleaved with the other's magnitudes. On 20

@@ -516,7 +516,7 @@ fn surely_within(lines: &[f64], weights: &[f64], allowed: f64) -> impl Fn(u8) ->
 
 /// An estimate of the coarsest step, as the `sf_decoder` of a band, at
 /// which the distortion of its lines is within `allowed`, from which
-/// [`coarsest_step`] searches; `roots` is `sum(|x|^(1/2))` over its lines,
+/// `coarsest_step` searches; `roots` is `sum(|x|^(1/2))` over its lines,
 /// each weighed by its error's weight. Where the decoder's gain is `g`, a
 /// line `x` quantizes to `(|x| / g)^(3/4)`, the levels about it lie `4/3 *
 /// |x|^(1/4) * g^(3/4)` apart, and its error, taken as spread evenly over a
@@ -1058,8 +1058,8 @@ pub struct EstimatedShift {
 /// the bits available to `counting`: where the search of
 /// [`choose_steps`](super::steps::choose_steps) starts.
 ///
-/// The bits of the lines are estimated as [`ESTIMATED_BITS_PER_VALUE`] for
-/// each line that is not zero and [`ESTIMATED_BITS_PER_MAGNITUDE_BIT`] for
+/// The bits of the lines are estimated as `ESTIMATED_BITS_PER_VALUE` for
+/// each line that is not zero and `ESTIMATED_BITS_PER_MAGNITUDE_BIT` for
 /// each bit of its magnitude. A line is quantized to zero only from a step
 /// on, and each step finer adds 3/16 of a bit to the magnitude of every
 /// line that is not; so the estimate takes only the shift at which each

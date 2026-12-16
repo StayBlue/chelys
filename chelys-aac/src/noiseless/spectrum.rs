@@ -94,7 +94,7 @@ fn add<const BOOKS: usize>(sum: &mut TupleBits<BOOKS>, bits: &TupleBits<BOOKS>) 
 }
 
 /// The fewest bits that `lines`, a scalefactor band's quantized lines, take
-/// in `spectral_data()` in the codebooks of the first of [`CLASSES`] that
+/// in `spectral_data()` in the codebooks of the first of `CLASSES` that
 /// codes them, or `None` if a line's magnitude exceeds what any codes.
 pub fn least_bits(lines: &[i32]) -> Option<u32> {
     let largest = lines
