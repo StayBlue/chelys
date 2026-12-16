@@ -107,7 +107,7 @@ impl Encoder {
             let gain = if ratio.is_nan() {
                 1.0
             } else {
-                ratio.powf(0.25).clamp(1.0, DOWNMIX_MOST_GAIN)
+                ratio.sqrt().sqrt().clamp(1.0, DOWNMIX_MOST_GAIN)
             };
             Complex {
                 re: gain * m.re,
