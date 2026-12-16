@@ -215,6 +215,80 @@ fn ffmpeg_decodes_noise_and_tones_within_what_the_model_allows() {
     assert!(snr > 15.0, "the mix: {snr:.1} dB");
 }
 
+/// ffmpeg decodes streams of each set of codebooks that the encoder has for
+/// a range of noise offsets, for channels coded each on its own and for a
+/// coupled pair: unlike, alike and with either channel silent, whose
+/// partitions have no angles. Each channel decodes close to its input, the
+/// closer the lower the offset, and a silent one to silence. Tones over
+/// noise, of a level that swells and falls, take classes of every reach.
+#[test]
+fn ffmpeg_decodes_the_codebooks_of_each_range_of_offsets() {
+    let sample_rate = 44_100;
+    let noise = noise(3 * sample_rate as usize);
+    let mut low = 0.0;
+    let left: Vec<f32> = (noise.iter().enumerate())
+        .map(|(t, &x)| {
+            low = 0.95 * low + 0.05 * x;
+            let t = t as f64 / f64::from(sample_rate);
+            let level = 0.02 + 0.98 * (TAU * t / 3.0).sin().powi(2);
+            let tones = 0.4 * (TAU * 220.0 * t).sin() + 0.2 * (TAU * 1760.0 * t).sin();
+            (level * (tones + 0.5 * low)) as f32
+        })
+        .collect();
+    let right: Vec<f32> = (left.iter().rev()).map(|&x| 0.5 * x).collect();
+    let silent = vec![0.0; left.len()];
+    let mut setups = Vec::new();
+    for (noise_offset_db, least_snr) in [
+        (-20.0, 40.0),
+        (-9.0, 28.0),
+        (-5.0, 21.0),
+        (-1.0, 17.0),
+        (8.0, 9.0),
+    ] {
+        let rate = Rate::Variable { noise_offset_db };
+        for channels in [
+            &[&left][..],
+            &[&left, &right],
+            &[&left, &left],
+            &[&left, &silent],
+            &[&silent, &right],
+            &[&left, &right, &silent],
+        ] {
+            let pcm: Vec<f32> = (0..left.len())
+                .flat_map(|t| channels.iter().map(move |channel| channel[t]))
+                .collect();
+            let decoded = round_trip_at(&pcm, sample_rate, channels.len(), rate);
+            // ffmpeg gives three channels in its own order of speakers: left,
+            // right and center, which clause 4.3.9 has second.
+            let order: &[usize] = if channels.len() == 3 {
+                &[0, 2, 1]
+            } else {
+                &[0, 1]
+            };
+            for (c, channel) in channels.iter().enumerate() {
+                let decoded: Vec<f32> = (decoded.iter().skip(order[c]))
+                    .step_by(channels.len())
+                    .copied()
+                    .collect();
+                if channel.iter().all(|&x| x == 0.0) {
+                    assert!(decoded.iter().all(|&x| x == 0.0), "{noise_offset_db} dB");
+                } else {
+                    let snr = snr(channel, &decoded, 0, 1);
+                    assert!(snr > least_snr, "{noise_offset_db} dB: {snr:.1} dB");
+                }
+            }
+        }
+        for channels in [1, 2] {
+            let config = Config::new(sample_rate, channels, rate);
+            setups.push(Encoder::new(config).unwrap().headers().setup);
+        }
+    }
+    // Each is a set of its own.
+    for (i, setup) in setups.iter().enumerate() {
+        assert!(!setups[..i].contains(setup));
+    }
+}
+
 /// ffmpeg decodes a square wave at full scale, whose lines are the largest
 /// the encoder meets in music, without clipping their residue.
 #[test]

@@ -51,7 +51,7 @@ fn round_trip(left: &[f64], right: &[f64]) -> ([Vec<f32>; 2], Vec<AudioPacket>) 
     let (headers, packets) = encode(&pcm, 2);
     // The stream's setup couples its channels, and its residues interleave
     // them (residue type 2).
-    let setup = Setup::new(2);
+    let setup = Setup::new(2, 0.0);
     assert_eq!(headers.setup, setup.header());
     assert!(setup.coupled);
     assert!(

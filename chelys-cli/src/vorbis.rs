@@ -39,11 +39,11 @@ tells a player the input's exact length.
   --quality LEVEL    the level of quality, from 0 to 100, higher for better
                      quality and mostly larger files, on a scale shared
                      with chelys mp3 --vbr and chelys aac --vbr: for music
-                     in stereo at 44.1 kHz about 102 kbit/s at 50, 166 at
-                     80 and 189 at 100 (default 80)
+                     in stereo at 44.1 kHz about 99 kbit/s at 50, 160 at
+                     80 and 182 at 100 (default 80)
   --vbr-noise DB     in place of --quality, allow each line this many dB
                      more noise than the psychoacoustic model does, or less
-                     if negative: about 137 kbit/s at -7.5 and 67 at 0 in
+                     if negative: about 135 kbit/s at -7.5 and 64 at 0 in
                      stereo at 44.1 kHz
   --bitrate KBPS     in place of --quality, the constant bitrate of the
                      audio packets, to which Ogg adds about 1% from 64 to

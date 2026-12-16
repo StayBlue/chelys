@@ -47,7 +47,7 @@ pub(crate) fn mean_steering(
 
 /// The offset at which music takes `bits_per_second` on average in a stream
 /// of `channels` channels at `sample_rate` (see [`NOMINAL_STEREO`] and
-/// [`NOMINAL_UNCOUPLED`]).
+/// [`NOMINAL_UNCOUPLED`]), within those the steering keeps.
 fn nominal_noise_offset_db(bits_per_second: u32, sample_rate: u32, channels: usize) -> f64 {
     let nominal: &[(f64, f64)] = if channels == 2 {
         &NOMINAL_STEREO
@@ -56,6 +56,7 @@ fn nominal_noise_offset_db(bits_per_second: u32, sample_rate: u32, channels: usi
     };
     let bits_per_sample = f64::from(bits_per_second) / f64::from(sample_rate) / channels as f64;
     steering::nominal_noise_offset_db(nominal, bits_per_sample)
+        .clamp(*OFFSETS_DB.start(), *OFFSETS_DB.end())
 }
 
 /// The noise offset of each hop of a stream at a constant rate: that at
@@ -161,9 +162,9 @@ pub(crate) fn raised_offset_db(noise_offset_db: f64, len: usize, longest: usize,
 
 /// How far the logarithm of a hop's bits falls for each dB of noise
 /// offset, about: on the tuning set of 51 tracks at 44.1 kHz, the audio
-/// packets fell from 212 to 65 kbit/s from -12 to 0 dB in stereo (0.098),
-/// and from 115 to 41 in mono (0.085); in stereo by 0.097 for each dB
-/// about 90 kbit/s, 0.115 about 125 and 0.139 about 150, where the trades
+/// packets fell from 200 to 63 kbit/s from -12 to 0 dB in stereo (0.097),
+/// and from 110 to 40 in mono (0.084); in stereo by 0.101 for each dB
+/// about 90 kbit/s, 0.112 about 120 and 0.123 about 145, where the trades
 /// of noise for bits taper in (see `scarcity`).
 const BITS_PER_DB: f64 = 0.09;
 
@@ -172,57 +173,57 @@ const BITS_PER_DB: f64 = 0.09;
 /// coupled, as [`steering::nominal_bits_per_sample`] takes them: the mean
 /// of the tuning set of 51 tracks at 44.1 kHz, the audio packets alone.
 const NOMINAL_STEREO: [(f64, f64); 23] = [
-    (-30.0, 6.307),
-    (-25.0, 5.209),
-    (-20.0, 4.054),
-    (-16.5, 3.284),
-    (-15.0, 2.977),
-    (-13.5, 2.685),
-    (-12.0, 2.406),
-    (-10.5, 2.141),
-    (-9.0, 1.889),
-    (-7.5, 1.534),
-    (-6.0, 1.291),
-    (-4.5, 1.102),
-    (-3.0, 0.953),
-    (-1.5, 0.837),
-    (0.0, 0.742),
-    (1.5, 0.668),
-    (3.0, 0.611),
-    (4.5, 0.569),
-    (6.0, 0.538),
-    (7.5, 0.516),
-    (10.0, 0.481),
-    (15.0, 0.293),
-    (20.0, 0.106),
+    (-30.0, 5.719),
+    (-25.0, 4.669),
+    (-20.0, 3.662),
+    (-16.5, 3.022),
+    (-15.0, 2.763),
+    (-13.5, 2.513),
+    (-12.0, 2.265),
+    (-10.5, 2.025),
+    (-9.0, 1.797),
+    (-7.5, 1.493),
+    (-6.0, 1.261),
+    (-4.5, 1.071),
+    (-3.0, 0.921),
+    (-1.5, 0.808),
+    (0.0, 0.710),
+    (1.5, 0.630),
+    (3.0, 0.567),
+    (4.5, 0.516),
+    (6.0, 0.479),
+    (7.5, 0.452),
+    (10.0, 0.413),
+    (15.0, 0.253),
+    (20.0, 0.095),
 ];
 
 /// As [`NOMINAL_STEREO`], for channels coded each on its own: the tuning
 /// set in mono, its two channels mixed.
 const NOMINAL_UNCOUPLED: [(f64, f64); 23] = [
-    (-30.0, 6.168),
-    (-25.0, 5.240),
-    (-20.0, 4.177),
-    (-16.5, 3.447),
-    (-15.0, 3.153),
-    (-13.5, 2.870),
-    (-12.0, 2.600),
-    (-10.5, 2.341),
-    (-9.0, 2.095),
-    (-7.5, 1.840),
-    (-6.0, 1.604),
-    (-4.5, 1.391),
-    (-3.0, 1.213),
-    (-1.5, 1.061),
-    (0.0, 0.935),
-    (1.5, 0.831),
-    (3.0, 0.749),
-    (4.5, 0.684),
-    (6.0, 0.632),
-    (7.5, 0.588),
-    (10.0, 0.515),
-    (15.0, 0.288),
-    (20.0, 0.105),
+    (-30.0, 5.626),
+    (-25.0, 4.716),
+    (-20.0, 3.804),
+    (-16.5, 3.212),
+    (-15.0, 2.968),
+    (-13.5, 2.730),
+    (-12.0, 2.497),
+    (-10.5, 2.262),
+    (-9.0, 2.035),
+    (-7.5, 1.800),
+    (-6.0, 1.579),
+    (-4.5, 1.371),
+    (-3.0, 1.195),
+    (-1.5, 1.040),
+    (0.0, 0.907),
+    (1.5, 0.799),
+    (3.0, 0.708),
+    (4.5, 0.638),
+    (6.0, 0.583),
+    (7.5, 0.538),
+    (10.0, 0.469),
+    (15.0, 0.270),
+    (20.0, 0.106),
 ];
 
 #[cfg(test)]
@@ -253,6 +254,9 @@ mod tests {
         assert!((-4.5..-3.0).contains(&start(384_000, 48_000, 6)));
         // A higher mean starts lower.
         assert!(start(160_000, 44_100, 2) < start(128_000, 44_100, 2));
+        // The highest, which music seldom takes, starts at the lowest
+        // offset the steering keeps.
+        assert_eq!(start(529_000, 44_100, 2), *OFFSETS_DB.start());
         // A constant rate starts where a mean rate does.
         let constant = ConstantSteering::new(128_000, 44_100, 2);
         assert_eq!(constant.noise_offset_db(), start(128_000, 44_100, 2));

@@ -22,7 +22,7 @@ pub enum Rate {
     /// takes. Above 0 it allows more noise and gives shorter packets, below
     /// 0 less. No line is allowed less noise than the rounding of 16-bit PCM
     /// makes, whatever the offset. At 44.1 kHz in stereo, music takes about
-    /// 67 kbit/s at 0 dB and 137 at -7.5.
+    /// 64 kbit/s at 0 dB and 135 at -7.5.
     //
     // In full: each line of a block is allowed the noise that the
     // psychoacoustic model allows it, raised with the width of its
@@ -52,8 +52,8 @@ pub enum Rate {
     ///
     /// It is [`Rate::Variable`] with the noise offset the level maps to,
     /// chosen so that at 44.1 kHz in two channels a level gives about the
-    /// quality the scale says. Music in stereo averages about 102 kbit/s at
-    /// level 50, 166 at 80 and 189 at 100. Every other configuration takes
+    /// quality the scale says. Music in stereo averages about 99 kbit/s at
+    /// level 50, 160 at 80 and 182 at 100. Every other configuration takes
     /// the offsets set at 44.1 kHz in two channels, those for channels
     /// coded each on its own where its channels are coded so, so that there
     /// a level gives the scale's quality only roughly.
@@ -69,7 +69,7 @@ pub enum Rate {
     /// rate, and the stream's, over some ten seconds, the rate. The header
     /// packets are not counted, nor what a container adds: the pages of an
     /// Ogg stream of `chelys-ogg` are some 1.1% to 1.4% longer than its
-    /// audio packets from 64 to 160 kbit/s, and its headers under 1 KB.
+    /// audio packets from 64 to 160 kbit/s, and its headers under 1.5 KB.
     /// The steering only sets the blocks to come:
     /// blocks of silence, or of a quiet end, which take few bits at any
     /// offset, leave the stream short by what they do not take, and its
@@ -79,10 +79,14 @@ pub enum Rate {
     /// bits at any offset, such as a few steady tones, falls well short of
     /// any mean, the offset held at the lowest the steering keeps, while
     /// the identification header still gives the mean as nominal: 30 s of
-    /// a sine at 440 Hz in stereo took about 31 kbit/s at means of 128 and
-    /// 529 kbit/s alike. On music at 44.1 kHz, the audio packets fell short
-    /// of the mean by under 1% on average, 4.5% at most, and none ran more
-    /// than 0.12% over.
+    /// a sine at 440 Hz in stereo took about 29 kbit/s at means of 128 and
+    /// 529 kbit/s alike. On music at 44.1 kHz, at means from 32 to 400
+    /// kbit/s in stereo and from 32 to 160 in mono, the audio packets fell
+    /// short of the mean by under 1% on average, 5% at most, and none ran
+    /// more than 0.4% over. Toward the highest mean, which much music does
+    /// not take even at that lowest offset, the shortfall grows: there the
+    /// packets fell short by 6% on average, and by up to 22% in stereo and
+    /// 30% in mono.
     ///
     /// The rate is from [`MIN_BITS_PER_SAMPLE`] to [`MAX_BITS_PER_SAMPLE`]
     /// bits for each sample of each channel: at 44.1 kHz, from 6 to 264
@@ -93,13 +97,14 @@ pub enum Rate {
     // of noise for bits that the offset tapers included.
     //
     // On the tuning set of 51 tracks at 44.1 kHz, at means of 96, 128 and
-    // 160 kbit/s, the tracks' audio packets were 0.6% short on average in
-    // stereo and 0.8% to 0.9% in mono, 4.5% at most, and none more than
-    // 0.12% over. Graded with PEAQ (GstPEAQ 0.6.1, black box) in stereo,
-    // they graded as `Rate::Variable` at the offset that matches their
-    // total size: -0.845, -0.398 and -0.141, against -0.843, -0.406 and
-    // -0.148; in mono at 64, 96 and 128 kbit/s, -0.511, -0.010 and 0.114,
-    // against -0.501, -0.009 and 0.123.
+    // 160 kbit/s in stereo and 64, 96 and 128 in mono, the tracks' audio
+    // packets were 0.6% short on average in stereo and 0.7% to 0.9% in
+    // mono, 4.1% at most, and none more than 0.14% over. Graded with PEAQ
+    // (GstPEAQ 0.6.1, black box) in stereo, with one set of codebooks for
+    // every rate, they graded as `Rate::Variable` at the offset that
+    // matches their total size: -0.845, -0.398 and -0.141, against -0.843,
+    // -0.406 and -0.148; in mono at 64, 96 and 128 kbit/s, -0.511, -0.010
+    // and 0.114, against -0.501, -0.009 and 0.123.
     Mean { bits_per_second: u32 },
     /// A constant rate: the audio packets kept within a buffer of a second
     /// of `bits_per_second`, a variable rate whose noise offset is steered
@@ -142,10 +147,10 @@ pub enum Rate {
     // a mean rate they were 0.6% to 0.9% short and ran up to 2.4 s of the
     // rate past where the buffer would have been empty; the buffer came
     // within 0.03% of empty, and filled, on some tracks at each rate.
-    // Graded with PEAQ (GstPEAQ 0.6.1, black box) in stereo, they graded
-    // -0.848, -0.401 and -0.144, against -0.845, -0.398 and -0.141 at a
-    // mean rate; in mono, -0.512, -0.010 and 0.120, against -0.511, -0.010
-    // and 0.114.
+    // Graded with PEAQ (GstPEAQ 0.6.1, black box) in stereo, with one set
+    // of codebooks for every rate, they graded -0.848, -0.401 and -0.144,
+    // against -0.845, -0.398 and -0.141 at a mean rate; in mono, -0.512,
+    // -0.010 and 0.120, against -0.511, -0.010 and 0.114.
     Constant { bits_per_second: u32 },
 }
 
@@ -155,8 +160,8 @@ pub enum Rate {
 pub const MIN_BITS_PER_SAMPLE: f64 = 0.125;
 
 /// The most bits for each sample of each channel that [`Rate::Mean`] and
-/// [`Rate::Constant`] take: about what music takes at a noise offset of
-/// -29 dB, near the lowest the steering keeps, -30 dB.
+/// [`Rate::Constant`] take: a little more than music takes at the lowest
+/// noise offset the steering keeps, -30 dB.
 pub const MAX_BITS_PER_SAMPLE: f64 = 6.0;
 
 /// What to encode: the sample rate, the channels and the rate.

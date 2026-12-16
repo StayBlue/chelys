@@ -13,8 +13,8 @@
 use std::ops::Range;
 
 use super::bitpack::{BitPacker, ilog};
-use super::codebook::{Codebook, huffman_lengths};
-use super::frequencies;
+use super::books::used;
+use super::codebook::Codebook;
 use super::setup::BLOCKSIZES;
 
 /// `floor1_multiplier`: each Y value is three steps of the table of clause
@@ -72,6 +72,15 @@ const SUBCLASS_LIMITS: [u32; 4] = [0, 3, 15, RANGE as u32 - 1];
 /// own: chelys's choice, the envelope being smooth to within a Y step.
 const TOLERANCE: i32 = 1;
 
+/// For each of a floor's books, the master book and then those of
+/// subclasses 1 to 3, the number of entries that it codes.
+#[cfg(test)]
+pub fn entries() -> [usize; 4] {
+    let coded = |s: usize| (SUBCLASS_LIMITS[s] - SUBCLASS_LIMITS[s - 1]) as usize;
+    let classes = 1 << (SUBCLASS_BITS * CLASS_DIMENSIONS as u32);
+    [classes, coded(1), coded(2), coded(3)]
+}
+
 /// A floor's posts and books.
 ///
 /// The setup header has one floor for each block size, whose X values
@@ -104,19 +113,21 @@ pub struct Floor {
 impl Floor {
     /// The floor of a long block, whose books are numbered from
     /// `first_book` among the setup header's codebooks, in the order of
-    /// [`codebooks`](Self::codebooks).
-    pub fn long(first_book: u8) -> Self {
-        Self::new(first_book, BLOCKSIZES[1] / 2, LONG_PARTITIONS)
+    /// [`codebooks`](Self::codebooks), in which `lengths` gives their
+    /// codeword lengths (see [`books`](super::books)), a subclass's for the
+    /// values that it codes alone.
+    pub fn long(first_book: u8, lengths: &[impl AsRef<[u8]>]) -> Self {
+        Self::new(first_book, lengths, BLOCKSIZES[1] / 2, LONG_PARTITIONS)
     }
 
     /// The floor of a short block, as [`long`](Self::long).
-    pub fn short(first_book: u8) -> Self {
-        Self::new(first_book, BLOCKSIZES[0] / 2, SHORT_PARTITIONS)
+    pub fn short(first_book: u8, lengths: &[impl AsRef<[u8]>]) -> Self {
+        Self::new(first_book, lengths, BLOCKSIZES[0] / 2, SHORT_PARTITIONS)
     }
 
     /// The floor of a block of `lines` lines, a power of two, of
     /// `partitions` partitions.
-    fn new(first_book: u8, lines: usize, partitions: usize) -> Self {
+    fn new(first_book: u8, lengths: &[impl AsRef<[u8]>], lines: usize, partitions: usize) -> Self {
         let rangebits = lines.ilog2();
         let xs = list_order(&posts(rangebits, partitions * CLASS_DIMENSIONS), rangebits);
         let neighbors = (0..xs.len())
@@ -130,29 +141,15 @@ impl Floor {
             .collect();
         let mut sorted: Vec<usize> = (0..xs.len()).collect();
         sorted.sort_by_key(|&i| xs[i]);
-        // The codeword lengths of each book are those of a Huffman code for
-        // how often each of its entries was coded (see `frequencies`).
-        let master = Codebook::new(
-            1,
-            huffman_lengths(&frequencies::weights(&frequencies::FLOOR_CLASSES))
-                .into_iter()
-                .map(Some)
-                .collect(),
-        );
+        let [master, values @ ..] = lengths else {
+            panic!("a master book");
+        };
+        let master = Codebook::new(1, used(master.as_ref()));
         // Each subclass's book codes values above the limit of the one
         // before; its entries for the values below are unused.
-        let counts: [&[u32]; 3] = [
-            &frequencies::FLOOR_SUBCLASS_1,
-            &frequencies::FLOOR_SUBCLASS_2,
-            &frequencies::FLOOR_SUBCLASS_3,
-        ];
         let subclass_books = [1, 2, 3].map(|s| {
             let mut lengths = vec![None; SUBCLASS_LIMITS[s - 1] as usize + 1];
-            lengths.extend(
-                huffman_lengths(&frequencies::weights(counts[s - 1]))
-                    .into_iter()
-                    .map(Some),
-            );
+            lengths.extend(used(values[s - 1].as_ref()));
             Codebook::new(1, lengths)
         });
         Self {
@@ -659,29 +656,21 @@ pub const INVERSE_DB_TABLE: [f32; 256] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn each_subclass_has_a_frequency_for_each_value_it_codes() {
-        let counts: [&[u32]; 3] = [
-            &frequencies::FLOOR_SUBCLASS_1,
-            &frequencies::FLOOR_SUBCLASS_2,
-            &frequencies::FLOOR_SUBCLASS_3,
-        ];
-        for (s, counts) in counts.iter().enumerate() {
-            let range = SUBCLASS_LIMITS[s + 1] - SUBCLASS_LIMITS[s];
-            assert_eq!(counts.len(), range as usize, "subclass {}", s + 1);
-        }
-        assert_eq!(
-            frequencies::FLOOR_CLASSES.len(),
-            1 << (SUBCLASS_BITS * CLASS_DIMENSIONS as u32)
-        );
-    }
+    use crate::books;
 
     #[test]
     fn the_posts_are_unique_and_within_the_range() {
         for (floor, lines, partitions) in [
-            (Floor::long(0), 1024, LONG_PARTITIONS),
-            (Floor::short(0), 128, SHORT_PARTITIONS),
+            (
+                Floor::long(0, books::floor_lengths()),
+                1024,
+                LONG_PARTITIONS,
+            ),
+            (
+                Floor::short(0, books::floor_lengths()),
+                128,
+                SHORT_PARTITIONS,
+            ),
         ] {
             let xs = floor.xs();
             assert_eq!(xs.len(), 2 + partitions * CLASS_DIMENSIONS);
@@ -726,7 +715,7 @@ mod tests {
 
     #[test]
     fn values_code_their_targets_to_within_the_tolerance() {
-        let floor = Floor::long(0);
+        let floor = Floor::long(0, books::floor_lengths());
         let n = floor.xs().len();
         for seed in 0..50u32 {
             let targets: Vec<i32> = (0..n)
@@ -744,7 +733,7 @@ mod tests {
 
     #[test]
     fn values_wrap_back_through_step_1() {
-        let floor = Floor::long(0);
+        let floor = Floor::long(0, books::floor_lengths());
         for predicted in 0..RANGE {
             for target in 0..RANGE {
                 if target != predicted {
@@ -765,7 +754,10 @@ mod tests {
 
     #[test]
     fn values_within_raise_the_floor_under_loud_lines() {
-        for (floor, lines) in [(Floor::long(0), 1024), (Floor::short(0), 128)] {
+        for (floor, lines) in [
+            (Floor::long(0, books::floor_lengths()), 1024),
+            (Floor::short(0, books::floor_lengths()), 128),
+        ] {
             let targets = vec![0; floor.xs().len()];
             let mut spectrum = vec![1e-7; lines];
             for (k, line) in spectrum.iter_mut().enumerate().step_by(37) {
@@ -796,7 +788,10 @@ mod tests {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (state >> 8) % n
         };
-        for (floor, lines) in [(Floor::long(0), 1024), (Floor::short(0), 128)] {
+        for (floor, lines) in [
+            (Floor::long(0, books::floor_lengths()), 1024),
+            (Floor::short(0, books::floor_lengths()), 128),
+        ] {
             for round in 0..400 {
                 let targets: Vec<i32> = (0..floor.xs().len())
                     .map(|_| next(RANGE as u32) as i32)
@@ -823,7 +818,10 @@ mod tests {
     fn a_flat_floor_is_flat() {
         let y = 60;
         let level = INVERSE_DB_TABLE[(y * MULTIPLIER) as usize];
-        for (floor, lines) in [(Floor::long(0), 1024), (Floor::short(0), 128)] {
+        for (floor, lines) in [
+            (Floor::long(0, books::floor_lengths()), 1024),
+            (Floor::short(0, books::floor_lengths()), 128),
+        ] {
             let mut values = vec![0; floor.xs().len()];
             values[0] = y;
             values[1] = y;

@@ -487,7 +487,7 @@ const UNSTEADY_DB: f64 = 1.0;
 ///
 /// Lowered further, quiet passages take more bits, and are worth them
 /// where the rest of the music is coarsely coded: on the tuning set, at
-/// 44.1 kHz in stereo, with codebooks counted as in [`frequencies`] and the
+/// 44.1 kHz in stereo, with codebooks counted as in [`books`] and the
 /// encoder's dead zone, interpolated between noise offsets to the same
 /// mean bitrate, the streams graded -1.070 at 140 kbit/s lowered by 20 dB,
 /// -0.952 by 30, -0.866 by 40, -0.825 by 50 and -0.822 by 60, where no
@@ -500,7 +500,7 @@ const UNSTEADY_DB: f64 = 1.0;
 /// lower offsets, by more than the offset falls, quiet passages would be
 /// coded with more noise at a higher level of quality.
 ///
-/// [`frequencies`]: super::frequencies
+/// [`books`]: super::books
 const QUIET_LOWERED_DB: f64 = 50.0;
 
 /// The energy, in the FFT of `n` samples at full scale 1.0, of the line
@@ -1822,7 +1822,7 @@ mod tests {
 
     #[test]
     fn each_post_is_set_for_the_least_noise_about_it() {
-        let floor = Floor::long(0);
+        let floor = Floor::long(0, crate::books::floor_lengths());
         let noise: Vec<f64> = (0..LINES).map(|k| 1e-6 * (1.0 + k as f64)).collect();
         let targets = floor_targets(&noise, &floor);
         let mut sorted: Vec<u32> = floor.xs().to_vec();

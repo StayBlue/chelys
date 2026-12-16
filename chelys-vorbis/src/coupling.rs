@@ -856,7 +856,7 @@ mod tests {
 
     #[test]
     fn matched_floors_follow_the_ratio_of_alike_channels() {
-        let floor = Floor::long(0);
+        let floor = Floor::long(0, crate::books::floor_lengths());
         let posts = floor.xs().len();
         let left = lines_of_a_long_block();
         // 6 dB lower: nearest 4 Y values lower.
@@ -875,7 +875,7 @@ mod tests {
 
     #[test]
     fn unlike_channels_keep_their_floors() {
-        let floor = Floor::long(0);
+        let floor = Floor::long(0, crate::books::floor_lengths());
         let posts = floor.xs().len();
         let left = lines_of_a_long_block();
         let inverted: Vec<f64> = left.iter().map(|x| -x).collect();

@@ -38,6 +38,7 @@
 
 mod audio;
 mod bitpack;
+mod books;
 mod buffer;
 mod calibration;
 mod codebook;
@@ -46,13 +47,14 @@ mod coupling;
 mod encoder;
 mod energy;
 mod floor;
-mod frequencies;
 mod header;
 mod packet;
 mod psychoacoustic;
 mod rate;
 mod residue;
 mod setup;
+#[cfg(test)]
+mod training;
 mod window;
 
 pub use chelys_core::{NonFiniteSample, Sample, quality};

@@ -80,7 +80,7 @@ fn lines_below(hz: f64, n: usize, sample_rate: u32) -> usize {
 /// More lines are coded as 0, and the rest a little low, for fewer bits.
 /// Graded with PEAQ (GstPEAQ 0.6.1, black box) on the 51 tracks of the
 /// tuning set at 44.1 kHz in stereo, interpolated between noise offsets
-/// to the same mean bitrates, with codebooks counted as in [`frequencies`]
+/// to the same mean bitrates, with codebooks counted as in [`books`]
 /// and the threshold in quiet lowered by 30 dB, the streams graded -0.952
 /// at 140 kbit/s and -0.769 at 150, against -1.076 and -0.842 rounded to
 /// the nearest. With it lowered by 40 dB, a dead zone of 0.15 graded
@@ -96,11 +96,11 @@ fn lines_below(hz: f64, n: usize, sample_rate: u32) -> usize {
 /// with it, -0.284 with 0.05 and -0.282 with none at 159.2 kbit/s, where
 /// PEAQ's `ADBB` fell from 0.82 to 0.57.
 ///
-/// [`frequencies`]: super::frequencies
+/// [`books`]: super::books
 const DEAD_ZONE: f64 = 0.1;
 
 /// The noise offsets, in dB, at and above which bits are scarce, and at
-/// and below which they are plentiful (see [`scarcity`]): about 95 and 168
+/// and below which they are plentiful (see [`scarcity`]): about 92 and 162
 /// kbit/s in stereo at 44.1 kHz.
 const SCARCE_OFFSET_DB: f64 = -4.0;
 const PLENTIFUL_OFFSET_DB: f64 = -9.0;
@@ -116,12 +116,16 @@ const PLENTIFUL_OFFSET_DB: f64 = -9.0;
 /// they are plentiful the noise it adds costs more than the bits it saves
 /// buy (see [`DEAD_ZONE`], [`coupling::LEAST_ANGLE_ALLOWANCE`] and
 /// [`energy::BALANCED_SHARE_SCARCE`]). Each takes more bits as the offset
-/// falls, as the offset itself does, so that a lower offset never gives a
-/// shorter stream. Graded with PEAQ (GstPEAQ 0.6.1, black box) on the 51
-/// tracks of the tuning set at 44.1 kHz in stereo at 128.4 kbit/s, where
-/// the offset was then about -6.5 dB, the streams graded -0.479 with the
-/// dead zone and the narrowing tapered so, against -0.476 with neither
-/// tapered and -0.486 with both as where bits are plentiful.
+/// falls, as the offset itself does, so that with the same codebooks a
+/// lower offset never gives a shorter stream. A stream keeps its codebooks
+/// as its offset is steered; but a variable rate just below the range of
+/// offsets of a set of them may give a slightly shorter stream than one
+/// just within it (see [`books`](super::books)). Graded with PEAQ (GstPEAQ
+/// 0.6.1, black box) on the 51 tracks of the tuning set at 44.1 kHz in
+/// stereo at 128.4 kbit/s, where the offset was then about -6.5 dB, the
+/// streams graded -0.479 with the dead zone and the narrowing tapered so,
+/// against -0.476 with neither tapered and -0.486 with both as where bits
+/// are plentiful.
 fn scarcity(noise_offset_db: f64) -> f64 {
     ((noise_offset_db - PLENTIFUL_OFFSET_DB) / (SCARCE_OFFSET_DB - PLENTIFUL_OFFSET_DB))
         .clamp(0.0, 1.0)
@@ -291,7 +295,7 @@ impl Encoder {
                 (noise_offset_db, steering)
             }
         };
-        let setup = Setup::new(channels);
+        let setup = Setup::new(channels, noise_offset_db);
         let tables = Tables::new(sample_rate);
         let long_window =
             |previous_long, next_long| window(BLOCK, SHORT_BLOCK, true, previous_long, next_long);
@@ -908,6 +912,8 @@ struct Coded {
 impl Coded {
     /// The block's packet.
     fn packet(&self, setup: &Setup) -> Vec<u8> {
+        #[cfg(test)]
+        crate::training::sample(self.mode, &self.floors, &self.residues);
         self.write(setup, &self.floors, &self.residues)
     }
 

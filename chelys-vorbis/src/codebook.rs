@@ -25,6 +25,9 @@ pub struct Codebook {
     /// [`BitPacker`] writes a field's bits; and its length.
     codewords: Vec<Option<(u32, u8)>>,
     lattice: Option<Lattice>,
+    /// How often each entry was written, for `training`.
+    #[cfg(test)]
+    uses: std::cell::RefCell<Vec<u64>>,
 }
 
 /// A value mapping of lookup type 1, a lattice (clause 3.2.1): each of an
@@ -90,14 +93,14 @@ impl Codebook {
 
     /// A codebook as [`new`](Self::new) makes, whose entries are read as
     /// vectors of `dimensions` scalars of `lattice`: one entry for each
-    /// vector, all used.
+    /// vector, used or not.
     ///
     /// # Panics
     ///
     /// As [`new`](Self::new), and if `lengths` are not one for each vector,
     /// or a scalar or the delta cannot be written as clause 9.2.2 unpacks
     /// them.
-    pub fn with_lattice(dimensions: u16, lengths: Vec<u8>, lattice: Lattice) -> Self {
+    pub fn with_lattice(dimensions: u16, lengths: Vec<Option<u8>>, lattice: Lattice) -> Self {
         assert!(lattice.values >= 1 && lattice.delta >= 1, "{lattice:?}");
         assert_eq!(
             Some(lengths.len()),
@@ -107,11 +110,7 @@ impl Codebook {
         // Each is checked to be written exactly.
         float32_pack(f64::from(lattice.minimum));
         float32_pack(f64::from(lattice.delta));
-        Self::build(
-            dimensions,
-            lengths.into_iter().map(Some).collect(),
-            Some(lattice),
-        )
+        Self::build(dimensions, lengths, Some(lattice))
     }
 
     fn build(dimensions: u16, lengths: Vec<Option<u8>>, lattice: Option<Lattice>) -> Self {
@@ -142,6 +141,8 @@ impl Codebook {
         Self {
             dimensions,
             codewords,
+            #[cfg(test)]
+            uses: vec![0; lengths.len()].into(),
             lengths,
             lattice,
         }
@@ -157,6 +158,7 @@ impl Codebook {
 
     /// The entry whose vector's scalars are those of `indices` among the
     /// values of the codebook's lattice.
+    #[cfg(test)]
     pub fn entry_at(&self, indices: &[u32]) -> usize {
         let lattice = self.lattice.expect("a codebook with a value mapping");
         debug_assert_eq!(indices.len(), self.dimensions(), "a vector of the codebook");
@@ -164,6 +166,11 @@ impl Codebook {
         // The first scalar is the least significant digit (clause 3.2.1,
         // "Vector value decode: Lookup type 1").
         (indices.iter().rev()).fold(0, |entry, &i| entry * lattice.values as usize + i as usize)
+    }
+
+    /// The length in bits of `entry`'s codeword, or `None` if it is unused.
+    pub fn length(&self, entry: usize) -> Option<u8> {
+        self.lengths[entry]
     }
 
     /// The vector of `entry`, as a decoder unpacks it.
@@ -189,6 +196,16 @@ impl Codebook {
     pub fn write_entry(&self, out: &mut BitPacker, entry: usize) {
         let (codeword, length) = self.codewords[entry].expect("a used entry");
         out.write(codeword, u32::from(length));
+        #[cfg(test)]
+        {
+            self.uses.borrow_mut()[entry] += 1;
+        }
+    }
+
+    /// How often each entry was written.
+    #[cfg(test)]
+    pub fn uses(&self) -> Vec<u64> {
+        self.uses.borrow().clone()
     }
 
     /// The coding of the lengths that takes the fewest bits, of those that
@@ -415,6 +432,7 @@ pub fn lookup1_values(entries: usize, dimensions: usize) -> usize {
 /// # Panics
 ///
 /// If there are no weights, or one is not positive and finite.
+#[cfg(test)]
 pub fn huffman_lengths(weights: &[f64]) -> Vec<u8> {
     assert!(!weights.is_empty(), "a code of no entries");
     assert!(
@@ -439,6 +457,7 @@ pub fn huffman_lengths(weights: &[f64]) -> Vec<u8> {
 /// The depths of the leaves of the Huffman tree of `weights`, of at least
 /// two: the two lightest nodes joined, again and again, ties going to the
 /// node made first.
+#[cfg(test)]
 fn huffman_depths(weights: &[f64]) -> Vec<u32> {
     use std::cmp::{Ordering, Reverse};
     use std::collections::BinaryHeap;
@@ -644,7 +663,8 @@ mod tests {
             delta: 2,
             values: 5,
         };
-        let codebook = Codebook::with_lattice(2, huffman_lengths(&[1.0; 25]), lattice);
+        let lengths = huffman_lengths(&[1.0; 25]).into_iter().map(Some).collect();
+        let codebook = Codebook::with_lattice(2, lengths, lattice);
         let read = write_and_read(&codebook);
         assert_eq!(read.lookup_type, 1);
         let (minimum, delta, sequence_p, multiplicands) = read.lookup.unwrap();

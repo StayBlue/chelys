@@ -10,6 +10,9 @@
 //! each level's target, interpolated between offsets of -16.5 to 7.5 dB
 //! swept in steps of 1.5 dB, and rounded to 0.1 dB.
 //!
+//! The bitrates given with them are those of the tracks' Ogg streams, their
+//! total size over their total length.
+//!
 //! The offsets follow the encoder: they are to be calibrated again as it
 //! changes.
 
@@ -18,8 +21,8 @@ use chelys_core::__private::calibration::{self, CALIBRATION_LEVELS};
 /// Offsets in dB, for each of [`CALIBRATION_LEVELS`].
 type Offsets = [f64; CALIBRATION_LEVELS.len()];
 
-/// Two channels, coupled, calibrated at 44.1 kHz: from 59 kbit/s on
-/// average at level 0 to 102 at 50, 166 at 80 and 189 at 100, where the
+/// Two channels, coupled, calibrated at 44.1 kHz: from 55 kbit/s on
+/// average at level 0 to 99 at 50, 160 at 80 and 182 at 100, where the
 /// mean grades, interpolated between the offsets swept, were -2.989,
 /// -0.758, -0.122 and -0.001.
 ///
@@ -33,8 +36,8 @@ const STEREO: Offsets = [
 ];
 
 /// Channels coded each on its own, calibrated in two channels at 44.1 kHz
-/// coded so: from 71 kbit/s on average at level 0 to 117 at 50, 172 at 80
-/// and 197 at 100, where the mean grades, interpolated between the offsets
+/// coded so: from 67 kbit/s on average at level 0 to 115 at 50, 169 at 80
+/// and 193 at 100, where the mean grades, interpolated between the offsets
 /// swept, were -3.011, -0.740, -0.122 and -0.001.
 ///
 /// Swept, the mean grade was 0.096 at -16.5 dB, 0.130 at -15, 0.134 at

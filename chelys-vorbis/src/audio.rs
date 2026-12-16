@@ -76,7 +76,7 @@ mod tests {
         let silence = |mode: Mode, previous_long, next_long, channels| {
             let lines = BLOCKSIZES[usize::from(mode.blockflag())] / 2;
             packet(
-                &Setup::new(channels),
+                &Setup::new(channels, 0.0),
                 mode,
                 previous_long,
                 next_long,
@@ -99,12 +99,12 @@ mod tests {
     /// it with a used one (clause 4.3.3), and must be zeros where not.
     #[test]
     fn an_unused_channels_residue_is_coded_only_where_coupled() {
-        let short_floor = &Setup::new(1).floors[0];
+        let short_floor = &Setup::new(1, 0.0).floors[0];
         let floor = short_floor.values(&vec![60; short_floor.xs().len()]);
         let residue = [1; BLOCKSIZES[0] / 2];
         let packet = |channels| {
             std::panic::catch_unwind(|| {
-                let setup = Setup::new(channels);
+                let setup = Setup::new(channels, 0.0);
                 let mut floors = vec![None; channels];
                 floors[0] = Some(&floor[..]);
                 packet(

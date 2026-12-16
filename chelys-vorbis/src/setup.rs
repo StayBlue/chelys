@@ -13,6 +13,7 @@
 //! are of type 1.
 
 use super::bitpack::BitPacker;
+use super::books;
 use super::codebook::Codebook;
 use super::floor::Floor;
 use super::header::{self, HeaderType};
@@ -45,21 +46,21 @@ pub const BLOCKSIZES: [usize; 2] = [256, 2048];
 /// either size coupled, rather than having modes of each size coupled and
 /// not to choose from. The specification allows up to 64 modes; two is a
 /// choice for compatibility with ffmpeg's Vorbis parser, which times the
-/// packets of an Ogg stream, and which in ffmpeg n9.0.2 reports streams of
-/// more than two modes as not implemented, though its decoder decodes
-/// them.
+/// packets of an Ogg stream, and which in ffmpeg n9.1 reports streams of
+/// more than two modes as not implemented, though it times them and its
+/// decoder decodes them.
 ///
 /// What it costs: measured with modes of each size coupled and not, each
 /// block in whichever took fewer bytes, the tuning set's 51 tracks at 44.1
 /// kHz in stereo took 1.4% fewer bytes than coupled throughout, before the
-/// angles were narrowed (see `coupling`). Where the
+/// angles were narrowed (see `coupling`) and the residue had classes for
+/// partitions without angles (see [`residue`](super::residue)). Where the
 /// channels are unlike, coupling costs more: a channel whose floor is
 /// unused is decoded all the same where coupled (clause 4.3.3), and its
-/// angles, all 0, are coded interleaved with the other's magnitudes. On 23
-/// s of a track of the tuning set at a noise offset of 3 dB, with its right
-/// channel silent, the stream took 10% more bytes than before coupling,
-/// when each channel was coded on its own; with its channels taking turns,
-/// each silent in every other 1024 samples, 20% more.
+/// angles, all 0, are coded interleaved with the other's magnitudes. On 20
+/// s of each of 6 tracks with the right channel silent, the streams took
+/// 10 to 18% more bytes than the left alone, at noise offsets from -14 to
+/// 3 dB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Short = 0,
@@ -87,23 +88,33 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// The setup of a stream of `channels` channels. The residues'
-    /// codebooks come first, then the floors'.
-    pub fn new(channels: usize) -> Self {
+    /// The setup of a stream of `channels` channels coded at
+    /// `noise_offset_db`, or about it, whose books are fitted to it (see
+    /// [`books`]).
+    pub fn new(channels: usize, noise_offset_db: f64) -> Self {
+        Self::with_lengths(channels, books::lengths(channels, noise_offset_db))
+    }
+
+    /// The setup of a stream of `channels` channels, whose codebooks have
+    /// the codeword lengths `lengths`, in their order: the residues' come
+    /// first, then the floors'.
+    pub(crate) fn with_lengths(channels: usize, lengths: &[impl AsRef<[u8]>]) -> Self {
         let coupled = channels == 2;
         let kind = if coupled {
             ResidueKind::Coupled
         } else {
             ResidueKind::Uncoupled
         };
-        let residues = [false, true].map(|blockflag| Residue::new(blockflag, kind, 0));
-        let first_floor_book = residues[1].codebooks().len() as u8;
+        let first_floor_book = Residue::books(kind);
+        let (residue_lengths, floor_lengths) = lengths.split_at(first_floor_book);
+        let first_floor_book = first_floor_book as u8;
         Self {
             floors: [
-                Floor::short(first_floor_book),
-                Floor::long(first_floor_book),
+                Floor::short(first_floor_book, floor_lengths),
+                Floor::long(first_floor_book, floor_lengths),
             ],
-            residues,
+            residues: [false, true]
+                .map(|blockflag| Residue::new(blockflag, kind, 0, residue_lengths)),
             coupled,
         }
     }
@@ -123,6 +134,19 @@ impl Setup {
         let mut books = self.residues[1].codebooks();
         books.extend(self.floors[1].codebooks());
         books
+    }
+
+    /// How often each entry of each codebook was written, in their order.
+    #[cfg(test)]
+    pub fn uses(&self) -> Vec<Vec<u64>> {
+        let uses = |blockflag: usize| {
+            let mut books = self.residues[blockflag].codebooks();
+            books.extend(self.floors[blockflag].codebooks());
+            books.into_iter().map(|book| book.uses())
+        };
+        (uses(0).zip(uses(1)))
+            .map(|(short, long)| short.iter().zip(long).map(|(s, l)| s + l).collect())
+            .collect()
     }
 
     /// The setup header.
@@ -204,12 +228,12 @@ mod tests {
     #[test]
     fn the_setup_header_begins_with_its_codebooks() {
         for channels in 1..=8 {
-            let setup = Setup::new(channels);
+            let setup = Setup::new(channels, 0.0);
             assert_eq!(setup.coupled, channels == 2);
             let types = setup.residues.each_ref().map(Residue::residue_type);
             assert_eq!(types, if channels == 2 { [2, 2] } else { [1, 1] });
         }
-        let setup = Setup::new(2);
+        let setup = Setup::new(2, 0.0);
         let header = setup.header();
         assert_eq!(&header[..7], b"\x05vorbis");
         assert_eq!(usize::from(header[7]) + 1, setup.codebooks().len());
