@@ -89,9 +89,10 @@ impl Encoder {
     // on average; the square root gained nothing (-0.003, -0.018), the
     // louder signal costing the core what it gained them.
     pub fn push(&mut self, left: &[f64; 64], right: &[f64; 64]) -> [Complex; 64] {
-        let mut x = [[Complex::default(); 64]; 2];
-        self.analyses[0].analyze(left, 64, &mut x[0]);
-        self.analyses[1].analyze(right, 64, &mut x[1]);
+        let x = [
+            self.analyses[0].analyze(left),
+            self.analyses[1].analyze(right),
+        ];
         let a = (-1.0 / DOWNMIX_SMOOTHING).exp();
         let m = std::array::from_fn(|k| {
             let m = Complex {

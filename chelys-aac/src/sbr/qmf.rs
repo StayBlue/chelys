@@ -8,7 +8,10 @@
 //! input at half the sampling frequency from the analysis bank's lower
 //! subbands.
 
+use std::f64::consts::PI;
 use std::sync::LazyLock;
+
+use chelys_core::__private::mdct::Mdct;
 
 use super::tables::QMF_WINDOW;
 
@@ -32,26 +35,60 @@ impl Complex {
     }
 }
 
-/// The subbands, or output samples, whose sums the banks take together, each
-/// in the order of its own terms, so that the sums vectorize.
-const TOGETHER: usize = 8;
+/// The sums over a bank's modulation, of `N` values `x_n`, for `0 <= k < M`
+/// with `M = N/2`, through the MDCT of `N` samples:
+///
+/// `C_k = sum_{n=0}^{N-1} x_n cos(pi / M (n + 1/2)(k + 1/2))`, and
+/// `S_k = sum_{n=0}^{N-1} x_n sin(pi / M (n + 1/2)(k + 1/2))`.
+///
+/// [`Mdct`] gives twice the sum of `z_m cos(pi / M (m + M/2 + 1/2)(k +
+/// 1/2))`, the cosine of `C_k` for `n = m + M/2`. Over `N` values of `n` the
+/// argument grows by `2 pi (k + 1/2)`, which negates the cosine: so `z_m` is
+/// `x_{m + M/2}`, and `-x_{m + M/2 - N}` in the last quarter.
+///
+/// With `M - 1 - n` for `n`, the sine's argument is `pi (k + 1/2)` less what
+/// it was, and the sine `(-1)^k` times the cosine: `S_k` is `(-1)^k` times
+/// the sum with `x_{M - 1 - n}`, negated where `n` is `M` or more, as
+/// `x_{M - 1 - n + N}`.
+struct Modulation<const N: usize>(Mdct);
 
-/// `exp(i * pi * (k + 0.5) * (2 * n + 1) / 128)` of the subbands `k` of
-/// each group of [`TOGETHER`], by the group and `n`, the real part of each
-/// before its imaginary part.
-static ANALYSIS_MODULATION: LazyLock<Vec<[[f64; 2 * TOGETHER]; 128]>> = LazyLock::new(|| {
-    (0..64 / TOGETHER)
-        .map(|group| {
-            std::array::from_fn(|n| {
-                std::array::from_fn(|i| {
-                    let (k, n) = ((group * TOGETHER + i / 2) as f64, n as f64);
-                    let phase = std::f64::consts::PI * (k + 0.5) * (2.0 * n + 1.0) / 128.0;
-                    if i % 2 == 0 { phase.cos() } else { phase.sin() }
-                })
-            })
-        })
-        .collect()
-});
+impl<const N: usize> Modulation<N> {
+    fn new() -> Self {
+        Self(Mdct::new(N))
+    }
+
+    /// `C_k`, into `sums`.
+    fn cosines(&self, x: &[f64; N], sums: &mut [f64]) {
+        let (first, rest) = x.split_at(N / 4);
+        let mut z = [0.0; N];
+        // Halved, for the MDCT's factor of 2.
+        for (z, x) in z.iter_mut().zip(rest) {
+            *z = 0.5 * x;
+        }
+        for (z, x) in z[rest.len()..].iter_mut().zip(first) {
+            *z = -0.5 * x;
+        }
+        self.0.transform(&z, sums);
+    }
+
+    /// `S_k`, into `sums`.
+    fn sines(&self, x: &[f64; N], sums: &mut [f64]) {
+        let (first, rest) = x.split_at(N / 4);
+        let mut z = [0.0; N];
+        for (z, x) in z.iter_mut().zip(first.iter().rev()) {
+            *z = 0.5 * x;
+        }
+        for (z, x) in z[first.len()..].iter_mut().zip(rest.iter().rev()) {
+            *z = -0.5 * x;
+        }
+        self.0.transform(&z, sums);
+        for sum in sums.iter_mut().skip(1).step_by(2) {
+            *sum = -*sum;
+        }
+    }
+}
+
+static ANALYSIS_MODULATION: LazyLock<Modulation<128>> = LazyLock::new(Modulation::new);
 
 /// The 64-band complex analysis bank of 4.B.18.2: each 64 input samples
 /// give one subband sample of each of the 64 subbands.
@@ -75,9 +112,8 @@ impl Analysis {
     }
 
     /// Takes the next 64 samples, oldest first, and gives the subband
-    /// sample, `X[k][l]` for this `l` (Figure 4.B.16), of each of the lowest
-    /// `subbands` subbands at least. The others `out` may keep.
-    pub fn analyze(&mut self, samples: &[f64; 64], subbands: usize, out: &mut [Complex; 64]) {
+    /// sample, `X[k][l]` for this `l` (Figure 4.B.16), of each subband.
+    pub fn analyze(&mut self, samples: &[f64; 64]) -> [Complex; 64] {
         // Shift by 64, the oldest discarded, and store the new samples in
         // positions 63 down to 0, the newest in position 0.
         self.x.copy_within(0..576, 64);
@@ -90,45 +126,30 @@ impl Analysis {
                 .map(|j| self.x[n + 128 * j] * QMF_WINDOW[n + 128 * j])
                 .sum();
         }
-        let groups = (out.chunks_exact_mut(TOGETHER).zip(&*ANALYSIS_MODULATION))
-            .take(subbands.div_ceil(TOGETHER));
-        for (out, rows) in groups {
-            let mut sums = [0.0; 2 * TOGETHER];
-            for (&u, row) in u.iter().zip(rows) {
-                for (sum, m) in sums.iter_mut().zip(row) {
-                    *sum += u * m;
-                }
-            }
-            for (i, out) in out.iter_mut().enumerate() {
-                *out = Complex {
-                    re: sums[2 * i],
-                    im: sums[2 * i + 1],
-                };
-            }
-        }
+        // The sum of `u_n exp(i pi / 64 (n + 1/2)(k + 1/2))`.
+        let (mut re, mut im) = ([0.0; 64], [0.0; 64]);
+        ANALYSIS_MODULATION.cosines(&u, &mut re);
+        ANALYSIS_MODULATION.sines(&u, &mut im);
+        std::array::from_fn(|k| Complex {
+            re: re[k],
+            im: im[k],
+        })
     }
 }
 
-/// `exp(i * pi / 64 * (k + 0.5) * (2 * n - 128.5)) / 64` of the samples `n`
-/// of each group of [`TOGETHER`], by the group and the subband `k`: the real
-/// parts and the imaginary.
-#[allow(clippy::type_complexity)]
-static SYNTHESIS_MODULATION: LazyLock<Vec<[([f64; TOGETHER], [f64; TOGETHER]); 32]>> =
-    LazyLock::new(|| {
-        let phase = |k: usize, n: usize| {
-            std::f64::consts::PI / 64.0 * (k as f64 + 0.5) * (2.0 * n as f64 - 128.5)
-        };
-        (0..64 / TOGETHER)
-            .map(|group| {
-                std::array::from_fn(|k| {
-                    let part = |of: fn(f64) -> f64| {
-                        std::array::from_fn(|i| of(phase(k, group * TOGETHER + i)) / 64.0)
-                    };
-                    (part(f64::cos), part(f64::sin))
-                })
-            })
-            .collect()
-    });
+/// The modulation of [`DownsampledSynthesis`], and the factors `exp(-i * pi
+/// / 64 * (k + 0.5) * 129.5) / 64` that shift it in time, and scale it, from
+/// `exp(i * pi / 32 * (k + 0.5) * (n + 0.5))`.
+static SYNTHESIS_MODULATION: LazyLock<(Modulation<64>, [Complex; 32])> = LazyLock::new(|| {
+    let shift = |k| {
+        let (im, re) = (-PI / 64.0 * (k as f64 + 0.5) * 129.5).sin_cos();
+        Complex {
+            re: re / 64.0,
+            im: im / 64.0,
+        }
+    };
+    (Modulation::new(), std::array::from_fn(shift))
+});
 
 /// A 32-band synthesis bank after the downsampled synthesis bank of
 /// 4.6.18.4.3: each subband sample of 32 subbands gives 32 output samples.
@@ -173,16 +194,21 @@ impl DownsampledSynthesis {
     /// first (Figure 4.44).
     pub fn synthesize(&mut self, subbands: &[Complex], out: &mut [f64; 32]) {
         self.v.copy_within(0..576, 64);
-        let v = self.v[..64].chunks_exact_mut(TOGETHER);
-        for (v, rows) in v.zip(&*SYNTHESIS_MODULATION) {
-            let mut sums = [0.0; TOGETHER];
-            for (x, (re, im)) in subbands.iter().zip(rows) {
-                for (sum, (re, im)) in sums.iter_mut().zip(re.iter().zip(im)) {
-                    // Real(X * m)
-                    *sum += x.re * re - x.im * im;
-                }
-            }
-            v.copy_from_slice(&sums);
+        let (modulation, shifts) = &*SYNTHESIS_MODULATION;
+        let (mut re, mut im) = ([0.0; 64], [0.0; 64]);
+        for (k, (x, shift)) in subbands.iter().zip(shifts).enumerate() {
+            re[k] = x.re * shift.re - x.im * shift.im;
+            im[k] = x.re * shift.im + x.im * shift.re;
+        }
+        // The real part of the sum of `(re_k + i im_k) exp(i pi / 32 (k +
+        // 1/2)(n + 1/2))` for `n < 32`. With `63 - n` for `n` the cosines
+        // are negated, and the sines the same.
+        let (mut cosines, mut sines) = ([0.0; 32], [0.0; 32]);
+        modulation.cosines(&re, &mut cosines);
+        modulation.sines(&im, &mut sines);
+        for n in 0..32 {
+            self.v[n] = cosines[n] - sines[n];
+            self.v[63 - n] = -cosines[n] - sines[n];
         }
         let mut w = [0.0; 320];
         for n in 0..5 {
@@ -199,7 +225,7 @@ impl DownsampledSynthesis {
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::{PI, TAU};
+    use std::f64::consts::TAU;
 
     use super::*;
 
@@ -210,14 +236,88 @@ mod tests {
         let mut synthesis = DownsampledSynthesis::new();
         let (mut out, mut subbands) = (Vec::new(), Vec::new());
         for block in input.chunks_exact(64) {
-            let mut x = [Complex::default(); 64];
-            analysis.analyze(block.try_into().unwrap(), 64, &mut x);
+            let x = analysis.analyze(block.try_into().unwrap());
             let mut half = [0.0; 32];
             synthesis.synthesize(&x[..32], &mut half);
             out.extend_from_slice(&half);
             subbands.push(x);
         }
         (out, subbands)
+    }
+
+    /// Uniform noise from -1 to 1, of a fixed generator.
+    fn noise(len: usize) -> Vec<f64> {
+        let mut state = 1u64;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                (state >> 32) as f64 / 2f64.powi(31) - 1.0
+            })
+            .collect()
+    }
+
+    /// The analysis bank gives the sums of Figure 4.B.16, to within
+    /// rounding: of noise at full scale, the largest error measured is
+    /// 1.1e-14.
+    #[test]
+    fn the_analysis_matches_its_direct_sums() {
+        let input = noise(64 * 200);
+        let mut analysis = Analysis::new();
+        let mut x = [0.0; 640];
+        let mut largest = 0.0f64;
+        for block in input.chunks_exact(64) {
+            x.copy_within(0..576, 64);
+            for (n, &s) in block.iter().enumerate() {
+                x[63 - n] = s;
+            }
+            for (k, fast) in (analysis.analyze(block.try_into().unwrap()).iter()).enumerate() {
+                let (mut re, mut im) = (0.0, 0.0);
+                for n in 0..128 {
+                    let u: f64 = (0..5)
+                        .map(|j| x[n + 128 * j] * QMF_WINDOW[n + 128 * j])
+                        .sum();
+                    let phase = PI / 256.0 * ((2 * k + 1) * (2 * n + 1) % 512) as f64;
+                    re += u * phase.cos();
+                    im += u * phase.sin();
+                }
+                largest = largest.max((fast.re - re).abs()).max((fast.im - im).abs());
+            }
+        }
+        assert!(largest < 3e-14, "{largest:e}");
+    }
+
+    /// The synthesis bank, given any number of subbands, gives the sums of
+    /// Figure 4.44 with its own modulation, to within rounding: of
+    /// parts from -1 to 1, the largest error measured is 1.4e-15.
+    #[test]
+    fn the_synthesis_matches_its_direct_sums() {
+        let mut largest = 0.0f64;
+        for subbands in [1, 13, 32] {
+            let mut synthesis = DownsampledSynthesis::new();
+            let mut v = [0.0; 640];
+            for block in noise(2 * subbands * 200).chunks_exact(2 * subbands) {
+                let x: Vec<Complex> = (block.chunks_exact(2))
+                    .map(|x| Complex { re: x[0], im: x[1] })
+                    .collect();
+                let mut out = [0.0; 32];
+                synthesis.synthesize(&x, &mut out);
+                v.copy_within(0..576, 64);
+                for (n, v) in v[..64].iter_mut().enumerate() {
+                    *v = (x.iter().enumerate())
+                        .map(|(k, x)| {
+                            // For 2 n - 128.5, 256 more: a whole number of turns.
+                            let turns = (2 * k + 1) * (4 * n + 255) % 512;
+                            let phase = PI / 256.0 * turns as f64;
+                            (x.re * phase.cos() - x.im * phase.sin()) / 64.0
+                        })
+                        .sum();
+                }
+                for (fast, v) in synthesis.v.iter().zip(&v) {
+                    largest = largest.max((fast - v).abs());
+                }
+            }
+        }
+        assert!(largest < 4e-15, "{largest:e}");
     }
 
     /// An impulse comes out as a half-band impulse, symmetric about its

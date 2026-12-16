@@ -652,7 +652,7 @@ impl SbrStreamEncoder {
                     }
                     None => {
                         for element in &mut self.elements {
-                            element.push_silence(&self.bands);
+                            element.push_silence();
                         }
                     }
                 }

@@ -126,9 +126,7 @@ mod tests {
                     let t = (64 * l + i) as f64;
                     (std::f64::consts::TAU * cycles * t / 128.0).cos()
                 });
-                let mut x = [Complex::default(); 64];
-                analysis.analyze(&block, 64, &mut x);
-                x
+                analysis.analyze(&block)
             })
             .collect();
         let hybrid = Hybrid::new();

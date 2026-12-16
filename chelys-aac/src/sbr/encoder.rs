@@ -142,17 +142,11 @@ impl ElementEncoder {
     /// sampling frequency that its lower subbands, up to the SBR range's
     /// `kx`, give; all of them for a low frequency enhancement channel.
     pub fn push(&mut self, input: &[&[f64]], bands: &BandTables, core: &mut [Vec<f64>]) {
-        let subbands = if self.kind == ElementKind::Lfe {
-            32
-        } else {
-            bands.analyzed()
-        };
         let x: Vec<[Complex; 64]> = (self.channels.iter_mut().zip(input))
-            .map(|(channel, input)| {
-                let mut x = [Complex::default(); 64];
-                let block: &[f64; 64] = (*input).try_into().expect("64 samples");
-                channel.analysis.analyze(block, subbands, &mut x);
-                x
+            .map(|(channel, &input)| {
+                channel
+                    .analysis
+                    .analyze(input.try_into().expect("64 samples"))
             })
             .collect();
         self.push_subbands(&x, bands, core);
@@ -185,13 +179,9 @@ impl ElementEncoder {
 
     /// Analyzes the next [`SUBBAND_SAMPLES`] of silence of each channel,
     /// for the frames to come only.
-    pub fn push_silence(&mut self, bands: &BandTables) {
+    pub fn push_silence(&mut self) {
         let x: Vec<[Complex; 64]> = (self.channels.iter_mut())
-            .map(|channel| {
-                let mut x = [Complex::default(); 64];
-                (channel.analysis).analyze(&[0.0; 64], bands.analyzed(), &mut x);
-                x
-            })
+            .map(|channel| channel.analysis.analyze(&[0.0; 64]))
             .collect();
         self.push_subbands_only(&x);
     }
@@ -1187,7 +1177,7 @@ mod tests {
             assert!(big.is_valid() && big.bits() > MAX_PS_BITS);
             let mut encoder = ElementEncoder::new(ElementKind::Single);
             while !encoder.ready(0) {
-                encoder.push_silence(&bands);
+                encoder.push_silence();
             }
             let (_, sent) =
                 (encoder.frame(0, &header, &bands, send, SbrFill::MAX_BITS, Some(&big))).unwrap();

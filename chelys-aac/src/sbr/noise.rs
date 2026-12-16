@@ -636,11 +636,7 @@ mod tests {
         let mut analysis = Analysis::new();
         input
             .chunks_exact(64)
-            .map(|block| {
-                let mut x = [Complex::default(); 64];
-                analysis.analyze(block.try_into().unwrap(), 64, &mut x);
-                x
-            })
+            .map(|block| analysis.analyze(block.try_into().unwrap()))
             .collect()
     }
 
