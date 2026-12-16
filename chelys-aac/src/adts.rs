@@ -56,7 +56,8 @@ pub struct Header {
     /// `protection_absent` 0.
     pub protected: bool,
     /// Whether the stream is MPEG-4 AAC rather than MPEG-2 AAC: whether it
-    /// uses a tool MPEG-4 adds, perceptual noise substitution.
+    /// uses perceptual noise substitution, a tool MPEG-4 adds, or is of the
+    /// profiles with SBR, which MPEG-4 defines.
     pub mpeg4: bool,
 }
 
@@ -102,6 +103,12 @@ impl Header {
         // decoding with ffmpeg and FAAD2 (black box): both decode such
         // streams, their bands of noise included, without complaint; the
         // conformance test is `ffmpeg_and_faad_decode_noise_at_its_energy`.
+        //
+        // It is followed for every stream with SBR too, whether or not its
+        // core uses that tool: the HE AAC and HE AAC v2 profiles are
+        // MPEG-4's (ISO/IEC 14496-3, clause 1.5.2.1), though ISO/IEC
+        // 13818-7 lets the fill elements of MPEG-2 AAC carry SBR (clause
+        // 8.8.4).
         w.write(u32::from(!self.mpeg4), 1);
         w.write(0b00, 2); // layer: "Set to '00'"
         w.write_bool(!self.protected); // protection_absent

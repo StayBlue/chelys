@@ -189,7 +189,8 @@ pub struct StreamConfig {
     /// Whether channels are coded by perceptual noise substitution, at
     /// rates of up to [`NOISE_BITS_PER_SAMPLE`], which makes the stream
     /// MPEG-4 AAC (see [`noise_substitution::noise_like`]); at rates of up
-    /// to [`SBR_NOISE_BITS_PER_SAMPLE`] where it is the AAC core of SBR.
+    /// to [`SBR_NOISE_BITS_PER_SAMPLE`] where it is the AAC core of SBR,
+    /// which is MPEG-4's either way.
     pub noise_substitution: bool,
     /// Whether the stream is the AAC core of SBR, which an
     /// [`SbrStreamEncoder`](crate::sbr::stream::SbrStreamEncoder) sets.
@@ -204,7 +205,7 @@ impl StreamConfig {
             channel_configuration: self.channel_configuration,
             flags: self.flags,
             protected: self.crc_protected,
-            mpeg4: self.noise_border().is_some(),
+            mpeg4: self.sbr_core || self.codes_noise(),
         })
     }
 

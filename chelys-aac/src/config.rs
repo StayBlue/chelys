@@ -352,7 +352,9 @@ impl Config {
     /// Perceptual noise substitution is a tool of MPEG-4 AAC, which MPEG-2
     /// AAC does not have: where it is used, each ADTS header says that the
     /// stream is MPEG-4 (`ID` 0), and a decoder of MPEG-2 AAC alone may not
-    /// decode it. Raw frames are described by the
+    /// decode it. The headers of [`Profile::He`] and [`Profile::HeV2`],
+    /// which are MPEG-4's, say so whether it is used or not. Raw frames are
+    /// described by the
     /// [`Encoder::audio_specific_config`](super::Encoder::audio_specific_config),
     /// which is MPEG-4's either way.
     pub fn noise_substitution(mut self, on: bool) -> Self {
@@ -825,9 +827,9 @@ mod tests {
     }
 
     /// The `ID` bit of each ADTS frame of a stereo stream at 44.1 kHz at
-    /// `kbps`, with perceptual noise substitution if `noise`: 1 for MPEG-2
-    /// AAC, 0 for MPEG-4.
-    fn ids(kbps: u32, noise: bool) -> Vec<u8> {
+    /// `kbps` in `profile`, with perceptual noise substitution if `noise`: 1
+    /// for MPEG-2 AAC, 0 for MPEG-4.
+    fn ids(profile: Profile, kbps: u32, noise: bool) -> Vec<u8> {
         let config = Config::new(
             44_100,
             2,
@@ -835,6 +837,7 @@ mod tests {
                 bits_per_second: kbps * 1000,
             },
         )
+        .profile(profile)
         .noise_substitution(noise);
         let mut encoder = Encoder::new(config).unwrap();
         let mut frames = Vec::new();
@@ -849,11 +852,21 @@ mod tests {
 
     #[test]
     fn noise_substitution_makes_the_stream_mpeg_4_where_it_is_used() {
-        assert!(ids(96, false).iter().all(|&id| id == 1));
-        assert!(ids(96, true).iter().all(|&id| id == 0));
+        assert!(ids(Profile::Lc, 96, false).iter().all(|&id| id == 1));
+        assert!(ids(Profile::Lc, 96, true).iter().all(|&id| id == 0));
         // 1.3 bits a sample, 114.66 kbit/s, and no more.
-        assert!(ids(114, true).iter().all(|&id| id == 0));
-        assert!(ids(115, true).iter().all(|&id| id == 1));
+        assert!(ids(Profile::Lc, 114, true).iter().all(|&id| id == 0));
+        assert!(ids(Profile::Lc, 115, true).iter().all(|&id| id == 1));
+    }
+
+    #[test]
+    fn he_aac_is_mpeg_4_whatever_its_core_uses() {
+        for profile in [Profile::He, Profile::HeV2] {
+            for (kbps, noise) in [(32, true), (32, false), (64, true)] {
+                let ids = ids(profile, kbps, noise);
+                assert!(!ids.is_empty() && ids.iter().all(|&id| id == 0));
+            }
+        }
     }
 
     #[test]
