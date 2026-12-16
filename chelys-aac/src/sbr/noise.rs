@@ -387,6 +387,14 @@ fn tones(
 // so the decoder generates nothing there, and a tone of the original is
 // missing; measured, it hid such tones, which were then not sent as
 // sinusoids.
+//
+// The limit lies above that leakage, as the decoder's patch is empty wherever
+// the core leaves the low band uncoded, which is not known here: of a tone
+// at a band's edge of 0.0005 of full scale, over noise 52 to 70 dB below it
+// in the low band, 10 to 30 dB were lost without its sinusoid. Over noise so
+// far below a tone of 0.05, which the core does code, the patch raised to the
+// tone's level gives noise about it in the sinusoid's place, at a level
+// within 1 dB either way: neither is the tone in its place.
 const FAINT_GENERATED: f64 = 1e-6;
 
 /// [`FAINT_GENERATED`] for a band that the frame before sent a sinusoid in,
@@ -437,8 +445,10 @@ pub const HELD_TONE: (f64, f64) = (4.0, 2.0);
 ///
 /// The decoder adds the sinusoid in the band's middle, wherever the tone
 /// lies, so that a tone further than [`MIDDLE_REACH`] from it is left to the
-/// patch; but where the patch is empty, the tone would be lost, and is sent,
-/// up to 1.2 kHz from its place in the widest bands at 44.1 kHz.
+/// patch, which gives noise at its level; but where the patch is as good as
+/// empty (see [`FAINT_GENERATED`]), the tone is sent, up to 1.2 kHz from its
+/// place in the widest bands at 44.1 kHz: over a low band that the core
+/// leaves silent, it would be lost.
 pub fn missing_tones(
     channel: &ChannelAnalysis,
     modes: &[u8],
