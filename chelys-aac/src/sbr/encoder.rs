@@ -492,9 +492,10 @@ impl Plan {
 // resolution, two where it changed more than twofold between the halves of
 // the frame, or four of low resolution where more than eightfold between
 // quarters. On 15 of its tracks, grids by the change in each noise band
-// graded the higher the lower their limits, and none as high as this; four
-// envelopes of high resolution lost 0.005 and 0.05 to it at 64 and 48 kbit/s,
-// and steps of 3.0 dB 0.04 and 0.05. Grids of variable borders, an envelope
+// graded the higher the lower their limits, and none as high as this; two
+// envelopes lost 0.15 to 0.30 to it in stereo at 32 to 64 kbit/s, four of high
+// resolution 0.14 and 0.06 at 32 and 48 and up to 0.01 at 64, and steps of
+// 3.0 dB 0.04 and 0.05 at 64 and 48. Grids of variable borders, an envelope
 // starting at a transient as `lA`, had graded no higher than the grid of one
 // to four envelopes.
 const GRID: Grid = Grid::FixFix {

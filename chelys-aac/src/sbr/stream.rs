@@ -148,16 +148,17 @@ struct Span {
 // from other subbands (PEAQ's harmonic structure of the error, EHS, tracks
 // them), and no rule found in the patches foretells which grades best: the
 // tables were graded one by one. At 48 kHz, where every crossover of 6.4 to
-// 11.6 kHz ends at 18.4 kHz, stereo at 48 kbit/s graded -2.670 at 7.5 kHz,
-// -2.470 at 6.75 kHz and -2.399 at 6.4 kHz, mono at 32 alike; the middle
+// 11.6 kHz ends at 18.4 kHz, stereo at 48 kbit/s graded 0.11 lower at 7.5
+// kHz and 0.04 lower at 6.75 kHz than at 6.4 kHz, on 15 tracks; the middle
 // row's crossover of 6.5 kHz lies nearest 6.4 kHz's tables at 48 kHz and
 // still nearest 7.2 kHz's at 44.1 kHz, where those that end at 18.9 kHz
 // start at 7.2 kHz.
 //
 // The last row's lies nearest 7.2 kHz's too, and 6.75 kHz's at 48 kHz: on 15
-// tracks, stereo at 56 kbit/s, at four envelopes a frame, graded 0.05 and
-// 0.06 higher there than at 9.65 and 8.25 kHz. 6.4 kHz graded 0.04 higher
-// still at 48 kHz, but ended the treble of 13 of them up to 0.16 kHz lower.
+// tracks, stereo at 56 kbit/s graded 0.07 higher there than at 7.9 kHz, and
+// at 48 kHz 0.05 higher than at 7.5 and 8.25 kHz. 6.4 kHz graded 0.02 higher
+// still at 48 kHz, on 51 tracks, but ended the treble of 47 of them lower, by
+// 0.02 kHz on average.
 //
 // Ends above 18.9 kHz graded higher still, by PEAQ's measures of bandwidth
 // alone: stereo at 64 kbit/s graded -1.755, -1.438 and -1.293 at 11.0 to

@@ -125,10 +125,10 @@ pub const NOISE_BITS_PER_SAMPLE: f64 = 1.3;
 /// Spec gap: as for [`NOISE_BITS_PER_SAMPLE`]. The core codes at most half
 /// its band's lines, the more finely the more bits it has, and SBR patches
 /// the treble from them. Graded with SBR (PEAQ, black box, 15 tracks of the
-/// tuning set at 44.1 kHz), perceptual noise substitution gained 0.09 in
-/// mono at 32 kbit/s, 1.45 bits a sample, and 0.02 in stereo at 56, 1.69.
-/// In stereo at 64 kbit/s, it lost 0.11, at 1.93 bits a sample, and 0.09 at
-/// 48 kHz, at 1.78, at the crossovers that graded best without it.
+/// tuning set at 44.1 kHz), perceptual noise substitution gained 0.12 in
+/// mono at 32 kbit/s, 1.45 bits a sample, and 0.04 in stereo at 56, 1.69.
+/// In stereo at 64 kbit/s, 1.93 bits a sample, it graded alike, and at 48
+/// kHz, at 1.78, it lost 0.03.
 pub const SBR_NOISE_BITS_PER_SAMPLE: f64 = 1.75;
 
 /// The lower border frequency, in Hz, above which perceptual noise
@@ -139,12 +139,13 @@ pub const SBR_NOISE_BITS_PER_SAMPLE: f64 = 1.75;
 /// [`noise_substitution::BORDER_HZ`]) and no rule by rate. The fewer bits a
 /// line has, the further down its quantized lines are worse than noise.
 /// Graded as for that limit, on 15 tracks, against 4 kHz at every rate: in
-/// stereo at 24 and 32 kbit/s, borders of 2.2 and 2.9 kHz gained 0.078 and
-/// 0.047; in mono at 16, 24 and 32, 2.2, 3.3 and 4.4 kHz gained 0.138,
-/// 0.009 and 0.018; with parametric stereo alike 0.107, 0.016 and 0.006;
-/// and stereo at 48, 4.4 kHz, lost 0.005. Borders of 2 kHz at 1.09 bits a
-/// sample lost up to 0.086, and of 3.3 kHz a bit gained less at the lowest
-/// rates. The least lies just below the lowest border graded.
+/// stereo at 24 and 32 kbit/s, borders of 2.2 and 2.9 kHz gained 0.088 and
+/// 0.051; in mono at 16, 24 and 32, 2.2, 3.3 and 4.4 kHz gained 0.153,
+/// 0.014 and 0.011; with parametric stereo alike 0.117, 0.018 and 0.003;
+/// and stereo at 48, 4.4 kHz, lost 0.005. In mono, a border of 2 kHz at 1.09
+/// bits a sample lost 0.092, and 2.6 kHz a bit up to 0.026, and of 3.4 kHz a
+/// bit gained less at the lowest rates. The least lies just below the lowest
+/// border graded.
 pub const SBR_NOISE_BORDER_HZ_PER_BIT: f64 = 3000.0;
 pub const SBR_NOISE_LEAST_BORDER_HZ: f64 = 2000.0;
 
