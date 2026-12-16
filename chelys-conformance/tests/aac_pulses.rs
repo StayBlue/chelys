@@ -241,7 +241,7 @@ fn restores_clipped_lines_as_sent_unclipped(decode: fn(&[u8]) -> Decoded, factor
 }
 
 /// Streams the encoder codes with spectrum clipping decode without
-/// complaint, with pulses in some frames, and with their input as near as
+/// complaint, with pulses in some of them, and with their input as near as
 /// coded without it.
 #[test]
 fn ffmpeg_decodes_streams_coded_with_spectrum_clipping() {
@@ -255,7 +255,8 @@ fn ffmpeg_decodes_streams_coded_with_spectrum_clipping() {
         })
         .collect();
     let right: Vec<f64> = left.iter().map(|x| -0.7 * x).collect();
-    for bits_per_second in [64_000, 128_000] {
+    let mut pulses = 0;
+    for bits_per_second in [48_000, 64_000, 80_000, 96_000, 160_000] {
         let config = StreamConfig {
             sampling_frequency: SamplingFrequency::Hz44100,
             channel_configuration: ChannelConfiguration::Stereo,
@@ -286,7 +287,7 @@ fn ffmpeg_decodes_streams_coded_with_spectrum_clipping() {
             10.0 * (signal / error).log10()
         };
         let clipped = encode(true);
-        let pulses: usize = frames(&clipped)
+        pulses += frames(&clipped)
             .map(|frame| {
                 let mut r = BitReader::new(&frame[7..]);
                 let element = element(&mut r, SamplingFrequency::Hz44100);
@@ -296,14 +297,14 @@ fn ffmpeg_decodes_streams_coded_with_spectrum_clipping() {
                     .filter(|c| c.pulses.is_some())
                     .count()
             })
-            .sum();
-        assert!(pulses > 0, "{bits_per_second}");
+            .sum::<usize>();
         let (with, without) = (snr(&clipped), snr(&encode(false)));
         assert!(
             with > without - 0.5,
             "{bits_per_second}: {with:.2} dB, {without:.2} dB without"
         );
     }
+    assert!(pulses > 0);
 }
 
 /// Each `adts_frame()` of `stream`, by its `aac_frame_length`.

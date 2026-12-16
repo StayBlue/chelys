@@ -1,13 +1,13 @@
 // Copyright (c) 2026 StayBlue
 // SPDX-License-Identifier: MIT
 
-//! The AAC iteration loops (clause C.7): the inner loop, which fits a
-//! channel's lines to the bits available, and the outer loop around it,
-//! which shapes the quantization noise with scalefactors.
+//! The AAC iteration loops (clause C.7), which quantize a channel's lines
+//! to fit the bits available and shape the quantization noise with
+//! scalefactors.
 
 pub mod allowance;
 pub mod inner;
-pub mod outer;
+pub mod steps;
 
 use allowance::BandSteps;
 use inner::{Counting, Lines};
@@ -39,8 +39,8 @@ use crate::window::Windows;
 /// in stereo ended with every band amplified after some 30 iterations,
 /// with a step some 40 dB coarser than the first and most bands over their
 /// allowance. A fixed offset is taken, the smaller of the two that grade
-/// best with PEAQ, with the outer loop keeping its iteration of least
-/// excess (see [`outer::outer_loop`] for the grades): 3 dB grades 0.024
+/// best with PEAQ, with the outer loop of Annex C, keeping its iteration of
+/// least excess over the allowance: 3 dB grades 0.024
 /// below 6 dB at 128 kbit/s and 0.018 above it at 192 kbit/s, and as
 /// 6 dB at 64 kbit/s.
 pub const XMIN_OFFSET_DB: f64 = 3.0;
@@ -91,7 +91,7 @@ pub fn raise_xmin(xmin: &mut [[f64; MAX_BANDS]], quiet: QuietThreshold) {
 
 /// How the loops are to code one channel: everything they take but its
 /// lines and their allowed distortion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChannelCoding<'a> {
     pub windows: Windows,
     pub sampling_frequency: SamplingFrequency,
@@ -121,15 +121,15 @@ pub struct ChannelCoding<'a> {
     /// Whether the lines of a long window are clipped where that saves
     /// bits (see [`clipping`](crate::noiseless::clipping)).
     pub spectrum_clipping: bool,
+    /// How far, in dB, the model lowers the threshold in quiet below its
+    /// highest partitions (see [`Quiet`](crate::psychoacoustic::Quiet)),
+    /// which [`steps::choose_steps`] follows in the treble.
+    pub quiet_lowered_db: f64,
     /// Where the channel is to be fitted to the bits it takes within its
     /// allowance, as at a variable rate, rather than to `available_bits`,
     /// where those are fewer, the steps its bands then take (see
     /// [`allowance::within_allowance`]).
     pub within_allowance: Option<&'a BandSteps>,
-    /// Whether the bits the outer loop leaves unspent are spent by making
-    /// the bands' steps finer, a band at a time (see [`allowance::spend`]),
-    /// as at a variable rate, where they would otherwise be lost.
-    pub spend_all: bool,
 }
 
 impl<'a> ChannelCoding<'a> {
@@ -153,8 +153,8 @@ impl<'a> ChannelCoding<'a> {
             noise: None,
             tns,
             spectrum_clipping: SPECTRUM_CLIPPING,
+            quiet_lowered_db: 0.0,
             within_allowance: None,
-            spend_all: false,
         }
     }
 
@@ -170,20 +170,17 @@ impl<'a> ChannelCoding<'a> {
 }
 
 /// The iteration loop of one channel (figure C.6): quantizes the lines
-/// `spectrum` by the outer loop to fit as `coding` asks, with the noise of
-/// each scalefactor band of each window group, each line's error weighed
-/// by `weights` (see [`Lines::weighted`]), shaped to its allowed
-/// distortion `xmin`, raised by [`XMIN_OFFSET_DB`] (see [`raise_xmin`] and
-/// [`outer::outer_loop`]). Where `coding` asks for the channel within its
-/// allowance, as at a variable rate, the bits it fits are those that its
-/// bands take within their allowed distortion, if they fit those
-/// available (see [`allowance::within_allowance`]). Where `coding` asks for
-/// it, as at a variable rate, the bits the outer loop leaves are then spent
-/// (see [`allowance::spend`]).
+/// `spectrum` to fit as `coding` asks, with the noise of each scalefactor
+/// band of each window group, each line's error weighed by `weights` (see
+/// [`Lines::weighted`]), shaped by its allowed distortion `xmin`, raised by
+/// [`XMIN_OFFSET_DB`] (see [`raise_xmin`] and [`steps::choose_steps`]).
+/// Where `coding` asks for the channel within its allowance, as at a
+/// variable rate, the bits it fits are those that its bands take within
+/// their allowed distortion, if they fit those available (see
+/// [`allowance::within_allowance`]).
 ///
-/// Otherwise the bits the channel leaves unused (figure C.6) are not
-/// counted here: the frame's length, spent from the bit reservoir, leaves
-/// them there.
+/// The bits the channel leaves unused (figure C.6) are not counted here:
+/// the frame's length, spent from the bit reservoir, leaves them there.
 ///
 /// # Panics
 ///
@@ -202,11 +199,16 @@ pub fn quantize_channel(
             counting.refit(bits);
         }
     }
-    let (mut counting, gain, band_limit, _) = outer::outer_loop(counting, xmin);
-    let gain = if coding.spend_all && band_limit == MAX_BANDS {
-        allowance::spend(&mut counting, gain)
-    } else {
-        gain
-    };
-    counting.into_channel(gain, band_limit)
+    if let Some(gain) = steps::choose_steps(&mut counting, xmin) {
+        return counting.into_channel(gain, MAX_BANDS);
+    }
+    let band_limit = inner::leave_unsent(&mut counting);
+    if band_limit == MAX_BANDS {
+        if let Some(gain) = steps::choose_steps(&mut counting, xmin) {
+            return counting.into_channel(gain, MAX_BANDS);
+        }
+        let available_bits = counting.available_bits();
+        counting.refit(available_bits);
+    }
+    counting.into_channel(u8::MAX, band_limit)
 }

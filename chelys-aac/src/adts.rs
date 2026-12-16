@@ -434,9 +434,9 @@ mod tests {
     /// the 128 of its own pass (see [`raw_data_block::write`]'s reading):
     /// the frame's `crc_check` is that of the 192 bits of the element and
     /// then the first 128 of the second stream, not 192 - N of them. Here
-    /// the left channel is silent and the right one a tone of 1 kHz, at
+    /// the left channel is silent and the right one a tone of 4 kHz, at
     /// 48 kHz and 320 kbit/s, so that the second stream starts at bit 43 of
-    /// the element, or 38, and runs past bit 192.
+    /// the element, and runs past bit 192.
     #[test]
     fn a_second_stream_from_before_bit_64_is_protected_again_for_128_bits() {
         use crate::config::Framing;
@@ -446,7 +446,7 @@ mod tests {
 
         let fs = SamplingFrequency::Hz48000;
         let right: Vec<f64> = (0..8 * 1024)
-            .map(|t| 0.5 * (std::f64::consts::TAU * 1000.0 * t as f64 / 48_000.0).sin())
+            .map(|t| 0.5 * (std::f64::consts::TAU * 4000.0 * t as f64 / 48_000.0).sin())
             .collect();
         let left = vec![0.0; right.len()];
         let config = StreamConfig {

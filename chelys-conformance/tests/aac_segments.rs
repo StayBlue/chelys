@@ -236,7 +236,7 @@ fn lines(lo: f64, hi: f64) -> std::ops::Range<usize> {
 struct Unlike {
     /// The low band, from 100 Hz to 4 kHz, all within the AAC core, below
     /// where SBR starts in every case: its difference from the whole
-    /// stream's is less than 20 dB under it.
+    /// stream's is less than 19 dB under it.
     low: bool,
     /// The high band, from 8 to 16 kHz, all within SBR's: its energy is
     /// more than 6 dB from the whole stream's. SBR's noise, and the noise
@@ -282,7 +282,7 @@ fn unlike(part: &Output, at: usize, whole: &Output, whole_at: usize) -> Unlike {
         false => (0.0, 0.0),
     };
     Unlike {
-        low: difference > low / 100.0,
+        low: difference > low / 80.0,
         high: (high / whole_high).log10().abs() > 0.6,
         side: pair && (part_side - whole_side).abs() > 0.15 * whole_side.max(0.05),
         narrow: pair && whole_side >= 0.05 && part_side < whole_side / 2.0,

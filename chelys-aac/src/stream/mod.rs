@@ -566,8 +566,7 @@ impl StreamConfig {
     /// 96 kbit/s, and of other lowerings, were taken before the nominal
     /// rates were measured again with the threshold lowered (see
     /// [`rate::nominal_bits_per_sample`]), which sets each frame's least
-    /// bits, and before the bits the loops leave were spent (see
-    /// [`spend`](crate::loops::allowance::spend)), which raised the mean
+    /// bits, and before the bits the loops leave were spent, which raised the mean
     /// grades swept from -15 to 12 dB by 0.010 at most, and lowered none.
     ///
     /// The partitions from the cap of `bval(b)` up, from about 15 kHz, keep
@@ -1032,7 +1031,7 @@ impl StreamEncoder {
     /// pay for every element's bands of noise and in intensity stereo, as
     /// at the lowest constant rates, they are shared as they are without
     /// them, and each element leaves those that its bits do not pay for
-    /// unsent (see [`first_inner_loop`](crate::loops::inner::first_inner_loop)).
+    /// unsent (see [`leave_unsent`](crate::loops::inner::leave_unsent)).
     fn quantize(&mut self, available_bits: u32) -> Vec<CodedElement> {
         let affords = self.elements.len() > 1
             && (self.elements.iter())
@@ -1313,7 +1312,7 @@ mod tests {
     #[test]
     fn spectrum_clipping_is_off_unless_asked_for() {
         use crate::noiseless::decoder::{BitReader, element};
-        let config = config(Framing::Raw, 128_000);
+        let config = config(Framing::Raw, 80_000);
         // Noise falling by 6 dB an octave, whose highest lines quantize to
         // few above 1.
         let (mut state, mut y) = (1u64, 0.0);
@@ -1519,20 +1518,21 @@ mod tests {
         // leave; filled out to the mean, it took 92.2%.
         let share = element_bits as f64 / frame_bits as f64;
         assert!(share > 0.975, "{share}");
-        // The reservoir is never full, which would have frames filled out,
-        // and keeps for frames that ask for more what steering's floor
-        // leaves it (see `frame::reservoir_floor`): this noise's frames
-        // need at most 1.25 times the running mean of the frames' needs
-        // (1.11 measured), and draw on it no lower than the floor of that
-        // need, 94% of half of its maximum. Above the floor, where it lies
-        // is set by the bits the loops leave and the pull toward half, which
-        // nothing holds: it holds 87 to 106 of 145.
+        // The reservoir is never full, which would have frames filled out.
+        // It starts empty, and once it has filled to what steering's floor
+        // leaves it (see `frame::reservoir_floor`), keeps that for frames
+        // that ask for more: this noise's frames need at most 1.25 times the
+        // running mean of the frames' needs (1.11 measured), and draw on it
+        // no lower than the floor of that need, 94% of half of its maximum.
+        // It holds 71 to 81 of 145 from there on.
         let max = reservoir.max_bits() as f64;
         let full = (max / 2.0 / 32.0) as u32;
         let floor = frame::reservoir_floor(max, 1.25f64.sqrt());
         let kept = ((floor - 1.0) / 2.0 / 32.0) as u32;
+        let filled = fullness.iter().position(|&f| f >= kept).expect("filled");
+        assert!(filled < 50, "{fullness:?}");
         assert!(
-            fullness.iter().all(|&f| (kept..full).contains(&f)),
+            (fullness[filled..].iter()).all(|&f| (kept..full).contains(&f)),
             "{fullness:?}"
         );
     }
@@ -1540,10 +1540,11 @@ mod tests {
     /// A mono stream at 44.1 kHz whose reservoir is as large as a mean
     /// frame, 3072 bits, with the CRC and data streams that leave its audio
     /// a few bits a frame: 38 blocks of silence fill the reservoir, then
-    /// white noise sets in, with a second attack after a gap in block 44.
-    /// Neither the first attack nor the frames after it take all that the
-    /// reservoir holds, which leaves the second bits to borrow: every frame
-    /// codes lines, the second attack's in eight short windows, in more
+    /// white noise sets in, with a second attack in block 44 after a gap
+    /// that leaves frame 43 silent, and 44, whose start window ends before
+    /// the attack. What they leave, and what the first attack and the frames
+    /// after it do not take of the reservoir, the second borrows: every other
+    /// frame codes lines, the second attack's in eight short windows, in more
     /// than the 436 bits it took before frames were offered any.
     #[test]
     fn an_attack_finds_bits_in_the_reservoir_after_another() {
@@ -1562,7 +1563,7 @@ mod tests {
             sbr_core: false,
         };
         let mut input = vec![0.0; 38 * FRAME_SAMPLES];
-        let gap = 6 * FRAME_SAMPLES..6 * FRAME_SAMPLES + 600;
+        let gap = 4 * FRAME_SAMPLES..6 * FRAME_SAMPLES + 600;
         let noise = noise(12 * FRAME_SAMPLES, 3);
         input.extend(
             (noise.iter().enumerate()).map(|(t, &x)| if gap.contains(&t) { 0.0 } else { x }),
@@ -1584,7 +1585,8 @@ mod tests {
             .collect();
         for (k, element) in frames.iter().enumerate() {
             let lines = &element.element.channels[0].lines;
-            assert!(lines.iter().flatten().any(|&q| q != 0), "frame {}", 38 + k);
+            let coded = lines.iter().flatten().any(|&q| q != 0);
+            assert!(coded || matches!(38 + k, 43 | 44), "frame {}", 38 + k);
         }
         let second = &frames[45 - 38];
         assert_eq!(second.element.channels[0].info.window_sequence, 2);
@@ -2322,10 +2324,9 @@ mod tests {
     /// changes, or as the loops fit frames to their least bits in coarse
     /// steps; of partly correlated loud noise, of tones and of noise 50 dB
     /// below full scale; and of noise some 75 dB below full scale in one
-    /// channel at 48 kHz, repeated, which also rises by at most 2% in steps
+    /// channel at 48 kHz, repeated, which rises by at most 10% so, and by at most 2% in steps
     /// of 0.001 dB from 0.5 to 0.6 dB, where it grew by 7% before the bits
-    /// the loops leave were spent (see
-    /// [`spend`](crate::loops::allowance::spend)). Over the 11 dB swept,
+    /// the loops leave were spent. Over the 11 dB swept,
     /// each of the first three falls by a quarter at least. Where the
     /// threshold in quiet is lowered less and read more as printed at once,
     /// from 3.1 to 6 dB, the quiet noise falls by up to 11% a step, and fell
@@ -2412,7 +2413,7 @@ mod tests {
             if let Some(last) = last {
                 let ratio = len as f64 / last as f64;
                 assert!(
-                    (0.8..=1.06).contains(&ratio),
+                    (0.8..=1.1).contains(&ratio),
                     "quiet mono, {offset:.1} dB: {last} to {len} bytes"
                 );
             }

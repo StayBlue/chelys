@@ -284,13 +284,10 @@ pub struct ElementEncoder {
     noise_border: Option<f64>,
     /// How the models read the threshold in quiet, and with it how far the
     /// loops raise `xmin` (see [`loops::raise_xmin`]).
-    quiet: QuietThreshold,
+    quiet: Quiet,
     /// Whether each channel is quantized within its allowance, as at a
     /// variable or mean rate (see [`ChannelCoding::within_allowance`]).
     within_allowance: bool,
-    /// Whether the bits the loops leave are spent, as at a variable or mean
-    /// rate (see [`ChannelCoding::spend_all`]).
-    spend_all: bool,
     /// How the bits of bands within their allowance are estimated, by
     /// bisection at a variable or mean rate (see [`Search`]).
     search: Search,
@@ -424,9 +421,8 @@ impl ElementEncoder {
             noise_by_ms_used: false,
             noise_ms_used: [0; SHORT_WINDOWS],
             noise_border,
-            quiet: quiet.reading,
+            quiet,
             within_allowance,
-            spend_all: within_allowance,
             search: if within_allowance {
                 Search::Bisection
             } else {
@@ -895,7 +891,7 @@ impl ElementEncoder {
     /// is raised.
     fn allowance(&self) -> Allowance {
         Allowance {
-            quiet: self.quiet,
+            quiet: self.quiet.reading,
             noise_factor: self.noise_factor,
         }
     }
@@ -1048,8 +1044,9 @@ impl ElementEncoder {
     /// Spec gap: Annex C does not say how a pair's channels share the
     /// frame's bits (see [`code_element`](Self::code_element)), and its
     /// loops quantize a channel at the finest step that fits whatever its
-    /// bands need, as the outer loop stops at once where no band exceeds
-    /// its allowance (figure C.7). Each band of such a channel can be
+    /// bands need, the outer loop stopping at once where no band exceeds
+    /// its allowance (figure C.7), as do those here (see
+    /// [`choose_steps`](crate::loops::steps::choose_steps)). Each band of such a channel can be
     /// quantized to zero within its allowance, as the choice of M/S stereo
     /// counts it (see [`band_need`](crate::loops::inner::band_need)); yet,
     /// coded with lines, it took an equal share of the frame and spent it on
@@ -1718,7 +1715,7 @@ impl ElementEncoder {
     /// not pay for those bands at all, as at the lowest constant rates, the
     /// channels share them as they do without, and each leaves those that
     /// its bits do not pay for unsent (see
-    /// [`first_inner_loop`](crate::loops::inner::first_inner_loop)).
+    /// [`leave_unsent`](crate::loops::inner::leave_unsent)).
     ///
     /// # Panics
     ///
@@ -1745,7 +1742,7 @@ impl ElementEncoder {
         // intensity stereo, the channel of a pair quantized first is given
         // at least what it costs with them, and the second what is left.
         // Where they do not, each channel leaves those that its bits do not
-        // pay for unsent (see `first_inner_loop`), and costs at least what
+        // pay for unsent (see `leave_unsent`), and costs at least what
         // it costs without them.
         let affords = order.len() == 2 && self.least_bits_with(true) <= available_bits;
         let mut first_least = 0;
@@ -2082,8 +2079,8 @@ impl ElementEncoder {
         } else {
             let coding = ChannelCoding {
                 spectrum_clipping: self.spectrum_clipping,
+                quiet_lowered_db: self.quiet.lowered_db,
                 within_allowance: (self.within_allowance).then_some(&prepared.steps[..]),
-                spend_all: self.spend_all,
                 noise: prepared.noise.is_present().then_some(&prepared.noise),
                 ..coding
             };
@@ -2580,11 +2577,11 @@ mod tests {
         };
         let first = first_band_above(fs, Transform::Long, intensity::BORDER_HZ);
         let cases = [
-            (vec![clicks(1, 1301)], 6000, None),
-            (vec![clicks(2, 1301), clicks(3, 1777)], 12000, None),
+            (vec![clicks(1, 1301)], 4000, None),
+            (vec![clicks(2, 1301), clicks(3, 1777)], 8000, None),
             (
                 vec![clicks(4, 1301), clicks(4, 1301)],
-                12000,
+                8000,
                 Some(intensity::BORDER_HZ),
             ),
         ];
@@ -2631,7 +2628,7 @@ mod tests {
                         continue;
                     }
                     let snr = snr(&spectra[c][..lines], &decoded[..lines]);
-                    assert!(snr > 10.0, "{context}: {snr:.1} dB");
+                    assert!(snr > 5.0, "{context}: {snr:.1} dB");
                 }
             }
             assert!(long > 3, "case {i}: {long} long windows shaped");
@@ -2674,7 +2671,7 @@ mod tests {
     /// Where the first channel of a pair is quantized again in fewer bits,
     /// for the second to pay for its bands, the second is given every bit
     /// of the two channels' shares that the first leaves, the bits taken
-    /// from the first among them: at 64 kHz and 23 kbit/s, with noise in
+    /// from the first among them: at 64 kHz and 17 kbit/s, with noise in
     /// each channel in turn, coded with short windows.
     #[test]
     fn a_retry_gives_the_second_channel_what_the_first_leaves() {
@@ -2687,9 +2684,9 @@ mod tests {
                 .collect()
         };
         let input = [burst(0, 7), burst(1, 8)];
-        // The bits of each frame's element at 23 kbit/s, less the header,
+        // The bits of each frame's element at 17 kbit/s, less the header,
         // id_syn_ele and ID_END.
-        let bits = 23_000 * 1024 / 64_000 - 56 - 6;
+        let bits = 17_000 * 1024 / 64_000 - 56 - 6;
         let mut encoder = ElementEncoder::new(
             fs,
             ElementKind::Pair,

@@ -269,8 +269,7 @@ pub fn more_bits(config: &StreamConfig, demand: &Demand, data_bits: u32) -> i64 
 /// no lines (the test `an_attack_finds_bits_in_the_reservoir_after_another`).
 /// Spending what the loops leave within the frame instead was tried too, at
 /// 128 kbit/s: trying two finer steps after the inner loop, where the bits
-/// do not fall as the step grows (see
-/// [`inner_loop`](crate::loops::inner::inner_loop)), found one that fits
+/// do not fall as the step grows, found one that fits
 /// for about 18% of the channels and graded -1.172 and -0.864, against
 /// -1.087 and -0.803 so offered; amplifying, one at a time, the bands whose
 /// distortion lies nearest their allowance, or furthest over it, until four

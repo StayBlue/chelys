@@ -1,9 +1,8 @@
 // Copyright (c) 2026 StayBlue
 // SPDX-License-Identifier: MIT
 
-//! The quantization of a channel's lines (clause C.7.4) and the inner
-//! iteration loop (clause C.7.4.5, figure C.8), which sets
-//! `common_scalefac` so that the lines fit the bits available.
+//! The quantization of a channel's lines (clause C.7.4), and the inner
+//! iteration loop's count of their bits (`bit_count()`, clause C.7.4.5).
 
 use std::ops::Range;
 
@@ -14,6 +13,7 @@ use crate::noiseless::pulses::Pulses;
 use crate::noiseless::scalefactors;
 use crate::noiseless::sections::{self, BandValue, Counted, PseudoBands, Sections};
 use crate::noiseless::spectrum::{self, BookBits};
+use crate::sampling_frequency::SamplingFrequency;
 use crate::scalefactor_bands::{GroupBands, MAX_BANDS, Transform};
 
 use super::ChannelCoding;
@@ -78,8 +78,8 @@ fn power_three_quarters(x: f64) -> f64 {
 }
 
 /// `|x|^(4/3)` of each magnitude the codebooks code, by magnitude: the
-/// decoder's inverse quantization (clause 10.3), for the distortion of the
-/// outer loop. A table, which loops take once.
+/// decoder's inverse quantization (clause 10.3), for the distortion of
+/// the lines. A table, which loops take once.
 pub(super) fn powers_four_thirds() -> &'static [f64; MAX_MAGNITUDE as usize + 1] {
     static TABLE: std::sync::OnceLock<[f64; MAX_MAGNITUDE as usize + 1]> =
         std::sync::OnceLock::new();
@@ -123,8 +123,6 @@ pub struct Lines<'a> {
     /// One past the last line that is not zero: those above quantize to
     /// zero at every step.
     end: usize,
-    /// See [`Self::start_gain`].
-    start: u8,
 }
 
 impl<'a> Lines<'a> {
@@ -139,8 +137,6 @@ impl<'a> Lines<'a> {
     /// noise shaping raise it (see [`NoiseGains`](crate::tns::NoiseGains)).
     pub fn weighted(spectrum: &'a [f64; FRAME_LINES], weights: &'a [f64; FRAME_LINES]) -> Self {
         let scaled = spectrum.map(power_three_quarters);
-        let largest = scaled.iter().fold(0.0f64, |a, &x| a.max(x));
-        let start = (16.0 / 3.0 * (largest / MAX_QUANT).log2()).ceil();
         Self {
             spectrum,
             weights,
@@ -149,7 +145,6 @@ impl<'a> Lines<'a> {
                 .iter()
                 .rposition(|&x| x != 0.0)
                 .map_or(0, |i| i + 1),
-            start: (start + f64::from(SF_OFFSET)).clamp(0.0, 255.0) as u8,
         }
     }
 
@@ -162,9 +157,9 @@ impl<'a> Lines<'a> {
     }
 
     /// `start_common_scalefac = ceiling(16/3 * log2(max_mdct_line^(3/4) /
-    /// MAX_QUANT))` (clause C.7.2.1), as the `global_gain` it is sent with,
-    /// within its range: the smallest step at which every line can be
-    /// coded.
+    /// MAX_QUANT))` (clause C.7.2.1) of the lines `range`, one scalefactor
+    /// band's, as the `global_gain` it would be sent with, within its range:
+    /// the finest step at which each of them can be coded.
     ///
     /// Spec gap: for lines whose largest is below about 0.005 (at the
     /// decoder's scale), the formula gives a step below the range of
@@ -172,12 +167,6 @@ impl<'a> Lines<'a> {
     /// provide for. The step is raised to the range's, the finest the
     /// bitstream can send: the lines are coded with fewer levels than
     /// `MAX_QUANT`, as many as that step gives them.
-    pub fn start_gain(&self) -> u8 {
-        self.start
-    }
-
-    /// [`Self::start_gain`] of the lines `range` alone, one scalefactor
-    /// band's: the finest step at which each of them can be coded.
     pub fn finest_step(&self, range: Range<usize>) -> u8 {
         let largest = self.scaled[range].iter().fold(0.0f64, |a, &x| a.max(x));
         let start = (16.0 / 3.0 * (largest / MAX_QUANT).log2()).ceil();
@@ -215,7 +204,7 @@ impl<'a> Lines<'a> {
     /// misprinted, with the sign of the scalefactor reversed, and the first
     /// and clauses C.7.4.1 and C.7.4.2 are followed. The distortion of
     /// clause C.7.4.3 and its attenuation, which take the reversed sign
-    /// too, are read alike (see [`outer_loop`](super::outer::outer_loop)).
+    /// too, are read alike (see [`Self::coded_at`]).
     pub fn quantize(&self, sf_decoder: u8, range: Range<usize>, x_quant: &mut [i32]) -> u32 {
         let scale = step_scale(sf_decoder);
         let end = range.end.min(self.end).max(range.start);
@@ -233,6 +222,63 @@ impl<'a> Lines<'a> {
         above.fill(0);
         largest as u32
     }
+
+    /// The distortion of the lines `range`, one scalefactor band's,
+    /// quantized with the step of the scalefactor `sf_decoder` into
+    /// `x_quant`, the energy of the lines so decoded, and their bits in
+    /// their best codebook; the distortion is infinite where no codebook
+    /// codes them.
+    ///
+    /// Clause C.7.4.3 sums the errors of the lines that the decoder
+    /// requantizes, by `2^(1/4 * (scalefactor(sb) - common_scalefac))`; each
+    /// line's error is weighed as [`Self::weighted`] says, and its energy
+    /// likewise.
+    ///
+    /// Spec reading: the clause takes the scalefactor with the sign
+    /// reversed, as the second form of the quantizer in clause C.7.4 does
+    /// (see [`Self::quantize`]); the lines are requantized by the decoder's
+    /// gain, `2^(1/4 * (common_scalefac - scalefactor(sb)))`, `2^(1/4 *
+    /// (sf_decoder - SF_OFFSET))`.
+    pub fn coded_at(&self, sf_decoder: u8, range: Range<usize>, x_quant: &mut [i32]) -> CodedBand {
+        self.quantize(sf_decoder, range.clone(), x_quant);
+        let Some(bits) = spectrum::least_bits(x_quant) else {
+            return CodedBand {
+                distortion: f64::INFINITY,
+                energy: 0.0,
+                bits: 0,
+            };
+        };
+        let (gain, powers) = (decoder_gain(sf_decoder), powers_four_thirds());
+        // Every band has a multiple of 4 lines, whose errors are vectorized.
+        let (mut errors, mut energies) = ([0.0; 4], [0.0; 4]);
+        let fours = (self.spectrum[range.clone()].chunks_exact(4))
+            .zip(x_quant.chunks_exact(4))
+            .zip(self.weights[range].chunks_exact(4));
+        for ((lines, quantized), weights) in fours {
+            let powers: [f64; 4] =
+                std::array::from_fn(|i| powers[quantized[i].unsigned_abs() as usize]);
+            for i in 0..4 {
+                let line = powers[i] * gain;
+                let error = lines[i].abs() - line;
+                errors[i] += error * error * weights[i];
+                energies[i] += line * line * weights[i];
+            }
+        }
+        CodedBand {
+            distortion: errors.iter().sum(),
+            energy: energies.iter().sum(),
+            bits,
+        }
+    }
+}
+
+/// One scalefactor band's lines quantized with a step (see
+/// [`Lines::coded_at`]).
+#[derive(Clone, Copy, Debug)]
+pub struct CodedBand {
+    pub distortion: f64,
+    pub energy: f64,
+    pub bits: u32,
 }
 
 /// What one scalefactor band's lines take within its allowed distortion,
@@ -254,7 +300,7 @@ pub struct BandNeed {
 /// [`spectrum::least_bits`]).
 ///
 /// The step is searched as `search` says, between the smallest that codes
-/// every line (see [`Lines::start_gain`]) and the largest `global_gain`,
+/// every line (see [`Lines::finest_step`]) and the largest `global_gain`,
 /// taking the distortion to grow with the step; where even the smallest
 /// exceeds `allowed`, it is taken. The distortion can grow and fall again
 /// over a few steps, and the step found from an estimate is then the one
@@ -304,7 +350,7 @@ pub fn band_need(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Search {
     /// By successive approximation, from the smallest step that codes every
-    /// line (see [`Lines::start_gain`]) to the largest `global_gain`.
+    /// line (see [`Lines::finest_step`]) to the largest `global_gain`.
     Bisection,
     /// From an estimate of the step (see `estimated_step`), by steps away
     /// from it, doubling the distance, until one is on the other side of
@@ -390,7 +436,11 @@ fn coarsest_step(
         // From the estimate, steps away from it, doubling the distance,
         // until one is on the other side.
         Search::FromEstimate => {
-            let estimate = estimated_step(lines, weights, allowed).max(start);
+            let roots = (lines.iter().zip(weights))
+                .map(|(x, w)| x.abs().sqrt() * w)
+                .sum();
+            let estimate = estimated_step(roots, allowed).round().clamp(0.0, 255.0) as u8;
+            let estimate = estimate.max(start);
             let (mut fits, mut exceeds) = (u16::from(estimate), u16::from(estimate));
             if within(estimate) {
                 // Coarser steps.
@@ -465,21 +515,18 @@ fn surely_within(lines: &[f64], weights: &[f64], allowed: f64) -> impl Fn(u8) ->
 }
 
 /// An estimate of the coarsest step, as the `sf_decoder` of a band, at
-/// which the distortion of `lines`, each line's error weighed by `weights`,
-/// is within `allowed`, from which [`coarsest_step`] searches. Where the
-/// decoder's gain is `g`, a line `x` quantizes to `(|x| / g)^(3/4)`, the
-/// levels about it lie `4/3 * |x|^(1/4) * g^(3/4)` apart, and its error,
-/// taken as spread evenly over a level, has an energy of a twelfth of that
-/// squared, `4/27 * |x|^(1/2) * g^(3/2)`. Summed over the lines, it is
-/// `allowed` at `g = (allowed / (4/27 * sum(|x|^(1/2))))^(2/3)`, the step
-/// `4 * log2(g)` above `SF_OFFSET`. Lines of few levels err otherwise, but
-/// the estimate is mostly within a step of the step searched for.
-fn estimated_step(lines: &[f64], weights: &[f64], allowed: f64) -> u8 {
-    let roots: f64 = (lines.iter().zip(weights))
-        .map(|(x, w)| x.abs().sqrt() * w)
-        .sum();
-    let step = 8.0 / 3.0 * (allowed / (4.0 / 27.0 * roots)).log2() + f64::from(SF_OFFSET);
-    step.round().clamp(0.0, 255.0) as u8
+/// which the distortion of its lines is within `allowed`, from which
+/// [`coarsest_step`] searches; `roots` is `sum(|x|^(1/2))` over its lines,
+/// each weighed by its error's weight. Where the decoder's gain is `g`, a
+/// line `x` quantizes to `(|x| / g)^(3/4)`, the levels about it lie `4/3 *
+/// |x|^(1/4) * g^(3/4)` apart, and its error, taken as spread evenly over a
+/// level, has an energy of a twelfth of that squared, `4/27 * |x|^(1/2) *
+/// g^(3/2)`. Summed over the lines, it is `allowed` at `g = (allowed /
+/// (4/27 * sum(|x|^(1/2))))^(2/3)`, the step `4 * log2(g)` above
+/// `SF_OFFSET`. Lines of few levels err otherwise, but the estimate is
+/// mostly within a step of the step searched for.
+pub fn estimated_step(roots: f64, allowed: f64) -> f64 {
+    8.0 / 3.0 * (allowed / (4.0 / 27.0 * roots)).log2() + f64::from(SF_OFFSET)
 }
 
 /// The finest step, as the `sf_decoder` of a band, at which every line of
@@ -541,35 +588,14 @@ impl BandCount {
     };
 }
 
-/// A band's quantization before the one a [`Counting`] holds: the
-/// `sf_decoder` its lines were quantized with, their largest magnitude and
-/// their last count. The outer loop's iterations move a band's step back
-/// and forth, amplifying it and then raising the common step, so that a
-/// band often returns to the step before its last; it is then not
-/// quantized and counted again.
-#[derive(Clone, Copy)]
-struct PreviousBand {
-    quantized_at: u16,
-    largest: u32,
-    count: BandCount,
-}
-
-impl PreviousBand {
-    const NONE: Self = Self {
-        quantized_at: UNQUANTIZED,
-        largest: 0,
-        count: BandCount::NONE,
-    };
-}
-
 /// The coding of a channel's lines that the loops last counted, with the
-/// scalefactors of the outer loop that it was counted with.
+/// scalefactors that it was counted with.
 pub struct Counting<'a> {
     lines: Lines<'a>,
     coding: ChannelCoding<'a>,
-    /// `scalefactor(sb)` of the outer loop (clause C.7.4.1) of each band of
-    /// each window group: how many steps of the quantizer each is
-    /// amplified by. All 0 to start with (clause C.7.2.1).
+    /// `scalefactor(sb)` (clause C.7.4.1) of each band of each window group:
+    /// how many steps of the quantizer each is amplified by. All 0 to start
+    /// with (clause C.7.2.1).
     pub scalefactors: Vec<[u8; MAX_BANDS]>,
     /// The lines quantized at the step counted last, and the largest
     /// magnitude of each group's bands.
@@ -582,10 +608,6 @@ pub struct Counting<'a> {
     /// The bits each group's bands were last counted in, kept for a band
     /// counted again with the same lines.
     band_counts: Vec<[BandCount; MAX_BANDS]>,
-    /// Each group's bands as they were quantized before the quantization
-    /// above, and their lines.
-    previous: Vec<[PreviousBand; MAX_BANDS]>,
-    previous_lines: [i32; FRAME_LINES],
     /// Each group's lines counted at the step counted last, which each
     /// count counts into.
     counted: Vec<Counted>,
@@ -594,7 +616,7 @@ pub struct Counting<'a> {
     clippings: Vec<Clipping>,
     /// The bands of noise and in intensity stereo that the coding sends
     /// whatever its lines: those below these, all of them unless
-    /// [`first_inner_loop`] leaves some unsent.
+    /// [`leave_unsent`] leaves some unsent.
     noise_limit: usize,
     intensity_limit: usize,
     /// The pulses and the sections chosen for the lines of a long window at
@@ -626,8 +648,6 @@ impl<'a> Counting<'a> {
             largest: vec![[0; MAX_BANDS]; groups],
             quantized_at: vec![[UNQUANTIZED; MAX_BANDS]; groups],
             band_counts: vec![[BandCount::NONE; MAX_BANDS]; groups],
-            previous: vec![[PreviousBand::NONE; MAX_BANDS]; groups],
-            previous_lines: [0; FRAME_LINES],
             counted: (coding.windows.groups(coding.sampling_frequency))
                 .map(Counted::new)
                 .collect(),
@@ -642,6 +662,34 @@ impl<'a> Counting<'a> {
         }
     }
 
+    /// The bits of the coding at the step `common_gain`, counted as
+    /// [`Self::count_at`] counts them, whether the bits available hold them
+    /// or not; `None` where it cannot be coded.
+    pub fn bits_at(&mut self, common_gain: u8) -> Option<u32> {
+        let available_bits = self.coding.available_bits;
+        // More than any channel takes.
+        self.coding.available_bits = u32::MAX / 4;
+        let bits = (self.count_at(common_gain, MAX_BANDS)).then(|| self.counted_bits());
+        self.coding.available_bits = available_bits;
+        if bits.is_some_and(|bits| bits > available_bits) {
+            self.fitted_at = None;
+        }
+        bits
+    }
+
+    pub fn available_bits(&self) -> u32 {
+        self.coding.available_bits
+    }
+
+    pub fn sampling_frequency(&self) -> SamplingFrequency {
+        self.coding.sampling_frequency
+    }
+
+    /// See [`ChannelCoding::quiet_lowered_db`].
+    pub fn quiet_lowered_db(&self) -> f64 {
+        self.coding.quiet_lowered_db
+    }
+
     pub fn lines(&self) -> &Lines<'a> {
         &self.lines
     }
@@ -649,12 +697,6 @@ impl<'a> Counting<'a> {
     /// The window groups' bands, each with its first line in the channel.
     pub fn groups(&self) -> impl Iterator<Item = (usize, GroupBands)> + use<'a> {
         (self.coding.windows).groups_with_start(self.coding.sampling_frequency)
-    }
-
-    /// The `sf_decoder` that the lines of band `sb` of group `g` were last
-    /// quantized with, or `None` where they were set to zero.
-    pub fn quantized_at(&self, g: usize, sb: usize) -> Option<u8> {
-        u8::try_from(self.quantized_at[g][sb]).ok()
     }
 
     /// The scalefactor `sf_decoder` of band `sb` of group `g` at the step
@@ -688,7 +730,7 @@ impl<'a> Counting<'a> {
     /// loop", and spectrum clipping is its first step (clause C.8.1), so
     /// each count clips the lines it quantized, and the loops count the
     /// bits of the coding as clipped.
-    /// The distortion of the outer loop (clause C.7.4.3) is that of the
+    /// The distortion of the loops (clause C.7.4.3) is that of the
     /// quantized lines, which clipping leaves to the decoder to restore.
     pub fn count_at(&mut self, common_gain: u8, band_limit: usize) -> bool {
         self.fitted_at = None;
@@ -713,25 +755,8 @@ impl<'a> Counting<'a> {
                 }
                 let band = bands.band(sb);
                 let range = start + band.start..start + band.end;
-                let previous = &mut self.previous[g][sb];
-                let (lines, previous_lines) = (
-                    &mut self.x_quant[range.clone()],
-                    &mut self.previous_lines[range.clone()],
-                );
-                if previous.quantized_at == u16::from(sf_decoder) {
-                    lines.swap_with_slice(previous_lines);
-                    std::mem::swap(&mut self.quantized_at[g][sb], &mut previous.quantized_at);
-                    std::mem::swap(&mut self.largest[g][sb], &mut previous.largest);
-                    std::mem::swap(&mut self.band_counts[g][sb], &mut previous.count);
-                    continue;
-                }
-                previous_lines.copy_from_slice(lines);
-                *previous = PreviousBand {
-                    quantized_at: self.quantized_at[g][sb],
-                    largest: self.largest[g][sb],
-                    count: self.band_counts[g][sb],
-                };
-                self.largest[g][sb] = (self.lines).quantize(sf_decoder, range, lines);
+                let lines = &mut self.x_quant[range.clone()];
+                self.largest[g][sb] = self.lines.quantize(sf_decoder, range, lines);
                 self.quantized_at[g][sb] = u16::from(sf_decoder);
             }
             self.x_quant[start + bands.offset(sent)..start + bands.lines()].fill(0);
@@ -899,12 +924,6 @@ impl<'a> Counting<'a> {
             })
     }
 
-    /// Each group's bands with its quantized lines.
-    pub fn group_lines(&self) -> impl Iterator<Item = (GroupBands, &[i32])> {
-        self.groups()
-            .map(move |(start, bands)| (bands, &self.x_quant[start..start + bands.lines()]))
-    }
-
     /// The channel of the lines quantized at the step `common_gain` with
     /// the scalefactors, sending the bands below `band_limit` at most, which
     /// fit: the coding last counted, if it was made so, or else counted
@@ -955,282 +974,102 @@ impl<'a> Counting<'a> {
     }
 }
 
-/// The inner iteration loop (clause C.7.4.5): quantizes the channel's
-/// lines with the scalefactors of `counting`, and searches
-/// `common_scalefac` by successive approximation from `start`, as
-/// `common_gain`, `common_scalefac + SF_OFFSET`, with a first
-/// `quantizer_change` of `change`, for the smallest step whose coding fits
-/// in the channel's available bits, of which `counting` keeps the coding.
-/// Gives the step, or `None` if none fits up to the largest.
+/// Sets `counting` to the largest step, with every scalefactor 0, leaving
+/// unsent what does not fit the bits available at it, and gives the bands
+/// whose lines it sends, all of them unless the rest does not fit.
 ///
-/// The later runs of the outer loop start at the step before with a change
-/// of 1 (clause C.7.4.5). The first run starts at `start_common_scalefac`
-/// (clause C.7.2.1) with a change of 32, which [`first_inner_loop`] ends
-/// where this loop would without counting every step it tries.
-///
-/// Spec reading: the pseudo code of clause C.7.4.5 changes
-/// `common_scalefac` after each count, also after the last, which fits,
-/// and so ends with it a step below the quantization it counted last, at
-/// a step it has not counted, which with bits that fall as the step grows
-/// is mostly one that does not fit. Figure C.8 adds `quantizer_change` to
-/// `common_scalefac` only where it is not 0, and so ends at the step
-/// counted last. The figure is followed: the quantization counted last is
-/// the one coded, with the `common_scalefac` it was made with, so that the
-/// bits coded are those counted. The pseudo code is followed for the rest,
-/// as the figure does not give the values of `quantizer_change` or the
-/// rule that keeps it 1 while the bits do not fit. With the steps of 32,
-/// 16, 8, 4 and 2 that come before, and bits that fall as the step grows,
-/// the step coded is the smallest that fits or the one above it.
-///
-/// Spec reading: successive approximation assumes that the bits fall as
-/// the step grows, and they need not: the noiseless coding of the lines
-/// can cost more at a coarser step. Where they do not fall, the search can
-/// stop at a step above a finer one that fits, and it is followed as
-/// written. For example, at 48 kHz in mono at 6375 bit/s, the third frame
-/// of `0.8 * cos(pi * 73 * n / 1024 + 0.9)` costs 70 bits at `global_gain`
-/// 167 and 168, 71 at 169 to 172 and 69 at 173; with about 70 bits
-/// available it is coded at 173, though 167 and 168 fit.
-///
-/// Spec reading: `common_scalefac` "must not become less than
-/// start_common_scalefac" (clause C.7.2.1), so a change that would take it
-/// lower takes it there instead. Where the first count, at the start,
-/// fits, every later step is the start again, so the loop ends there.
-/// Likewise a change that would take `global_gain` past 255, the largest
-/// scalefactor (clause 11.3.2), takes it there instead.
-pub fn inner_loop(counting: &mut Counting, start: u8, change: i32) -> Option<u8> {
-    let floor = counting.lines.start_gain().min(start);
-    successive_approximation(start, floor, change, |gain| {
-        counting.count_at(gain, MAX_BANDS)
-    })
-}
-
-/// The search of [`inner_loop`] from `start`, no finer than `floor`, with a
-/// first change of `change`, where `fits` counts whether a step fits: the
-/// step it ends on, the one counted last, or `None` if none fits up to the
-/// largest.
-fn successive_approximation(
-    start: u8,
-    floor: u8,
-    change: i32,
-    mut fits: impl FnMut(u8) -> bool,
-) -> Option<u8> {
-    let mut gain = i32::from(start);
-    let mut change = change;
-    loop {
-        let counted = gain as u8;
-        let fits = fits(counted);
-        if fits && counted == floor {
-            return Some(counted);
-        }
-        if !fits && counted == u8::MAX {
-            return None;
-        }
-        gain = if fits { gain - change } else { gain + change };
-        gain = gain.clamp(i32::from(floor), i32::from(u8::MAX));
-        change /= 2;
-        if change == 0 && !fits {
-            change = 1;
-        }
-        if change == 0 {
-            return Some(counted);
-        }
-    }
-}
-
-/// The step of the first run of the inner loop, at which `counting` keeps
-/// its coding, and the bands it sends, all of them unless none fits.
-///
-/// Spec reading: clause C.7.4.5 starts the first run at
-/// `start_common_scalefac` (clause C.7.2.1) with a `quantizer_change` of
-/// 32, a successive approximation over most of the range of
-/// `common_scalefac`, which takes some seven counts of the lines' bits.
-/// For speed, the search here starts instead from the step at which their
-/// bits are estimated to fit (see `estimated_gain`), never below
-/// `start_common_scalefac`, as the clause requires. From there it goes to
-/// finer steps where that step fits, and to coarser ones where it does
-/// not, doubling the distance and then bisecting, to a step that fits
-/// whose next finer step does not, or `start_common_scalefac`. From it,
-/// the step coded is the one the successive approximation would end on if
-/// the steps that fit were those from it up, worked out without counting:
-/// it or the one above it, which is counted, and where that does not fit,
-/// those above it in turn, as the clause's loop does.
-///
-/// Spec reading: where the bits fall as the step grows, that is the step
-/// the successive approximation ends on, and the coding is the same; where
-/// they do not, it can stop at another. On 8 tracks of pop music and 3 of
-/// rock, with their 3 windows of 3 s with the most frames coded short, at
-/// 44.1 kHz in stereo at 64, 128 and 192 kbit/s, it stopped at another in
-/// one channel of one frame: near silence at the end of a rock track at
-/// 192 kbit/s, where the steps 69 and 71 and above fit and 70 does not,
-/// coded at 71 rather than 69. Graded with PEAQ (GstPEAQ 0.6.1, black
-/// box), every track's grade was the same as the successive
-/// approximation's.
-///
-/// Spec gap: Annex C does not say what to do with lines whose coding does
-/// not fit even at the largest step that `global_gain` allows, as from
-/// samples far beyond full scale at the lowest bitrates. At that step,
-/// the highest scalefactor bands are left unsent, one at a time, until the
-/// rest fit; the channel without any fits, as the lowest bitrate is that
-/// of frames of channels without lines (see
-/// [`StreamConfig::min_bits_per_second`](crate::stream::StreamConfig::min_bits_per_second)).
-///
-/// Spec gap: nor does ISO/IEC 14496-3 say what to do where the bands of
+/// Spec gap: ISO/IEC 14496-3 does not say what to do where the bands of
 /// perceptual noise substitution cost more than the channel's bits, which
 /// Annex 4.B.11 chooses by the signal alone, or the bands in intensity
 /// stereo that a right channel sends whatever its lines. A channel sends
 /// those whatever its step, and at the lowest constant rates their noise
 /// energies alone took more than a frame's bits: in stereo at 44.1 kHz
-/// from 32 kbit/s down, and in mono from 16. Where not even the largest
-/// step fits with every band sent, the highest bands of noise are left
-/// unsent, one at a time, and then those in intensity stereo, until it
-/// does; their lines are zero, and they decode to silence. The step is
-/// then searched for as above, so that the lines take what the bands left
-/// leave. Only frames that do not fit otherwise are coded so: of a rock
-/// track at 44.1 kHz, in stereo half of the frames at 16 kbit/s and most
-/// below, and a few at 24 and 32; in mono most at 8 kbit/s and below, and
-/// a few at 12 and 16. Choosing
-/// fewer bands of noise beforehand, to leave the lines more, is not done.
+/// from 32 kbit/s down, and in mono from 16. The highest bands of noise are
+/// left unsent, one at a time, and then those in intensity stereo, until
+/// the largest step fits; their lines are zero, and they decode to silence.
+/// The steps are then chosen in the bits the bands left leave. Only frames
+/// that do not fit otherwise are coded so. Choosing fewer bands of noise
+/// beforehand, to leave the lines more, is not done.
+///
+/// Spec gap: nor does Annex C say what to do with lines whose coding does
+/// not fit even at the largest step that `global_gain` allows, as from
+/// samples far beyond full scale at the lowest bitrates. At that step, the
+/// highest scalefactor bands are left unsent too, one at a time, until the
+/// rest fit; the channel without any fits, as the lowest bitrate is that
+/// of frames of channels without lines (see
+/// [`StreamConfig::min_bits_per_second`](crate::stream::StreamConfig::min_bits_per_second)).
 ///
 /// # Panics
 ///
 /// If not even a channel without lines fits in the available bits: a
 /// caller's error.
-pub fn first_inner_loop(counting: &mut Counting) -> (u8, usize) {
-    let floor = counting.lines.start_gain();
-    let start = estimated_gain(counting).max(floor);
-    if let Some(smallest) = search_from(counting, floor, start) {
-        return approximated(counting, floor, smallest);
+pub fn leave_unsent(counting: &mut Counting) -> usize {
+    for scalefactors in &mut counting.scalefactors {
+        scalefactors.fill(0);
     }
-    for band_limit in (0..MAX_BANDS).rev() {
-        if counting.count_at(u8::MAX, band_limit) {
-            return (u8::MAX, band_limit);
-        }
-    }
-    // The highest bands of noise left unsent, one at a time, and then
-    // those in intensity stereo, until the largest step fits.
-    let limits = (0..MAX_BANDS)
-        .rev()
-        .map(|limit| (limit, MAX_BANDS))
+    let limits = std::iter::once((MAX_BANDS, MAX_BANDS))
+        .chain((0..MAX_BANDS).rev().map(|limit| (limit, MAX_BANDS)))
         .chain((0..MAX_BANDS).rev().map(|limit| (0, limit)));
     for (noise_limit, intensity_limit) in limits {
         (counting.noise_limit, counting.intensity_limit) = (noise_limit, intensity_limit);
         if counting.count_at(u8::MAX, MAX_BANDS) {
-            let smallest = search_from(counting, floor, start).expect("the largest step fits");
-            return approximated(counting, floor, smallest);
+            return MAX_BANDS;
         }
     }
-    for band_limit in (0..MAX_BANDS).rev() {
-        if counting.count_at(u8::MAX, band_limit) {
-            return (u8::MAX, band_limit);
-        }
-    }
-    panic!(
-        "not even a channel without lines fits in {} bits",
-        counting.coding.available_bits
-    );
+    (0..MAX_BANDS)
+        .rev()
+        .find(|&band_limit| counting.count_at(u8::MAX, band_limit))
+        .unwrap_or_else(|| {
+            panic!(
+                "not even a channel without lines fits in {} bits",
+                counting.coding.available_bits
+            )
+        })
 }
 
-/// The step that [`first_inner_loop`] codes where `smallest` is the
-/// smallest step that fits, no finer than `floor`, with every band sent:
-/// the step the successive approximation of clause C.7.4.5 ends on where
-/// the bits fall as the step grows, the smallest that fits or the one above
-/// it.
-fn approximated(counting: &mut Counting, floor: u8, smallest: u8) -> (u8, usize) {
-    let mut gain = successive_approximation(floor, floor, FIRST_CHANGE, |gain| gain >= smallest)
-        .expect("the largest step fits");
-    while gain != smallest && !counting.count_at(gain, MAX_BANDS) {
-        if gain == u8::MAX {
-            gain = smallest;
-            break;
-        }
-        gain += 1;
-    }
-    // The coding kept is that of the step counted last.
-    if counting.fitted_at != Some((gain, MAX_BANDS)) {
-        assert!(counting.count_at(gain, MAX_BANDS), "a step that fitted");
-    }
-    (gain, MAX_BANDS)
-}
-
-/// `quantizer_change` of the first run of the inner loop (clause
-/// C.7.4.5).
-const FIRST_CHANGE: i32 = 32;
-
-/// The search of [`first_inner_loop`] from the step `start`, no finer than
-/// `floor`: the step it ends on, which fitted though another may have been
-/// counted after it, or `None` if not even the largest fits.
-fn search_from(counting: &mut Counting, floor: u8, start: u8) -> Option<u8> {
-    let mut fits = |gain: u8| counting.count_at(gain, MAX_BANDS);
-    // Steps from `start`, doubling the distance, until one does not fit,
-    // then bisecting between it and the last that fits.
-    let (mut fitting, mut over, mut distance) = (start, start, 1u8);
-    if fits(start) {
-        // Finer steps.
-        loop {
-            if fitting == floor {
-                return Some(floor);
-            }
-            let next = fitting.saturating_sub(distance).max(floor);
-            if !fits(next) {
-                over = next;
-                break;
-            }
-            fitting = next;
-            distance = distance.saturating_mul(2);
-        }
-    } else {
-        // Coarser steps.
-        loop {
-            let next = over.saturating_add(distance);
-            if fits(next) {
-                fitting = next;
-                break;
-            }
-            if next == u8::MAX {
-                return None;
-            }
-            over = next;
-            distance = distance.saturating_mul(2);
-        }
-    }
-    while fitting - over > 1 {
-        let middle = over + (fitting - over) / 2;
-        if fits(middle) {
-            fitting = middle;
-        } else {
-            over = middle;
-        }
-    }
-    Some(fitting)
-}
-
-/// The bits that the noiseless coding of a channel's lines is estimated to
-/// take for each line that is not zero, by [`estimated_gain`]. This and
-/// [`ESTIMATED_BITS_PER_MAGNITUDE_BIT`] were fitted to the steps that the
-/// first run of the inner loop ends on, for the channels of 60 s of pop
-/// music at 44.1 kHz in stereo at 128 kbit/s.
-const ESTIMATED_BITS_PER_VALUE: f64 = 2.9;
+/// The bits that a channel's coding is estimated to take for each line
+/// that is not zero, by [`estimated_shift`]. This,
+/// [`ESTIMATED_BITS_PER_MAGNITUDE_BIT`] and [`ESTIMATED_BITS_PER_BAND`]
+/// were fitted to the shifts that [`choose_steps`] ends on, for 4 tracks at
+/// 44.1 kHz in stereo at 64, 128 and 192 kbit/s.
+///
+/// [`choose_steps`]: super::steps::choose_steps
+const ESTIMATED_BITS_PER_VALUE: f64 = 2.4;
 /// The bits estimated for each bit of the magnitude of a line above that
-/// of 1, by [`estimated_gain`].
-const ESTIMATED_BITS_PER_MAGNITUDE_BIT: f64 = 1.2;
+/// of 1.
+const ESTIMATED_BITS_PER_MAGNITUDE_BIT: f64 = 1.0;
+/// The bits estimated for the scalefactor and the sections of each band
+/// with lines.
+const ESTIMATED_BITS_PER_BAND: f64 = 4.0;
 
-/// The step from which [`first_inner_loop`] searches: the finest, as a
-/// `global_gain`, at which the lines of `counting`, with every
-/// scalefactor 0, are estimated to fit in the channel's available bits.
+/// What [`estimated_shift`] estimates.
+pub struct EstimatedShift {
+    /// The shift at which the lines are estimated to fit.
+    pub shift: f64,
+    /// The bits that a step of the shift changes there.
+    pub bits_per_step: f64,
+    /// The bits of the channel's fields as they are sent without lines,
+    /// with those its coding adds to its element.
+    pub field_bits: u32,
+}
+
+/// The finest shift, in whole steps, at which the lines of `bands`, each
+/// given with the step it takes at a shift of 0, are estimated to fit in
+/// the bits available to `counting`: where the search of
+/// [`choose_steps`](super::steps::choose_steps) starts.
 ///
-/// The bits of the channel's fields are counted as they are sent without
-/// lines, and those of its lines estimated as
-/// [`ESTIMATED_BITS_PER_VALUE`] for each line that is not zero and
-/// [`ESTIMATED_BITS_PER_MAGNITUDE_BIT`] for each bit of its magnitude.
-/// A line is quantized to zero only from a step on, and each step finer
-/// adds 3/16 of a bit to the magnitude of every line that is not; so the
-/// estimate takes only the step at which each line stops being zero, from
-/// the logarithm of `mdct_scaled`.
-///
-/// On the channels the constants were fitted to, the estimate is within a
-/// step of the smallest step that fits for 97% of them; at 64 and 192
-/// kbit/s and in 5.1 at 384 kbit/s, for 70%, 88% and 97%.
-fn estimated_gain(counting: &Counting) -> u8 {
+/// The bits of the lines are estimated as [`ESTIMATED_BITS_PER_VALUE`] for
+/// each line that is not zero and [`ESTIMATED_BITS_PER_MAGNITUDE_BIT`] for
+/// each bit of its magnitude. A line is quantized to zero only from a step
+/// on, and each step finer adds 3/16 of a bit to the magnitude of every
+/// line that is not; so the estimate takes only the shift at which each
+/// line stops being zero, from the logarithm of `mdct_scaled`.
+pub fn estimated_shift(
+    counting: &Counting,
+    bands: impl Iterator<Item = (Range<usize>, f64)>,
+) -> EstimatedShift {
+    /// The shifts told apart, about 0.
+    const SHIFTS: usize = 1024;
     let ChannelCoding {
         windows,
         common_window,
@@ -1239,37 +1078,43 @@ fn estimated_gain(counting: &Counting) -> u8 {
         available_bits,
         ..
     } = counting.coding;
-    let fields = channel::bits(windows, common_window, &Pulses::NONE, tns, 0) + element_bits[0];
-    let available = f64::from(available_bits.saturating_sub(fields));
+    let field_bits = channel::bits(windows, common_window, &Pulses::NONE, tns, 0) + element_bits[0];
+    let mut available = f64::from(available_bits.saturating_sub(field_bits));
     // A line is not zero up to the step `z` at which `mdct_scaled *
-    // 2^(-3/16 * (z - SF_OFFSET)) + MAGIC_NUMBER >= 1`. Lines that are zero
-    // at every step are left out, and those that are zero at none are
-    // counted as if they were from the step after the coarsest.
-    let mut steps = [0u16; 257];
+    // 2^(-3/16 * (z - SF_OFFSET)) + MAGIC_NUMBER >= 1`.
     let lowest = (1.0 - MAGIC_NUMBER).log2();
-    let lines = &counting.lines;
-    for &scaled in &lines.scaled[..lines.end] {
-        if scaled == 0.0 {
-            continue;
-        }
-        let z = f64::from(SF_OFFSET) + (approximate_log2(scaled) - lowest) * 16.0 / 3.0;
-        if z >= 0.0 {
-            steps[z.min(256.0) as i32 as usize] += 1;
+    let mut lines = [0u16; SHIFTS];
+    for (range, step) in bands {
+        available -= ESTIMATED_BITS_PER_BAND;
+        let offset = f64::from(SF_OFFSET) - lowest * 16.0 / 3.0 - step + (SHIFTS / 2) as f64;
+        for &scaled in counting.lines.scaled[range].iter().filter(|&&x| x != 0.0) {
+            let shift = offset + approximate_log2(scaled) * 16.0 / 3.0;
+            lines[(shift.max(0.0) as usize).min(SHIFTS - 1)] += 1;
         }
     }
-    // From the coarsest step down: the lines not zero, and the bits of
+    // From the coarsest shift down: the lines not zero, and the bits of
     // their magnitudes in steps of 3/16 of a bit.
-    let (mut values, mut magnitude_steps) = (u32::from(steps[256]), 0u32);
-    for gain in (0..=u8::MAX).rev() {
+    const BITS_PER_MAGNITUDE_STEP: f64 = ESTIMATED_BITS_PER_MAGNITUDE_BIT * 3.0 / 16.0;
+    let (mut values, mut magnitude_steps) = (0u32, 0u32);
+    let mut estimate = EstimatedShift {
+        shift: -((SHIFTS / 2) as f64),
+        bits_per_step: 1.0,
+        field_bits,
+    };
+    for shift in (0..SHIFTS).rev() {
         magnitude_steps += values;
-        values += u32::from(steps[usize::from(gain)]);
+        values += u32::from(lines[shift]);
         let bits = ESTIMATED_BITS_PER_VALUE * f64::from(values)
-            + ESTIMATED_BITS_PER_MAGNITUDE_BIT * 3.0 / 16.0 * f64::from(magnitude_steps);
+            + BITS_PER_MAGNITUDE_STEP * f64::from(magnitude_steps);
+        estimate.bits_per_step = (ESTIMATED_BITS_PER_VALUE * f64::from(lines[shift])
+            + BITS_PER_MAGNITUDE_STEP * f64::from(values))
+        .max(1.0);
         if bits > available {
-            return gain.saturating_add(1);
+            estimate.shift = (shift + 1) as f64 - (SHIFTS / 2) as f64;
+            break;
         }
     }
-    0
+    estimate
 }
 
 /// `log2(x)` for positive normal `x`, within 0.09: the bits of `x` taken as
@@ -1301,7 +1146,7 @@ mod tests {
         let quantizer = Lines::new(&lines);
         let mut x_quant = [0i32; FRAME_LINES];
         // From the start step, at which the largest line is codable, up.
-        assert_eq!(quantizer.start_gain(), 110);
+        assert_eq!(quantizer.finest_step(0..FRAME_LINES), 110);
         for gain in [110, 140, 200] {
             quantizer.quantize(gain, 0..FRAME_LINES, &mut x_quant);
             let step = (0.25 * f64::from(i32::from(gain) - 100)).exp2();
@@ -1355,7 +1200,7 @@ mod tests {
         for largest in [1e-3, 1.0, 1234.5, 3.2e7, 6.0e12] {
             let lines = spectrum(|i| if i == 7 { -largest } else { largest / 3.0 });
             let quantizer = Lines::new(&lines);
-            let start = quantizer.start_gain();
+            let start = quantizer.finest_step(0..FRAME_LINES);
             let mut x_quant = [0i32; FRAME_LINES];
             quantizer.quantize(start, 0..FRAME_LINES, &mut x_quant);
             assert!(x_quant[7].unsigned_abs() <= MAX_MAGNITUDE, "{largest}");
@@ -1376,7 +1221,7 @@ mod tests {
     fn the_clamp_leaves_the_start_step_within_global_gain() {
         let bound = 2.0 * 32_768.0 * 65_536.0 * 2048.0 * 2.0 / std::f64::consts::PI;
         let lines = spectrum(|i| if i == 0 { bound } else { 0.0 });
-        assert_eq!(Lines::new(&lines).start_gain(), 201);
+        assert_eq!(Lines::new(&lines).finest_step(0..FRAME_LINES), 201);
     }
 
     fn noise(seed: u64) -> [f64; FRAME_LINES] {
@@ -1390,84 +1235,9 @@ mod tests {
         })
     }
 
-    /// The first run of the inner loop with every scalefactor 0.
-    fn flat(lines: &[f64; FRAME_LINES], fs: SamplingFrequency, available: u32) -> CodedChannel {
-        let mut counting = Counting::new(
-            Lines::new(lines),
-            ChannelCoding::single(Windows::LONG_SINE, fs, available),
-        );
-        let (gain, band_limit) = first_inner_loop(&mut counting);
-        counting.into_channel(gain, band_limit)
-    }
-
-    #[test]
-    fn the_loop_finds_the_smallest_step_that_fits_or_the_next() {
-        let fs = SamplingFrequency::Hz44100;
-        for (seed, available) in [(1, 100), (2, 400), (3, 1500), (4, 4000), (5, 12_000)] {
-            let lines = noise(seed);
-            let channel = flat(&lines, fs, available);
-            assert!(channel.bits(false) <= available, "{available}");
-            let mut counting = Counting::new(
-                Lines::new(&lines),
-                ChannelCoding::single(Windows::LONG_SINE, fs, available),
-            );
-            let start = counting.lines.start_gain();
-            let smallest = (start..=u8::MAX)
-                .find(|&gain| counting.count_at(gain, MAX_BANDS))
-                .unwrap();
-            let gain = channel.global_gain();
-            assert!(
-                (smallest..=smallest + 1).contains(&gain),
-                "{available}: {gain}, {smallest}"
-            );
-            assert!(gain > start + 1, "{available}: the loop ran");
-        }
-    }
-
-    /// Where the steps that fit are those from one up, the successive
-    /// approximation of the first run ends at it or the one above it, from
-    /// every start at or below it.
-    #[test]
-    fn the_first_approximation_ends_at_the_smallest_step_that_fits_or_the_next() {
-        for floor in 0..=u8::MAX {
-            for smallest in floor..=u8::MAX {
-                let gain =
-                    successive_approximation(floor, floor, FIRST_CHANGE, |gain| gain >= smallest)
-                        .unwrap();
-                assert!(
-                    gain == smallest || u16::from(gain) == u16::from(smallest) + 1,
-                    "{floor} {smallest}: {gain}"
-                );
-            }
-        }
-    }
-
-    /// The first run ends where the successive approximation from the start
-    /// step does.
-    #[test]
-    fn the_first_run_ends_where_the_successive_approximation_does() {
-        let fs = SamplingFrequency::Hz44100;
-        for (seed, available) in [(1, 100), (2, 400), (3, 1500), (4, 4000), (5, 12_000)] {
-            let lines = noise(seed);
-            let counting = || {
-                Counting::new(
-                    Lines::new(&lines),
-                    ChannelCoding::single(Windows::LONG_SINE, fs, available),
-                )
-            };
-            let mut approximated = counting();
-            let start = approximated.lines.start_gain();
-            let expected = inner_loop(&mut approximated, start, FIRST_CHANGE).unwrap();
-            assert_eq!(first_inner_loop(&mut counting()), (expected, MAX_BANDS));
-        }
-    }
-
-    #[test]
-    fn plenty_of_bits_leave_the_start_step() {
-        let fs = SamplingFrequency::Hz48000;
-        let lines = noise(2);
-        let channel = flat(&lines, fs, 1 << 20);
-        assert_eq!(channel.global_gain(), Lines::new(&lines).start_gain());
+    /// The lines as the loops code them, each band allowed the same noise.
+    fn coded(lines: &[f64; FRAME_LINES], coding: ChannelCoding<'_>) -> CodedChannel {
+        crate::loops::quantize_channel(lines, &UNWEIGHTED, &[[1.0; MAX_BANDS]], coding)
     }
 
     #[test]
@@ -1476,7 +1246,10 @@ mod tests {
         let lines = spectrum(|i| if i % 2 == 0 { 1e14 } else { -1e14 });
         let silent = CodedChannel::silent(Windows::LONG_SINE, fs).bits(false);
         for available in [silent, silent + 30, 300] {
-            let channel = flat(&lines, fs, available);
+            let channel = coded(
+                &lines,
+                ChannelCoding::single(Windows::LONG_SINE, fs, available),
+            );
             assert!(channel.bits(false) <= available);
             assert!(channel.max_sfb() < 40);
             if channel.max_sfb() > 0 {
@@ -1503,9 +1276,7 @@ mod tests {
                 noise: Some(&noise),
                 ..ChannelCoding::single(windows, fs, available)
             };
-            let mut counting = Counting::new(Lines::new(&lines), coding);
-            let (gain, band_limit) = first_inner_loop(&mut counting);
-            let channel = counting.into_channel(gain, band_limit);
+            let channel = coded(&lines, coding);
             assert!(channel.bits(false) <= available, "{available}");
             let (group, _) = channel.groups().next().expect("a group");
             let noise_bands = (group.sections.bands_with_values())
@@ -1570,8 +1341,8 @@ mod tests {
             ChannelCoding::single(Windows::LONG_SINE, fs, 1 << 20),
         );
         assert!(counting.count_at(140, MAX_BANDS));
-        // Changed after the count, as the outer loop restores them: the
-        // channel is counted again with them.
+        // Changed after the count: the channel is counted again with
+        // them.
         counting.scalefactors[0][3] = 2;
         let channel = counting.into_channel(140, MAX_BANDS);
         let (group, _) = channel.groups().next().unwrap();
@@ -1631,27 +1402,25 @@ mod tests {
         assert_eq!(w.bit_len() as u32, clipped.bits(false));
     }
 
-    /// The loops fit the bits available with clipping as without, at a
-    /// step no coarser, and never clip short windows.
+    /// The loops fit the bits available with clipping as without, and never
+    /// clip short windows.
     #[test]
     fn clipping_fits_the_bits_available() {
         use crate::window::{Grouping, WindowSequence, WindowShape};
         let fs = SamplingFrequency::Hz44100;
         let lines = sparse_peaks();
         let mut pulses = 0;
-        for available in [300, 600, 900, 1500] {
+        for available in (300..4000).step_by(100) {
             let coded = |on: bool| {
                 let coding = ChannelCoding {
                     spectrum_clipping: on,
                     ..ChannelCoding::single(Windows::LONG_SINE, fs, available)
                 };
-                let mut counting = Counting::new(Lines::new(&lines), coding);
-                let (gain, band_limit) = first_inner_loop(&mut counting);
-                counting.into_channel(gain, band_limit)
+                super::tests::coded(&lines, coding)
             };
             let (plain, clipped) = (coded(false), coded(true));
+            assert!(plain.bits(false) <= available, "{available}");
             assert!(clipped.bits(false) <= available, "{available}");
-            assert!(clipped.global_gain() <= plain.global_gain(), "{available}");
             pulses += usize::from(clipped.pulses().is_present());
         }
         assert!(pulses > 0);
@@ -1683,7 +1452,9 @@ mod tests {
                 _ => edge * ((8.0 * uniform()).floor() + 0.5945).powf(4.0 / 3.0),
             });
             let weights: [f64; 16] = std::array::from_fn(|_| 0.1 + uniform());
-            for step in Lines::new(&std::array::from_fn(|i| lines[i % 16])).start_gain()..=255 {
+            for step in Lines::new(&std::array::from_fn(|i| lines[i % 16]))
+                .finest_step(0..FRAME_LINES)..=255
+            {
                 let distortion: f64 = (lines.iter().zip(&weights))
                     .map(|(&x, w)| restoration_error(x, step).powi(2) * w)
                     .sum();

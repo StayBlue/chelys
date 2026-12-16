@@ -48,6 +48,11 @@ fn codeword(difference: i32) -> Option<Codeword> {
     SCALEFACTOR_CODEWORDS.get(index).copied()
 }
 
+/// The bits of the codeword of a difference of scalefactors, if it has one.
+pub fn difference_bits(difference: i32) -> Option<u32> {
+    codeword(difference).map(|codeword| codeword.len)
+}
+
 /// The bits of the codeword of a difference of 0, which a band of zeros
 /// costs in a section with a spectrum codebook.
 pub(super) const REPEATED_BITS: u32 = SCALEFACTOR_CODEWORDS[(0 - INDEX_OFFSET) as usize].len;

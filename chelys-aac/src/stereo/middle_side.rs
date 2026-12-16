@@ -65,7 +65,9 @@ pub fn matrix(
 /// take as many bits, as where all four channels' bands quantize to zero.
 /// Such bands take the coding of all the others where they agree, so that
 /// no flag need be sent for each band (see [`MsMask::present`]), and else
-/// left and right.
+/// left and right. A band silent in one channel alone is coded left and
+/// right, whatever it takes: as middle and side, the silent channel would
+/// decode to the difference of the two's noise.
 ///
 /// Spec gap: Annex C does not say how M/S stereo and temporal noise
 /// shaping combine, whose filters the decoder applies to each channel after
@@ -136,6 +138,11 @@ pub fn choose(
         });
         if g == 0 {
             band_needs[sfb] = Some(needs);
+        }
+        let silent = |c: usize| lines[c][range.clone()].iter().all(|&x| x == 0.0);
+        if silent(0) != silent(1) {
+            any_left_right = true;
+            continue;
         }
         let [l, r, m, s] = needs.map(|need| need.bits);
         let (left_right, mid_side) = (l + r, m + s);

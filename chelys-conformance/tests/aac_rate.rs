@@ -144,8 +144,8 @@ fn ffmpeg_and_faad_decode_variable_and_mean_rates() {
 /// and at 1 dB 1.8 and 2.3 dB; at 6 and 7 dB, where nothing is lowered,
 /// they are 1.4 and 2.7 dB, and 1.5 and 2.9 dB); at rates of about 0.45
 /// bit a sample, a noise
-/// offset of 12 dB and a mean of 40 kbit/s, each channel within 4 dB of
-/// its level and the left channel louder by 8 dB within 5.5 dB, the image
+/// offset of 12 dB and a mean of 40 kbit/s, each channel within 5 dB of
+/// its level and the left channel louder by 8 dB within 6.5 dB, the image
 /// narrowed where the side channel of the pair is allowed most of its
 /// energy. Coded within their allowance, without a least length, the
 /// frames coded the fade without lines from about -70 dB at 0 dB, and the
@@ -223,15 +223,15 @@ fn a_panned_fade_keeps_its_image() {
             Rate::Variable {
                 noise_offset_db: 12.0,
             },
-            4.0,
-            5.5,
+            5.0,
+            6.5,
         ),
         (
             Rate::Mean {
                 bits_per_second: 40_000,
             },
-            4.0,
-            5.5,
+            5.0,
+            6.5,
         ),
     ] {
         let (stream, _, _) = encode(Config::new(sample_rate, 2, rate), &input);

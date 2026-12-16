@@ -10,11 +10,12 @@
 //! of [`CALIBRATION_LEVELS`] are the offsets whose mean grade over its 51
 //! tracks of nine kinds of music meets each level's target, interpolated
 //! between offsets of -9 to 12 dB swept in steps of 1.5 to 3 dB, and
-//! rounded to 0.1 dB. They were calibrated again once the outer loop
-//! stopped where its excess no longer fell (see
-//! [`STALLED_ITERATIONS`](crate::loops::outer::STALLED_ITERATIONS)), which
-//! raised the grades at each offset: before, the levels were 0.2 to 0.4 dB
-//! lower in stereo, and 0.3 to 0.6 dB in one channel.
+//! rounded to 0.1 dB. They were calibrated again once the outer
+//! loop of Annex C, which shaped the noise then (see
+//! [`choose_steps`](crate::loops::steps::choose_steps)), stopped where its
+//! excess over the allowance no longer fell, which raised the grades at
+//! each offset: before, the levels were 0.2 to 0.4 dB lower in stereo, and
+//! 0.3 to 0.6 dB in one channel.
 
 use chelys_core::__private::calibration::{self, CALIBRATION_LEVELS};
 
