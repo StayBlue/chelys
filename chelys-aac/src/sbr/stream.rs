@@ -287,11 +287,11 @@ impl SbrStreamEncoder {
     /// ([`StreamConfig::max_sbr_bits`]), so that the core can be coded
     /// whatever its reservoir holds; shared by the elements in proportion
     /// to their channels, each share at most what one fill element holds
-    /// ([`SbrFill::MAX_BITS`]). A payload over its element's share is estimated
-    /// again with one envelope of low resolution, and over it still, made
-    /// flat, of bits that do not depend on the signal (see
-    /// [`ElementEncoder::frame`]); a rate whose shares cannot carry the
-    /// flat payloads with a header is refused.
+    /// ([`SbrFill::MAX_BITS`]). A payload of four envelopes that takes more
+    /// than 0.45 of its element's share is estimated again with one, and,
+    /// over the share still, made flat, of bits that do not depend on the
+    /// signal (see [`ElementEncoder::frame`]); a rate whose shares cannot
+    /// carry the flat payloads with a header is refused.
     pub fn new(core: StreamConfig, header: Header) -> Result<Self, ConfigError> {
         Self::with_ps(core, header, None)
     }
@@ -352,11 +352,12 @@ impl SbrStreamEncoder {
         }
         let bands = BandTables::new(fs_sbr, header.bands).map_err(ConfigError::Bands)?;
         let kinds = core.channel_configuration.elements();
-        // The shares bind at the lowest rates only: at 44.1 kHz, on 15
-        // tracks of the tuning set in stereo at 32 to 64 kbit/s and mono at
-        // 24, the payloads took 122 to 221 bits a frame on average and 367
-        // at most, against shares of 1024 to 2167 bits, so that drawing on
-        // the reservoir for them would change no payload.
+        // The shares, and the 0.45 of them that four envelopes may take,
+        // bind at the lowest rates only: at 44.1 kHz, on 15 tracks of the
+        // tuning set in stereo at 32 to 64 kbit/s and mono at 24, the
+        // payloads took 122 to 221 bits a frame on average and 367 at most,
+        // against shares of 1024 to 2167 bits, so that drawing on the
+        // reservoir for them would change no payload.
         let max_sbr_bits = u64::from(core.max_sbr_bits());
         let sbr_channels: u64 = (kinds.iter())
             .filter(|&&kind| kind != ElementKind::Lfe)

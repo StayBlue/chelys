@@ -219,16 +219,17 @@ impl ElementEncoder {
     /// [`SbrFill::bits`]), carrying `ps` where given, and the `ps_data()`
     /// it carries: none for a low frequency enhancement channel.
     ///
-    /// A payload of four envelopes that takes more than `budget`, or more
-    /// than one fill element holds, is estimated again with one envelope, as
-    /// that of a [silent](Self::is_silent) frame is at first, and, if that
-    /// takes more too, made [flat](Self::flat_bits), its values not depending
-    /// on the signal, with `ps`; then, or where `ps` takes more than
-    /// [`MAX_PS_BITS`], with a [flat header](PsData::flat_header) in place
-    /// of a `ps` that has a header and one that [holds](PsData::hold) the
-    /// parameters before in place of one that has none, of bits that do
-    /// not depend on the signal. The caller keeps `budget` at or above the
-    /// bits of a flat payload with a header.
+    /// A payload of four envelopes that takes more than [`GRID_SHARE`] of
+    /// `budget` is estimated again with one envelope, as that of a
+    /// [silent](Self::is_silent) frame is at first, and, if that takes more
+    /// than `budget`, or more than one fill element holds, made
+    /// [flat](Self::flat_bits), its values not depending on the signal,
+    /// with `ps`; then, or where `ps` takes more than [`MAX_PS_BITS`], with
+    /// a [flat header](PsData::flat_header) in place of a `ps` that has a
+    /// header and one that [holds](PsData::hold) the parameters before in
+    /// place of one that has none, of bits that do not depend on the
+    /// signal. The caller keeps `budget` at or above the bits of a flat
+    /// payload with a header.
     ///
     /// # Panics
     ///
@@ -266,11 +267,15 @@ impl ElementEncoder {
         // extension holds is not sent.
         let mut plan = None;
         if ps.is_none_or(|ps| ps.bits() <= MAX_PS_BITS) {
-            let plans = [(GRID, false), (ONE_ENVELOPE, false), (ONE_ENVELOPE, true)];
+            let plans = [
+                (GRID, false, (f64::from(budget) * GRID_SHARE) as u32),
+                (ONE_ENVELOPE, false, budget),
+                (ONE_ENVELOPE, true, budget),
+            ];
             let skipped = usize::from(Self::is_silent(&analyses, bands));
-            for (grid, flat) in &plans[skipped..] {
+            for (grid, flat, most) in &plans[skipped..] {
                 let next = self.plan(&analyses, grid, header, bands, send, *flat, ps);
-                if next.bits() <= budget {
+                if next.bits() <= *most {
                     plan = Some(next);
                     break;
                 }
@@ -475,7 +480,7 @@ impl Plan {
 
 /// The grid of a frame, of each of its channels: `FIXFIX`, of four
 /// envelopes of low frequency resolution; but [`ONE_ENVELOPE`] where the frame
-/// is silent or its bits do not hold four.
+/// is silent or four take too much of its bits (see [`GRID_SHARE`]).
 ///
 /// Spec reading: 4.B.18.3 has an analysis of the input "used to choose the
 /// appropriate time/frequency resolution of the current SBR frame", without
@@ -503,8 +508,27 @@ const GRID: Grid = Grid::FixFix {
     freq_res: false,
 };
 
-/// The grid of a frame that is silent, or whose bits do not hold a payload of
-/// [`GRID`]: of one envelope of low resolution.
+/// The most of its budget, the bits that its element's lines and SBR share,
+/// that a payload of [`GRID`] takes: one that would take more is of
+/// [`ONE_ENVELOPE`].
+//
+// Spec gap: 4.B.18 leaves the split of the bits between the AAC core and SBR
+// to the encoder. A payload takes about as many bits at every rate, and the
+// steps, which are all that a mean rate is steered by, make none shorter:
+// with four envelopes wherever the budget held them, 120 s of music in stereo
+// at 44.1 kHz ran 10% over a mean of 7 kbit/s, and at constant rates of 8 to
+// 12 kbit/s many frames were left without lines. Graded with PEAQ (black
+// box) on 15 tracks of the tuning set, against no such limit, this one gained
+// 0.02 in stereo at 12 kbit/s and in mono at 8, and 0.11 and 0.03 with
+// parametric stereo at 8 and 10, lost 0.05 in stereo at 10, where PEAQ grades
+// frames without lines above those with them, and moved the rates of 11
+// to 16 otherwise by less than 0.01. A limit of 0.4 gained up to 0.05 more at
+// 8 to 12, but lost 0.03 with parametric stereo at 16, and reached frames
+// at 24 kbit/s, which this one leaves as they are; a third lost 0.08 at 16.
+const GRID_SHARE: f64 = 0.45;
+
+/// The grid of a frame that is silent, or whose payload of [`GRID`] would
+/// take too much of its bits: of one envelope of low resolution.
 const ONE_ENVELOPE: Grid = Grid::FixFix {
     envelopes: 1,
     freq_res: false,
@@ -1053,6 +1077,25 @@ mod tests {
         assert!(ElementEncoder::flat_bits(ElementKind::Single, &header, &bands, None) < one);
         let (fill, _) = encoder.frame(n, &header, &bands, true, one, None).unwrap();
         assert_eq!(fill.bits(), one);
+    }
+
+    /// A frame is sent four envelopes up to [`GRID_SHARE`] of its budget, and
+    /// one above that, though the budget holds four.
+    #[test]
+    fn four_envelopes_take_at_most_their_share_of_the_budget() {
+        let (header, bands) = (Header::new(parameters(), false), tables());
+        for kind in [ElementKind::Single, ElementKind::Pair] {
+            let sent = |budget| {
+                let (mut encoder, n) = ready(kind, |c, i| noise(0.1, c, i));
+                let (fill, _) = (encoder.frame(n, &header, &bands, true, budget, None)).unwrap();
+                fill.bits()
+            };
+            let (encoder, n) = ready(kind, |c, i| noise(0.1, c, i));
+            let [four, one] = [GRID, ONE_ENVELOPE].map(|grid| plan_of(&encoder, n, &grid).bits());
+            let least = (f64::from(four) / GRID_SHARE).ceil() as u32;
+            assert!(four < least && one < four, "{kind:?}");
+            assert_eq!([sent(least), sent(least - 1), sent(four)], [four, one, one]);
+        }
     }
 
     /// Silence, and noise too faint to be sent at more than the least level,
