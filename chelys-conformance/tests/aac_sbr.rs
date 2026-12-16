@@ -703,6 +703,93 @@ fn ffmpeg_and_faad_decode_a_tone_over_a_silent_core_at_its_level() {
     }
 }
 
+/// Harmonics of one tone, several to some of the envelopes' bands, decode at
+/// about their level: none is lost to a sinusoid added for its neighbour, to
+/// whose band the decoder adds nothing else.
+#[test]
+fn ffmpeg_and_faad_decode_the_harmonics_beside_a_missing_tone() {
+    for (fs, bits_per_second, fundamental) in [(48_000, 64_000, 1333.0), (44_100, 48_000, 900.0)] {
+        let (config, header, _) = by_default(fs, 2, bits_per_second, true);
+        let len = 3 * fs as usize;
+        let quiet = noise(len, 3);
+        let input: Vec<f64> = (0..len)
+            .map(|t| {
+                let phase = TAU * fundamental * t as f64 / f64::from(fs);
+                let harmonics = (1..)
+                    .take_while(|&h| f64::from(h) * fundamental < 17_500.0)
+                    .map(|h| 0.2 / f64::from(h).sqrt() * (f64::from(h) * phase).sin());
+                0.5 * harmonics.sum::<f64>() + 0.001 * quiet[t]
+            })
+            .collect();
+        let mut encoder = SbrStreamEncoder::new(config, header).unwrap();
+        let mut stream = Vec::new();
+        encoder.encode(&[&input[..], &input], &mut stream);
+        encoder.finish(&mut stream);
+        let from = fs as usize / 2;
+        let line = |hz: f64| (hz * 65536.0 / f64::from(fs)).round() as usize;
+        // What lies nearer to a harmonic than to another.
+        let near = |s: &[f64], hz: f64| {
+            let reach = fundamental / 2.0;
+            s[line(hz - reach)..line(hz + reach)].iter().sum::<f64>()
+        };
+        let original = spectrum(&input, from);
+        for (name, decode) in [
+            ("ffmpeg", ffmpeg_decode as fn(&[u8]) -> _),
+            ("faad", faad_decode),
+        ] {
+            let (decoded, _, channels) = decode(&stream);
+            assert_eq!(decoded.diagnostics, "", "{name}");
+            let s = spectrum(&channel(&decoded.samples, channels, 0), DELAY + from);
+            for hz in (1..)
+                .map(|h| f64::from(h) * fundamental)
+                .skip_while(|&hz| hz < 9000.0)
+                .take_while(|&hz| hz < 16_000.0)
+            {
+                let level = 10.0 * (near(&s, hz) / near(&original, hz)).log10();
+                assert!(
+                    level.abs() < 10.0,
+                    "{name}, {fs} Hz, {hz} Hz: {level:.1} dB"
+                );
+            }
+        }
+    }
+}
+
+/// Lone tones just above a low crossover, less than a third of a subband
+/// apart, decode at about their level at the lowest rate graded, where SBR's
+/// first two bands of low resolution are of 2 and 3 subbands, which a tone and
+/// what it leaks into fill.
+#[test]
+fn ffmpeg_decodes_lone_tones_near_a_low_crossover_at_their_level() {
+    let fs = 44_100;
+    let (config, header, bands) = by_default(fs, 2, 32_000, true);
+    let subband = f64::from(fs) / 128.0;
+    assert!(bands.low[2] - bands.low[0] <= 5, "{:?}", bands.low);
+    let narrow = bands.low[2] as f64 * subband;
+    let above = |s: &[f64]| {
+        s[(3000.0 * 65536.0 / f64::from(fs)) as usize..]
+            .iter()
+            .sum::<f64>()
+    };
+    let mut hz = bands.kx() as f64 * subband;
+    while hz < narrow {
+        let len = 2 * fs as usize;
+        let input: Vec<f64> = (0..len + 4096)
+            .map(|t| 0.1 * (TAU * hz * t as f64 / f64::from(fs)).sin())
+            .collect();
+        let mut encoder = SbrStreamEncoder::new(config, header).unwrap();
+        let mut stream = Vec::new();
+        encoder.encode(&[&input[..], &input], &mut stream);
+        encoder.finish(&mut stream);
+        let (decoded, _, channels) = ffmpeg_decode(&stream);
+        assert_eq!(decoded.diagnostics, "");
+        let decoded = spectrum(&channel(&decoded.samples, channels, 0), DELAY + 16_384);
+        let level = 10.0 * (above(&decoded) / above(&spectrum(&input, 16_384))).log10();
+        assert!(level.abs() < 5.0, "{hz:.0} Hz: {level:.1} dB");
+        hz += 103.0;
+    }
+}
+
 /// Steady tones in the core beside clicks, whose frames are coded with short
 /// windows, grouped, keep their level: the lines the core leaves to SBR are
 /// left out of each window, not of the order the lines are sent in, where

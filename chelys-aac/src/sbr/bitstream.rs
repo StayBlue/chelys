@@ -123,7 +123,7 @@ impl Header {
 /// 4.6.18.3.3): its class, the borders of its envelopes, and each
 /// envelope's frequency resolution, high where set.
 ///
-/// The encoder sends `FIXFIX` only (see `choose_grid`); the variable
+/// The encoder sends `FIXFIX` only (see `GRID`); the variable
 /// grids are written, and read back, in the tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(test, feature = "unstable")), allow(dead_code))]

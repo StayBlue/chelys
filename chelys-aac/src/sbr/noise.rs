@@ -424,7 +424,8 @@ pub const HELD_TONE: (f64, f64) = (4.0, 2.0);
 /// For each band of high resolution of a channel, whether the original
 /// holds a strong tone over the frame that the band generated with the
 /// levels `modes` sent misses, so that it is sent as a sinusoid to add;
-/// `held` those the frame before sent.
+/// `held` those the frame before sent, and `table` the borders of the
+/// frame's envelope bands.
 ///
 /// Spec gap: 4.B.18.5 has the encoder assess "where a strong tonal
 /// component will be missing after the HF generation", in each band of
@@ -434,11 +435,19 @@ pub const HELD_TONE: (f64, f64) = (4.0, 2.0);
 /// as the noise beside it times [`MISSING_TONE`]'s first value and `1 +`
 /// it is its second value times `1 +` the generated band's, or
 /// [`HELD_TONE`]'s where the frame before sent it.
+///
+/// The decoder turns the generated band down to the noise floor in all of
+/// the envelope band that a sinusoid lies in, `S_Mapped` (4.6.18.7.2 and
+/// 4.6.18.7.5), which at low resolution holds further bands of high
+/// resolution. So the tone must be as strong, by the same first value,
+/// against all else that the envelope band holds: a band of several tones is
+/// better left to the patch, at its level, than sent as one of them.
 pub fn missing_tones(
     channel: &ChannelAnalysis,
     modes: &[u8],
     bands: &BandTables,
     held: &[bool],
+    table: &[usize],
 ) -> Vec<bool> {
     // Every subband, those beside the SBR range too: a tone just below kx
     // or just above k2 leaks into the range's edge bands.
@@ -452,6 +461,12 @@ pub fn missing_tones(
                 .position(|w| w[0] <= low && low < w[1])
                 .expect("a band of high resolution within a noise band");
             let (original, generated) = tones(&[channel], low..high, modes[band], 0, FRAME);
+            let envelope_band = (table.windows(2))
+                .find(|w| w[0] <= low && low < w[1])
+                .expect("a band of high resolution within an envelope band");
+            let peak = (low..high)
+                .max_by(|&a, &b| energy[a].total_cmp(&energy[b]))
+                .expect("a band of a subband at least");
             let (least, ratio) = if held.get(i) == Some(&true) {
                 HELD_TONE
             } else {
@@ -459,7 +474,8 @@ pub fn missing_tones(
             };
             original >= least
                 && 1.0 + original >= ratio * (1.0 + generated)
-                && near_the_middle(&energy, low, high)
+                && near_the_middle(&energy, peak, low, high)
+                && stands_out(&energy, peak, envelope_band[0]..envelope_band[1], least)
         })
         .collect()
 }
@@ -469,15 +485,22 @@ pub fn missing_tones(
 /// lie at to be sent as one.
 const MIDDLE_REACH: usize = 1;
 
-/// Whether the strongest of the subbands `low..high` of `energy` (each
-/// subband's over the frame, from 0) is within [`MIDDLE_REACH`] of the
+/// Whether a tone in the subband `peak`, which its neighbours share, is at
+/// least `least` times as strong as the rest of `subbands`, of `energy` (each
+/// subband's over the frame, from 0): always where there is no rest, as in
+/// the narrow bands beside a low `kx`.
+fn stands_out(energy: &[f64], peak: usize, subbands: std::ops::Range<usize>, least: f64) -> bool {
+    let (tone, rest): (Vec<usize>, Vec<usize>) = subbands.partition(|k| k.abs_diff(peak) <= 1);
+    let sum = |subbands: Vec<usize>| subbands.into_iter().map(|k| energy[k]).sum::<f64>();
+    sum(tone) >= least * sum(rest)
+}
+
+/// Whether `peak`, the strongest of the subbands `low..high` of `energy`
+/// (each subband's over the frame, from 0), is within [`MIDDLE_REACH`] of the
 /// band's middle, and not the edge of a stronger subband outside the
 /// band, whose tone would then be another band's, or the core's or beyond
 /// the SBR range.
-fn near_the_middle(energy: &[f64], low: usize, high: usize) -> bool {
-    let peak = (low..high)
-        .max_by(|&a, &b| energy[a].total_cmp(&energy[b]))
-        .expect("a band of a subband at least");
+fn near_the_middle(energy: &[f64], peak: usize, low: usize, high: usize) -> bool {
     let middle = (low + high) / 2;
     let beyond = |k: Option<usize>| {
         k.and_then(|k| energy.get(k))
@@ -661,8 +684,14 @@ mod tests {
     }
 
     /// The bands of high resolution in which a frame whose subbands below
-    /// `kx` are `low` and above it `high` has a tone the patch lacks.
+    /// `kx` are `low` and above it `high` has a tone the patch lacks, its
+    /// envelopes of high resolution.
     fn missing(low: &[f64], high: &[f64], t: &BandTables) -> Vec<bool> {
+        missing_at(low, high, t, &t.high)
+    }
+
+    /// As [`missing`], the borders of its envelope bands `table`.
+    fn missing_at(low: &[f64], high: &[f64], t: &BandTables, table: &[usize]) -> Vec<bool> {
         let (low, mut x) = (analyze(low), analyze(high));
         for (row, low) in x.iter_mut().zip(&low) {
             row[..t.kx()].copy_from_slice(&low[..t.kx()]);
@@ -670,7 +699,7 @@ mod tests {
         let frame = &x[20..20 + WINDOW];
         let channel = ChannelAnalysis::new(frame, &InverseFiltering::default(), t);
         let modes = inverse_filtering(&[&channel], t);
-        missing_tones(&channel, &modes, t, &[])
+        missing_tones(&channel, &modes, t, &[], table)
     }
 
     /// Noise with a tone at the centre of subband `k`.
@@ -698,6 +727,61 @@ mod tests {
         assert_eq!(flags, expected);
         assert!(!missing(&low, &noise(len, 8), &t).contains(&true));
         assert!(!missing(&low, &noise_and_tone(len, 39), &t).contains(&true));
+    }
+
+    /// Two tones alike, at the middles of the two bands of high resolution
+    /// of one band of low resolution, are both missing in envelopes of high
+    /// resolution, and neither in those of low resolution, where either's
+    /// sinusoid would take the other's band; one of them alone is missing in
+    /// both.
+    #[test]
+    fn a_tone_beside_another_in_its_envelope_band_is_not_missing() {
+        let t = tables();
+        let len = 64 * 64;
+        let low = noise(len, 7);
+        let pair = (t.low.windows(2))
+            .find_map(|w| {
+                let i = t.high.iter().position(|&k| k == w[0])?;
+                let wide = |i: usize| t.high[i + 1] - t.high[i] >= 4;
+                (t.high.get(i + 2) == Some(&w[1]) && wide(i) && wide(i + 1)).then_some([i, i + 1])
+            })
+            .expect("a band of low resolution of two wide ones");
+        let tone = |i: usize| tone_at(len, ((t.high[i] + t.high[i + 1]) / 2) as f64 + 0.5);
+        let [a, b] = pair.map(tone);
+        let both: Vec<f64> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
+        let found = |high: &[f64], table: &[usize]| {
+            let flags = missing_at(&low, high, &t, table);
+            pair.map(|i| flags[i])
+        };
+        assert_eq!(found(&both, &t.high), [true, true]);
+        assert_eq!(found(&both, &t.low), [false, false]);
+        for table in [&t.high, &t.low] {
+            assert_eq!(found(&a, table), [true, false]);
+        }
+    }
+
+    /// A tone at the middle of any band of high resolution, over a silent
+    /// low band, is missing in envelopes of either resolution, in the
+    /// narrowest bands too, which it and what it leaks into fill: at the SBR
+    /// range of the lowest rates, whose first bands of low resolution are of
+    /// 2 and 3 subbands.
+    #[test]
+    fn a_tone_alone_is_missing_in_the_narrowest_bands() {
+        let t = tables_from(44_100, 2, 17, 51);
+        assert_eq!(t.low[..3], [17, 19, 22]);
+        let len = 64 * 64;
+        for band in 0..t.n_high() {
+            let middle = (t.high[band] + t.high[band + 1]) / 2;
+            let input: Vec<f64> = (0..len)
+                .map(|n| 0.1 * (TAU * (middle as f64 + 0.5) / 128.0 * n as f64).sin())
+                .collect();
+            for table in [&t.high, &t.low] {
+                assert!(
+                    missing_at(&input, &input, &t, table)[band],
+                    "{middle}, {table:?}"
+                );
+            }
+        }
     }
 
     /// The tables at `fs` with `freq_scale` whose SBR range is `kx..k2`.

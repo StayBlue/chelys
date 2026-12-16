@@ -1138,15 +1138,14 @@ mod tests {
         }
     }
 
-    /// A pair whose high bands are tones in every third subband, the
-    /// subbands moved each half frame, louder in each channel by turns,
-    /// asks for payloads of two envelopes of 48 bands of high resolution
-    /// per channel, some longer than a fill element holds. At 32 kHz, at
-    /// the lowest rate accepted and at 64 kbit/s, whose share for SBR is
-    /// more than a fill element holds, those fall back to fewer bits, and
+    /// A pair whose high bands are tones in every other band of low
+    /// resolution, of two subbands, the bands moved each quarter of a frame,
+    /// louder in each channel by turns, asks for payloads of four envelopes
+    /// of 24 bands per channel. At 32 kHz, at the lowest rate accepted, some
+    /// take more than the share for SBR, and fall back to fewer bits, and
     /// every frame is coded.
     #[test]
-    fn a_payload_longer_than_a_fill_element_falls_back() {
+    fn a_payload_over_its_share_falls_back() {
         let header = Header::new(
             BandParameters {
                 start_freq: 4,
@@ -1165,14 +1164,14 @@ mod tests {
         let bands = BandTables::new(32_000, header.bands).unwrap();
         assert_eq!((bands.kx(), bands.n_high()), (16, 48));
         let len = 12 * 2 * FRAME_SAMPLES;
-        let half = FRAME_SAMPLES;
-        // Half frames that line up with the frames' halves, and a raised
-        // cosine of 256 samples from one to the next.
-        let (shift, fade) = (384, 256);
-        // The tones of channel c in half frame h, with Schroeder's phases.
+        let quarter = FRAME_SAMPLES / 2;
+        // Quarters that line up with the frames', and a raised cosine of
+        // 128 samples from one to the next.
+        let (shift, fade) = (384, 128);
+        // The tones of channel c in quarter h, with Schroeder's phases.
         let tones = |c: usize, h: usize, t: usize| -> f64 {
             (16..64)
-                .filter(|k| (k + h + c) % 3 == 0)
+                .filter(|k| (k / 2 / c + h) % 2 == 0)
                 .map(|k| {
                     let phase = PI * (k * k) as f64 / 64.0;
                     (TAU * (k as f64 + 0.5) * t as f64 / 128.0 + phase).cos()
@@ -1180,15 +1179,15 @@ mod tests {
                 .sum()
         };
         let channel = |c: usize, gains: [f64; 2]| -> Vec<f64> {
-            let half_frame = |h: usize, t: usize| gains[h % 2] * tones(c, h, t);
+            let in_quarter = |h: usize, t: usize| gains[h % 2] * tones(c, h, t);
             let x: Vec<f64> = (0..len)
                 .map(|t| {
-                    let (h, into) = ((t + shift) / half, (t + shift) % half);
+                    let (h, into) = ((t + shift) / quarter, (t + shift) % quarter);
                     if h == 0 || into >= fade {
-                        return half_frame(h, t);
+                        return in_quarter(h, t);
                     }
                     let w = 0.5 - 0.5 * (PI * into as f64 / fade as f64).cos();
-                    w * half_frame(h, t) + (1.0 - w) * half_frame(h - 1, t)
+                    w * in_quarter(h, t) + (1.0 - w) * in_quarter(h - 1, t)
                 })
                 .collect();
             let peak = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
@@ -1198,28 +1197,24 @@ mod tests {
         let min = (1..200_000)
             .find(|&bits| SbrStreamEncoder::new(at(bits), header).is_ok())
             .unwrap();
-        for bits_per_second in [min, 64_000] {
-            let (frames, _) = encode_with(&channels, at(bits_per_second), header, 4096);
-            let data = payloads(&frames, true, header, SamplingFrequency::Hz16000);
-            // One envelope of low resolution: what no grid chosen is.
-            let one = |g: &Grid| g.envelopes() == 1 && !g.freq_res(0);
-            assert!(
-                data.iter().any(|d| match d {
-                    ElementData::Single(g, _) | ElementData::Coupled(g, _) => one(g),
-                    ElementData::Independent(g, _) => g.iter().all(one),
-                }),
-                "{bits_per_second} bit/s: no payload fell back"
-            );
-        }
+        let (frames, _) = encode_with(&channels, at(min), header, 4096);
+        let data = payloads(&frames, true, header, SamplingFrequency::Hz16000);
+        // One envelope: what no frame is first given.
+        let one = |g: &Grid| g.envelopes() == 1 && !g.freq_res(0);
+        assert!(
+            data.iter().any(|d| match d {
+                ElementData::Single(g, _) | ElementData::Coupled(g, _) => one(g),
+                ElementData::Independent(g, _) => g.iter().all(one),
+            }),
+            "{min} bit/s: no payload fell back"
+        );
     }
 
-    /// Under a header of 3.0 dB steps, a pair whose channels' grids would
-    /// disagree on setting `bs_amp_res` to 0 is coded with grids that
-    /// agree, and with 3.0 dB steps elsewhere.
+    /// Under a header of 3.0 dB steps, a pair is coded with grids that agree
+    /// on setting `bs_amp_res` to 0, and with 3.0 dB steps.
     #[test]
     fn a_pair_is_coded_with_unambiguous_amp_res() {
         let len = 44_100 * 2;
-        // A steady channel, of one envelope, and one of bursts, of four.
         let steady: Vec<f64> = noise(len, 11).iter().map(|x| 0.1 * x).collect();
         let bursts = signal(len, 12, 0);
         let header = Header {
@@ -1233,18 +1228,12 @@ mod tests {
             4096,
         );
         let data = payloads(&frames, true, header, SamplingFrequency::Hz22050);
-        let mut promoted = 0;
-        for d in &data {
-            assert!(d.amp_res_is_unambiguous(true), "{d:?}");
-            if let ElementData::Independent([g0, g1], _) = d {
-                let two = |g: &Grid| matches!(g, Grid::FixFix { envelopes: 2, .. });
-                if (two(g0) && g1.envelopes() == 4) || (two(g1) && g0.envelopes() == 4) {
-                    promoted += 1;
-                }
-            }
-        }
-        assert!(promoted > 0, "no pair of grids made to agree");
+        assert!(data.iter().all(|d| d.amp_res_is_unambiguous(true)));
         assert!(data.iter().any(|d| d.amp_res(true)), "no 3.0 dB steps");
+        assert!(
+            (data.iter()).any(|d| matches!(d, ElementData::Independent(..))),
+            "no pair coded without coupling"
+        );
     }
 
     /// What a decoder holds of a channel from the frame before: its last
@@ -1345,7 +1334,7 @@ mod tests {
                     }
                 };
                 for (ch, (grid, c)) in grids_of.iter().zip(&data).enumerate() {
-                    grids.insert(grid.envelopes());
+                    grids.insert((grid.envelopes(), grid.freq_res(0)));
                     let delta = if balance[ch] { 2 } else { 1 };
                     let previous = (held[ch].envelope.clone())
                         .map(|(v, high)| time_reference(&v, high, grid.freq_res(0), &bands));
@@ -1359,6 +1348,11 @@ mod tests {
                         held[ch].noise.clone(),
                         |p, _| p.to_vec(),
                     );
+                    // Only silence, as before and after the input, is one
+                    // envelope, at the least level.
+                    if grid.envelopes() == 1 {
+                        assert!(balance[ch] || env[0].iter().all(|&e| e == 0), "frame {n}");
+                    }
                     for e in env.iter().flatten() {
                         if balance[ch] {
                             assert!(e % 2 == 0 && (0..=48).contains(e), "frame {n}: {e}");
@@ -1378,9 +1372,12 @@ mod tests {
                     held[ch].noise = noise.last().cloned();
                 }
             }
-            // Frames of one, two and four envelopes, and payloads long
-            // enough for esc_count.
-            assert_eq!(grids.into_iter().collect::<Vec<_>>(), [1, 2, 4]);
+            assert_eq!(
+                grids.into_iter().collect::<Vec<_>>(),
+                [(1, false), (4, false)],
+                "envelopes"
+            );
+            // Payloads long enough for esc_count.
             if pair {
                 assert!(max_cnt >= 15, "{max_cnt}");
                 assert_eq!(coupled, [true, true], "independent and coupled frames");
