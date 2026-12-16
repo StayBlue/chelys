@@ -82,10 +82,10 @@ pub enum ConfigError {
 /// The header with which an [`SbrStreamEncoder`] codes the AAC core
 /// `core` and SBR by default: the frequency band tables whose crossover
 /// and upper end lie nearest those of the span that `SPANS` gives the
-/// stream's rate, with its frequency scale (see `bands_near`), and the
-/// limiter off; or none, where SBR is not coded at twice the core's
-/// sampling frequency, which lies outside [`MIN_SAMPLE_RATE`] to
-/// [`MAX_SAMPLE_RATE`], or no tables can be made there.
+/// stream's rate (see `bands_near`), and the limiter off; or none, where
+/// SBR is not coded at twice the core's sampling frequency, which lies
+/// outside [`MIN_SAMPLE_RATE`] to [`MAX_SAMPLE_RATE`], or no tables can be
+/// made there.
 //
 // Spec gap: 4.B.18 leaves the frequency range of SBR, and so the split of
 // the bits between the AAC core and SBR, to the encoder, as it does the
@@ -114,7 +114,6 @@ pub fn default_header(core: &StreamConfig) -> Option<Header> {
         .sum();
     let rate = f64::from(core.bits_per_second) / channels.max(1.0);
     let spans: &[Span] = match core.codes_noise() {
-        true if fs_sbr == 48_000 => &SPANS_AT_48_KHZ,
         true => &SPANS,
         false => &SPANS_WITHOUT_NOISE,
     };
@@ -146,8 +145,6 @@ struct Span {
     crossover_hz: f64,
     /// The upper end sought, in Hz.
     end_hz: f64,
-    /// `bs_freq_scale` (Table 4.117).
-    freq_scale: u8,
 }
 
 /// The spans of SBR, where the core is coded by perceptual noise
@@ -157,8 +154,7 @@ struct Span {
 // 51 tracks at 44.1 kHz, the limiter off, against crossovers of 3.8 to
 // 11.0 kHz and ends of 14.8 to 22.05 kHz. Stereo at 32 kbit/s (21.3 kbit/s
 // a channel) and mono at 24 graded best at 5.9 to 17.6 kHz; stereo at 48
-// and mono at 32 at 7.2 to 18.9 kHz; stereo at 64 (42.7) at 9.6 to 18.9
-// kHz, 0.01 above 11.0 to 18.9 kHz. A higher crossover leaves the core more
+// and mono at 32 at 7.2 to 18.9 kHz. A higher crossover leaves the core more
 // bits for each of its lines, and a higher end more treble, at the cost of
 // SBR's bits and of the core's. The borders between the rows lie between
 // the rates graded.
@@ -171,9 +167,12 @@ struct Span {
 // -2.470 at 6.75 kHz and -2.399 at 6.4 kHz, mono at 32 alike; the middle
 // row's crossover of 6.5 kHz lies nearest 6.4 kHz's tables at 48 kHz and
 // still nearest 7.2 kHz's at 44.1 kHz, where those that end at 18.9 kHz
-// start at 7.2 kHz. At 44.1 kHz, the upper two rows' frequency scale of 3
-// gained 0.004 to 0.015 over the default 2, at 48 kHz 0.003 to 0.020, and
-// the lowest row's lost 0.08 to 0.12 at 44.1 kHz.
+// start at 7.2 kHz.
+//
+// The last row's lies nearest 7.2 kHz's too, and 6.75 kHz's at 48 kHz: on 15
+// tracks, stereo at 56 kbit/s, at four envelopes a frame, graded 0.05 and
+// 0.06 higher there than at 9.65 and 8.25 kHz. 6.4 kHz graded 0.04 higher
+// still at 48 kHz, but ended the treble of 13 of them up to 0.16 kHz lower.
 //
 // Ends above 18.9 kHz graded higher still, by PEAQ's measures of bandwidth
 // alone: stereo at 64 kbit/s graded -1.755, -1.438 and -1.293 at 11.0 to
@@ -182,22 +181,9 @@ struct Span {
 // to 22.05 kHz.
 // The treble above about 19 kHz is not counted, as inaudible.
 const SPANS: [Span; 3] = [
-    Span::new(0.0, 5_900.0, 17_600.0, 2),
-    Span::new(28_000.0, 6_500.0, 18_900.0, 3),
-    Span::new(37_000.0, 9_650.0, 18_900.0, 3),
-];
-
-/// [`SPANS`], at 48 kHz.
-//
-// Spec gap: as for [`SPANS`]. At 48 kHz, stereo at 64 kbit/s graded 0.075
-// higher at 8.25 to 18.4 kHz, with a frequency scale of 2, than at 10.1 to
-// 18.4 kHz with 3, with four envelopes a frame: 47 of the 51 tracks
-// better. On 15 of them, 7.5 and 9.0 kHz graded lower, and at 44.1 kHz,
-// 7.2, 7.9 and 8.6 kHz all graded lower than 9.65 kHz.
-const SPANS_AT_48_KHZ: [Span; 3] = [
-    SPANS[0],
-    SPANS[1],
-    Span::new(37_000.0, 8_250.0, 18_900.0, 2),
+    Span::new(0.0, 5_900.0, 17_600.0),
+    Span::new(28_000.0, 6_500.0, 18_900.0),
+    Span::new(37_000.0, 7_000.0, 18_900.0),
 ];
 
 /// [`SPANS`], where the core is not coded by perceptual noise substitution.
@@ -210,35 +196,41 @@ const SPANS_AT_48_KHZ: [Span; 3] = [
 // to 17.6 kHz; mono at 32 at 6.5 to 17.6 kHz, 0.16 above 5.2 to 16.2 kHz,
 // which the row takes for both; stereo at 32 at 3.8 to 14.8 and 4.5 to
 // 16.2 kHz, within 0.01, and mono at 24 at 4.5 to 16.2 kHz, both with the
-// limiter on; stereo at 64 at 7.2 to 18.9 kHz, the one span ending at
-// 18.9 kHz or below graded without it.
+// limiter on. At 64 kbit/s, which is coded so by default, stereo graded
+// best at 7.2 to 18.9 kHz; at 48 kHz, at 6.75 to 18.4 kHz, 0.03 above 7.5
+// kHz, and 0.01 below 6.4 kHz, which ended the treble lower (see [`SPANS`]).
+// At 80 kbit/s, crossovers up to 11.0 kHz graded within 0.05 of each other.
 const SPANS_WITHOUT_NOISE: [Span; 3] = [
-    Span::new(0.0, 4_500.0, 16_200.0, 2),
-    Span::new(28_000.0, 6_500.0, 17_600.0, 2),
-    Span::new(37_000.0, 7_200.0, 18_900.0, 2),
+    Span::new(0.0, 4_500.0, 16_200.0),
+    Span::new(28_000.0, 6_500.0, 17_600.0),
+    Span::new(37_000.0, 7_000.0, 18_900.0),
 ];
 
 impl Span {
-    const fn new(least_rate: f64, crossover_hz: f64, end_hz: f64, freq_scale: u8) -> Self {
+    const fn new(least_rate: f64, crossover_hz: f64, end_hz: f64) -> Self {
         Self {
             least_rate,
             crossover_hz,
             end_hz,
-            freq_scale,
         }
     }
 }
 
-/// The band parameters, of `span`'s frequency scale and otherwise the
-/// defaults of `bs_header_extra_1`, whose tables at `fs_sbr` have the
-/// crossover and upper end nearest `span`'s, by the sum of their
-/// distances; or none, where no tables can be made.
+/// The band parameters, of the defaults of `bs_header_extra_1`, whose tables
+/// at `fs_sbr` have the crossover and upper end nearest `span`'s, by the sum
+/// of their distances; or none, where no tables can be made.
+//
+// Spec gap: 4.B.18 leaves the frequency scale, `bs_freq_scale`, to the
+// encoder. With four envelopes a frame, the default 2 graded 0.01 to 0.02
+// higher than 3 in stereo at 48 kbit/s, at 44.1 and 48 kHz, and in mono at
+// 32 (PEAQ, black box, 15 tracks of the tuning set); 3 lost 0.08 to 0.12 at
+// stereo 32 and mono 24, and 1 graded within 0.02 of 2.
 fn bands_near(fs_sbr: u32, span: &Span) -> Option<BandParameters> {
     let subband = f64::from(fs_sbr) / 128.0;
     let params = |start_freq, stop_freq| BandParameters {
         start_freq,
         stop_freq,
-        freq_scale: span.freq_scale,
+        freq_scale: BandParameters::DEFAULT_FREQ_SCALE,
         alter_scale: BandParameters::DEFAULT_ALTER_SCALE,
         xover_band: 0,
         noise_bands: BandParameters::DEFAULT_NOISE_BANDS,
@@ -960,27 +952,30 @@ mod tests {
             let header = default_header(&config).unwrap();
             assert_eq!(header.limiter_gains, 3);
             let tables = BandTables::new(2 * core_fs.hz(), header.bands).unwrap();
-            (tables.kx(), tables.k2, header.bands.freq_scale)
+            assert_eq!(header.bands.freq_scale, 2);
+            (tables.kx(), tables.k2)
         };
         let fs = SamplingFrequency::Hz22050;
-        assert_eq!(span(fs, 2, 32_000, true), (17, 51, 2));
-        assert_eq!(span(fs, 1, 24_000, true), (17, 51, 2));
-        assert_eq!(span(fs, 2, 48_000, true), (21, 55, 3));
-        assert_eq!(span(fs, 1, 32_000, true), (21, 55, 3));
-        assert_eq!(span(fs, 2, 64_000, true), (28, 55, 3));
-        assert_eq!(span(fs, 2, 32_000, false), (13, 47, 2));
-        assert_eq!(span(fs, 2, 48_000, false), (19, 51, 2));
-        assert_eq!(span(fs, 1, 32_000, false), (19, 51, 2));
-        assert_eq!(span(fs, 2, 64_000, false), (21, 55, 2));
+        assert_eq!(span(fs, 2, 32_000, true), (17, 51));
+        assert_eq!(span(fs, 1, 24_000, true), (17, 51));
+        assert_eq!(span(fs, 2, 48_000, true), (21, 55));
+        assert_eq!(span(fs, 1, 32_000, true), (21, 55));
+        assert_eq!(span(fs, 2, 56_000, true), (21, 55));
+        assert_eq!(span(fs, 2, 64_000, true), (21, 55));
+        assert_eq!(span(fs, 2, 32_000, false), (13, 47));
+        assert_eq!(span(fs, 2, 48_000, false), (19, 51));
+        assert_eq!(span(fs, 1, 32_000, false), (19, 51));
+        assert_eq!(span(fs, 2, 64_000, false), (21, 55));
         let fs = SamplingFrequency::Hz24000;
-        assert_eq!(span(fs, 2, 32_000, true), (16, 48, 2));
-        assert_eq!(span(fs, 1, 24_000, true), (16, 48, 2));
-        assert_eq!(span(fs, 2, 48_000, true), (17, 49, 3));
-        assert_eq!(span(fs, 1, 32_000, true), (17, 49, 3));
-        assert_eq!(span(fs, 2, 64_000, true), (22, 49, 2));
+        assert_eq!(span(fs, 2, 32_000, true), (16, 48));
+        assert_eq!(span(fs, 1, 24_000, true), (16, 48));
+        assert_eq!(span(fs, 2, 48_000, true), (17, 49));
+        assert_eq!(span(fs, 1, 32_000, true), (17, 49));
+        assert_eq!(span(fs, 2, 64_000, true), (18, 49));
+        assert_eq!(span(fs, 2, 64_000, false), (18, 49));
         // The border between the rows, at 37 kbit/s a channel.
-        assert_eq!(span(fs, 2, 55_400, true), (17, 49, 3));
-        assert_eq!(span(fs, 2, 55_500, true), (22, 49, 2));
+        assert_eq!(span(fs, 2, 55_400, true), (17, 49));
+        assert_eq!(span(fs, 2, 55_500, true), (18, 49));
     }
 
     /// There is a default header for a core at half a sampling frequency of

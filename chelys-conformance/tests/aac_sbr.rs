@@ -705,11 +705,18 @@ fn ffmpeg_and_faad_decode_a_tone_over_a_silent_core_at_its_level() {
 
 /// Harmonics of one tone, several to some of the envelopes' bands, decode at
 /// about their level: none is lost to a sinusoid added for its neighbour, to
-/// whose band the decoder adds nothing else.
+/// whose band the decoder adds nothing else. The bands are not the default
+/// ones, but ones in which a neighbour would be lost so.
 #[test]
 fn ffmpeg_and_faad_decode_the_harmonics_beside_a_missing_tone() {
-    for (fs, bits_per_second, fundamental) in [(48_000, 64_000, 1333.0), (44_100, 48_000, 900.0)] {
-        let (config, header, _) = by_default(fs, 2, bits_per_second, true);
+    for (fs, bits_per_second, fundamental, (start_freq, stop_freq, freq_scale)) in [
+        (48_000, 64_000, 1333.0, (12, 10, 2)),
+        (44_100, 48_000, 900.0, (11, 11, 3)),
+    ] {
+        let (config, mut header, _) = by_default(fs, 2, bits_per_second, true);
+        header.bands.start_freq = start_freq;
+        header.bands.stop_freq = stop_freq;
+        header.bands.freq_scale = freq_scale;
         let len = 3 * fs as usize;
         let quiet = noise(len, 3);
         let input: Vec<f64> = (0..len)
