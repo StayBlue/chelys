@@ -14,8 +14,8 @@ use super::bitstream::{
     ChannelData, ElementData, Grid, Header, MAX_PS_BITS, RATE, TIME_SLOTS, write_extension_data,
 };
 use super::envelope::{
-    self, DeltaCoding, couple, energies, quantize_balance, quantize_level, quantize_mean,
-    quantize_noise, quantize_noise_balance, quantize_noise_level, time_reference,
+    self, DeltaCoding, balance_reaches, couple, energies, quantize_balance, quantize_level,
+    quantize_mean, quantize_noise, quantize_noise_balance, quantize_noise_level, time_reference,
 };
 use super::frequency::{BandParameters, BandTables};
 use super::noise::{self, ChannelAnalysis, InverseFiltering, LEAD, WINDOW};
@@ -352,7 +352,8 @@ impl ElementEncoder {
     /// The payload of the frame of `analyses` with `grid`, its values
     /// [flat](Self::flat_bits) where `flat`, carrying `ps`, and what a
     /// decoder holds of each channel after it; of a pair, with or without
-    /// coupling, whichever takes fewer bits.
+    /// coupling, whichever takes fewer bits, but without it where the balance
+    /// does not [reach](balance_reaches) and the payload is not flat.
     #[allow(clippy::too_many_arguments)]
     fn plan(
         &self,
@@ -376,7 +377,7 @@ impl ElementEncoder {
                     // Nothing is coded in time across a change of coupling,
                     // whose values mean other things, nor in a flat payload.
                     let continues = !flat && self.coupled.is_none_or(|c| c == coupled);
-                    let (data, states) = pair(
+                    let Some((data, states)) = pair(
                         &self.channels,
                         [left, right],
                         grid,
@@ -385,13 +386,15 @@ impl ElementEncoder {
                         coupled,
                         continues,
                         flat,
-                    );
+                    ) else {
+                        continue;
+                    };
                     let bits = payload_bits(header, send, &data);
                     if best.as_ref().is_none_or(|b| bits < b.2) {
                         best = Some((data, states, bits, coupled));
                     }
                 }
-                let (data, states, _, coupled) = best.expect("two candidates");
+                let (data, states, _, coupled) = best.expect("a pair without coupling");
                 (data, Vec::from(states), Some(coupled))
             }
             _ => unreachable!("an element of one or two channels"),
@@ -579,16 +582,19 @@ fn decoder_scale(e: f64) -> f64 {
     e * crate::filterbank::PCM_SCALE * crate::filterbank::PCM_SCALE
 }
 
+/// `energies` [at the decoder's scale](decoder_scale).
+fn scaled(mut energies: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    for e in energies.iter_mut().flatten() {
+        *e = decoder_scale(*e);
+    }
+    energies
+}
+
 /// The quantized level and balance of each band of each envelope of a
-/// coupled pair, from the energies of its channels `left` and `right`,
-/// coupled at the decoder's scale.
+/// coupled pair, from the energies of its channels `left` and `right`, at
+/// the decoder's scale.
 fn coupled_values(left: &[Vec<f64>], right: &[Vec<f64>], amp_res: bool) -> [Vec<Vec<i32>>; 2] {
-    let scaled = |e: &[Vec<f64>]| -> Vec<Vec<f64>> {
-        (e.iter())
-            .map(|e| e.iter().map(|&e| decoder_scale(e)).collect())
-            .collect()
-    };
-    let [mean, ratio] = couple(&scaled(left), &scaled(right));
+    let [mean, ratio] = couple(left, right);
     let level = (mean.iter())
         .map(|e| e.iter().map(|&e| quantize_mean(e, amp_res)).collect())
         .collect();
@@ -803,7 +809,8 @@ fn single(
 
 /// The payload of a channel pair element, with or without coupling, both
 /// channels of `grid`. Its values are flat where `flat` (see
-/// [`ElementEncoder::flat_bits`]).
+/// [`ElementEncoder::flat_bits`]). None with coupling where it is not flat
+/// and the balance does not [reach](balance_reaches).
 #[allow(clippy::too_many_arguments)]
 fn pair(
     channels: &[Channel],
@@ -814,12 +821,16 @@ fn pair(
     coupled: bool,
     continues: bool,
     flat: bool,
-) -> (ElementData, [ChannelState; 2]) {
+) -> Option<(ElementData, [ChannelState; 2])> {
     let amp_res = header.amp_res && !grid.forces_fine_steps();
     if coupled {
         let modes = noise::inverse_filtering(&analyses, bands);
         let (el, ql, hl) = estimate(&channels[0], analyses[0], &modes, grid, bands, flat);
         let (er, qr, hr) = estimate(&channels[1], analyses[1], &modes, grid, bands, flat);
+        let (el, er) = (scaled(el), scaled(er));
+        if !flat && !balance_reaches(&el, &er) {
+            return None;
+        }
         let [level, balance] = coupled_values(&el, &er, amp_res);
         let noise_level: Vec<Vec<i32>> = (ql.iter().zip(&qr))
             .map(|(l, r)| {
@@ -874,7 +885,7 @@ fn pair(
         );
         // The second channel sends no levels of its own.
         c1.invf = Vec::new();
-        (ElementData::Coupled(grid.clone(), [c0, c1]), [s0, s1])
+        Some((ElementData::Coupled(grid.clone(), [c0, c1]), [s0, s1]))
     } else {
         let mut coded = (analyses.into_iter().zip(channels)).map(|(analysis, channel)| {
             let modes = noise::inverse_filtering(&[analysis], bands);
@@ -909,10 +920,8 @@ fn pair(
         });
         let (c0, s0) = coded.next().expect("left");
         let (c1, s1) = coded.next().expect("right");
-        (
-            ElementData::Independent([grid.clone(), grid.clone()], [c0, c1]),
-            [s0, s1],
-        )
+        let data = ElementData::Independent([grid.clone(), grid.clone()], [c0, c1]);
+        Some((data, [s0, s1]))
     }
 }
 
@@ -971,14 +980,9 @@ mod tests {
     /// epsilon of the ratio does not pull it to the middle.
     #[test]
     fn a_quiet_band_in_one_channel_is_panned_to_it() {
-        // Energies at the encoder's scale whose levels are 1, 6 and 13
-        // steps of 1.5 dB above the least sent.
-        let least = 64.0 / decoder_scale(1.0);
-        let left = vec![vec![
-            2.0 * 1.6 * least,
-            2.0 * 8.0 * least,
-            2.0 * 90.0 * least,
-        ]];
+        // Energies whose levels are 1, 6 and 13 steps of 1.5 dB above the
+        // least sent.
+        let left = vec![vec![2.0 * 1.6 * 64.0, 2.0 * 8.0 * 64.0, 2.0 * 90.0 * 64.0]];
         let right = vec![vec![0.0; 3]];
         for amp_res in [false, true] {
             let [level, balance] = coupled_values(&left, &right, amp_res);
@@ -1060,6 +1064,21 @@ mod tests {
                 let (fill, _) =
                     (encoder.frame(n, &header, &bands, true, SbrFill::MAX_BITS, None)).unwrap();
                 assert_eq!(fill.bits(), expected, "{kind:?}, {gain}");
+            }
+        }
+    }
+
+    /// A pair is coded with coupling where the channels are alike, or one is
+    /// 30 dB below the other, and without it where one is 50 dB below, or
+    /// silent, beyond what the balance reaches.
+    #[test]
+    fn a_pair_beyond_the_balance_is_not_coupled() {
+        for (gain, coupled) in [(1.0, true), (0.03, true), (0.003, false), (0.0, false)] {
+            // The same noise in both channels, cheaper to couple.
+            let (encoder, n) = ready(ElementKind::Pair, |c, i| noise([0.3, 0.3 * gain][c], 0, i));
+            for grid in [GRID, ONE_ENVELOPE] {
+                let plan = plan_of(&encoder, n, &grid);
+                assert_eq!(plan.coupled, Some(coupled), "{gain}, {grid:?}");
             }
         }
     }

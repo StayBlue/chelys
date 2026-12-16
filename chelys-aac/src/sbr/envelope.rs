@@ -66,6 +66,20 @@ pub fn couple(l: &[Vec<f64>], r: &[Vec<f64>]) -> [Vec<Vec<f64>>; 2] {
     [mean, ratio]
 }
 
+/// Whether the balance of a coupled pair reaches the ratio of its channels'
+/// energies in each band of each envelope, given as [`couple`] takes them:
+/// up to `2^12`, whatever its steps (see [`quantize_balance`]). Beyond it, the
+/// quieter channel would get the louder's band 36 dB down, above its own.
+/// Energies below 64, the least that either channel is sent alone, count as
+/// that.
+pub fn balance_reaches(l: &[Vec<f64>], r: &[Vec<f64>]) -> bool {
+    let most = f64::from(pan_offset(true)).exp2();
+    (l.iter().flatten().zip(r.iter().flatten())).all(|(&l, &r)| {
+        let (l, r) = (l.max(64.0), r.max(64.0));
+        l <= most * r && r <= most * l
+    })
+}
+
 /// An energy far below 64, at the decoder's scale, the least an envelope
 /// quantizes above zero.
 const TINY: f64 = 1e-6;
