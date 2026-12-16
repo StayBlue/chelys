@@ -15,6 +15,12 @@ use crate::granule::{BlockType, GRANULE_LINES};
 /// C.6.a).
 const SWITCH_PE: f64 = 1800.0;
 
+/// How many of the lowest long scalefactor bands, up to 4.2 kHz at 44.1 kHz
+/// and 3.2 kHz at 22.05 kHz, [`SwitchedMasking::limit_ratio`] holds to less
+/// noise than the others, and how much less, in dB.
+const LOW_BANDS: usize = 14;
+const LOW_BANDS_UNDER_DB: f64 = 4.0;
+
 /// The model's output for one granule of one channel, with its block type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SwitchedMasking {
@@ -50,11 +56,35 @@ impl SwitchedMasking {
 
     /// Lowers the model's ratio of allowed noise to signal energy in every
     /// band, [`Masking::ratio`] and [`ShortMasking::ratio`], to at most
-    /// `max_ratio`. The threshold in quiet still bounds the allowed
-    /// distortion from below (see [`Masking::allowed_distortion`]).
+    /// `max_ratio`, and in the [`LOW_BANDS`] lowest long bands to
+    /// [`LOW_BANDS_UNDER_DB`] less. The threshold in quiet still bounds the
+    /// allowed distortion from below (see [`Masking::allowed_distortion`]).
+    ///
+    /// Spec reading: a departure from the model as the limit itself is (see
+    /// `least_band_snr_db` in `stream::coding::model`). The low bands have
+    /// few lines, so finer noise there costs the others little. Graded with
+    /// PEAQ (GstPEAQ 0.6.1, black box) on 51 tracks of nine kinds of music
+    /// at 44.1 kHz in stereo, against one limit for every band, 4 dB less in
+    /// the 14 lowest bands raised the mean grade by 0.011 at 192 kbit/s (every
+    /// track higher), by 0.006 at 128, and by 0.020 at the default variable
+    /// bitrate (every track higher), whose streams came out 0.7% larger. On
+    /// 15 of those tracks, 2 dB less gained half as much at 192 kbit/s, and
+    /// 6 dB 0.003 more, for more of PEAQ's test bandwidth; 2 dB less in the
+    /// bands up to the 18th gained 0.010 for more of it still.
+    ///
+    /// The bands are counted, not taken up to a frequency: the bands that
+    /// start below 4 kHz are the same at 44.1 kHz, but two more at
+    /// 22.05 kHz, which changed nothing there at 64 kbit/s in stereo, and
+    /// graded 0.020 lower than these at a variable bitrate of the same size.
+    /// Lowered as well, the short bands below 4 kHz changed the mean grade by
+    /// less than 0.001 at 44.1 kHz and by -0.004 at 22.05 kHz, again at the
+    /// same size.
     pub fn limit_ratio(&mut self, max_ratio: f64) {
+        let low_max_ratio = max_ratio * 10f64.powf(-LOW_BANDS_UNDER_DB / 10.0);
         let long = |masking: &mut Masking| {
-            (masking.ratio.iter_mut()).for_each(|ratio| *ratio = ratio.min(max_ratio));
+            let (low, high) = masking.ratio.split_at_mut(LOW_BANDS);
+            (low.iter_mut()).for_each(|ratio| *ratio = ratio.min(low_max_ratio));
+            (high.iter_mut()).for_each(|ratio| *ratio = ratio.min(max_ratio));
         };
         let short = |masking: &mut ShortMasking| {
             (masking.ratio.iter_mut().flatten()).for_each(|ratio| *ratio = ratio.min(max_ratio));
@@ -203,6 +233,7 @@ fn block_type(last: BlockType, attack: bool, attack_next: bool) -> BlockType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scalefactor_bands::{LONG_BANDS, SHORT_BANDS};
 
     /// Every sequence of attacks gives a sequence of block types whose
     /// windows fit together (clause C.1.5.3.3): a start block is followed by
@@ -296,5 +327,53 @@ mod tests {
             "{types:?}"
         );
         assert!(matches!(outputs[short], SwitchedMasking::Short(_)));
+    }
+
+    /// Whatever the block type, each long band is held to the limit, the low
+    /// ones to 4 dB less, and each short band to the limit; a ratio under its
+    /// limit stays.
+    #[test]
+    fn the_low_long_bands_are_held_to_less_noise_in_every_block_type() {
+        let long = |ratio| Masking {
+            ratio: [ratio; LONG_BANDS],
+            perceptual_entropy: 0.0,
+            spectrum: Vec::new(),
+            threshold: Vec::new(),
+            quiet: [0.0; LONG_BANDS],
+        };
+        let short = |ratio| ShortMasking {
+            ratio: [[ratio; SHORT_BANDS]; SHORT_WINDOWS],
+            perceptual_entropy: 0.0,
+            quiet: [0.0; SHORT_BANDS],
+        };
+        for (ratio, low, high) in [(1.0, 0.1 * 0.398_107, 0.1), (0.01, 0.01, 0.01)] {
+            for mut masking in [
+                SwitchedMasking::Normal(long(ratio)),
+                SwitchedMasking::Start(long(ratio)),
+                SwitchedMasking::Stop(long(ratio)),
+                SwitchedMasking::Short(short(ratio)),
+                SwitchedMasking::Mixed(long(ratio), Box::new(short(ratio))),
+            ] {
+                masking.limit_ratio(0.1);
+                let block_type = masking.block_type();
+                let (long, short) = match &masking {
+                    SwitchedMasking::Normal(long)
+                    | SwitchedMasking::Start(long)
+                    | SwitchedMasking::Stop(long) => (Some(long), None),
+                    SwitchedMasking::Short(short) => (None, Some(short)),
+                    SwitchedMasking::Mixed(long, short) => (Some(long), Some(&**short)),
+                };
+                for (band, &held) in long.iter().flat_map(|long| long.ratio.iter().enumerate()) {
+                    let limit = if band < 14 { low } else { high };
+                    assert!(
+                        (held - limit).abs() < 1e-6,
+                        "{block_type:?}, {band}: {held}"
+                    );
+                }
+                for &held in short.iter().flat_map(|short| short.ratio.iter().flatten()) {
+                    assert_eq!(held, high, "{block_type:?}");
+                }
+            }
+        }
     }
 }

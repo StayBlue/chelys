@@ -71,7 +71,7 @@ const MS_IS: ChannelMode = ChannelMode::JointStereo {
 /// Sample rate, kbit/s, mode, error check, and the stream's length and
 /// hash.
 const STREAMS: [(u32, u32, ChannelMode, bool, usize, u64); 8] = [
-    (44_100, 128, MS, false, 24659, 0x46B3_98F6_EEDD_2C54),
+    (44_100, 128, MS, false, 24659, 0x0FD7_6063_AF96_E194),
     (44_100, 64, MS_IS, false, 12329, 0xE590_E33F_98AB_8580),
     (
         32_000,
@@ -79,7 +79,7 @@ const STREAMS: [(u32, u32, ChannelMode, bool, usize, u64); 8] = [
         ChannelMode::Stereo,
         true,
         61920,
-        0x0858_47B3_B52E_20C8,
+        0x8D54_4471_3D81_C928,
     ),
     (
         48_000,
@@ -87,7 +87,7 @@ const STREAMS: [(u32, u32, ChannelMode, bool, usize, u64); 8] = [
         ChannelMode::Mono,
         false,
         12288,
-        0xC439_051C_4C99_57E5,
+        0x0144_CF60_9AA8_F48B,
     ),
     (22_050, 32, MS_IS, false, 6269, 0x1CAA_50BE_ADE2_338A),
     (

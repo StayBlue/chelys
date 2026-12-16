@@ -757,8 +757,10 @@ fn quantize_frame(
 /// any band leaves at a constant or mean bitrate, or the mean bitrate of a
 /// budget: [`FLOOR_DB_PER_BIT`] for
 /// each bit per line per channel above [`FLOOR_FROM_BITS`], up to
-/// [`MOST_FLOOR_DB`]. `None` at a variable bitrate by the noise, and at or below
-/// [`FLOOR_FROM_BITS`], where the model's allowance is left as it is.
+/// [`MOST_FLOOR_DB`]; the low bands of long blocks are left more (see
+/// [`SwitchedMasking::limit_ratio`]). `None` at a variable bitrate by the
+/// noise, and at or below [`FLOOR_FROM_BITS`], where the model's allowance is
+/// left as it is.
 ///
 /// Spec reading: this deliberately departs from Annex C, whose loops take
 /// the allowed distortion from the model (clause C.1.5.4.1). Model 2 allows
@@ -826,8 +828,7 @@ const FLOOR_DB_PER_BIT: f64 = 8.25;
 /// 96 kbit/s in stereo at 44.1 kHz.
 const FLOOR_FROM_BITS: f64 = 1.09;
 
-/// The highest least signal to noise ratio, in dB, the allowed distortion
-/// leaves (see [`least_band_snr_db`]).
+/// The highest that [`least_band_snr_db`] comes to, in dB.
 const MOST_FLOOR_DB: f64 = 10.0;
 
 /// The share of a band's energy per line that the reservoir's offset raises
