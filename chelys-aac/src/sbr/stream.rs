@@ -114,6 +114,7 @@ pub fn default_header(core: &StreamConfig) -> Option<Header> {
         .sum();
     let rate = f64::from(core.bits_per_second) / channels.max(1.0);
     let spans: &[Span] = match core.codes_noise() {
+        true if fs_sbr == 48_000 => &SPANS_AT_48_KHZ,
         true => &SPANS,
         false => &SPANS_WITHOUT_NOISE,
     };
@@ -136,6 +137,7 @@ pub fn default_header(core: &StreamConfig) -> Option<Header> {
 const PAIR_CHANNELS: f64 = 1.5;
 
 /// A frequency range for SBR, from a rate up.
+#[derive(Clone, Copy)]
 struct Span {
     /// The least rate of the span, in bits per second for each channel
     /// (see [`PAIR_CHANNELS`]).
@@ -183,6 +185,19 @@ const SPANS: [Span; 3] = [
     Span::new(0.0, 5_900.0, 17_600.0, 2),
     Span::new(28_000.0, 6_500.0, 18_900.0, 3),
     Span::new(37_000.0, 9_650.0, 18_900.0, 3),
+];
+
+/// [`SPANS`], at 48 kHz.
+//
+// Spec gap: as for [`SPANS`]. At 48 kHz, stereo at 64 kbit/s graded 0.075
+// higher at 8.25 to 18.4 kHz, with a frequency scale of 2, than at 10.1 to
+// 18.4 kHz with 3, with four envelopes a frame: 47 of the 51 tracks
+// better. On 15 of them, 7.5 and 9.0 kHz graded lower, and at 44.1 kHz,
+// 7.2, 7.9 and 8.6 kHz all graded lower than 9.65 kHz.
+const SPANS_AT_48_KHZ: [Span; 3] = [
+    SPANS[0],
+    SPANS[1],
+    Span::new(37_000.0, 8_250.0, 18_900.0, 2),
 ];
 
 /// [`SPANS`], where the core is not coded by perceptual noise substitution.
@@ -962,7 +977,10 @@ mod tests {
         assert_eq!(span(fs, 1, 24_000, true), (16, 48, 2));
         assert_eq!(span(fs, 2, 48_000, true), (17, 49, 3));
         assert_eq!(span(fs, 1, 32_000, true), (17, 49, 3));
-        assert_eq!(span(fs, 2, 64_000, true), (27, 49, 3));
+        assert_eq!(span(fs, 2, 64_000, true), (22, 49, 2));
+        // The border between the rows, at 37 kbit/s a channel.
+        assert_eq!(span(fs, 2, 55_400, true), (17, 49, 3));
+        assert_eq!(span(fs, 2, 55_500, true), (22, 49, 2));
     }
 
     /// There is a default header for a core at half a sampling frequency of
