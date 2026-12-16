@@ -643,10 +643,10 @@ fn code_channel(
     )
 }
 
-/// A channel's energies of the envelopes of `grid`, its noise floors and
-/// its sinusoids to add (none where `flat`), the levels `modes` of inverse
-/// filtering applied: the energies of a band with a sinusoid made what
-/// the decoder needs to give the band the original's (see
+/// A channel's energies of the envelopes of `grid`, its noise floors, all
+/// the same, and its sinusoids to add (none where `flat`), the levels
+/// `modes` of inverse filtering applied: the energies of a band with a
+/// sinusoid made what the decoder needs to give the band the original's (see
 /// [`with_sinusoids`]).
 fn estimate(
     channel: &Channel,
@@ -656,7 +656,14 @@ fn estimate(
     bands: &BandTables,
     flat: bool,
 ) -> (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<bool>) {
-    let q = noise::noise_floors(analysis, modes, &grid.noise_borders(), bands);
+    // Spec reading: 4.B.18.5 has the noise floor scalefactors "estimated once
+    // or twice per SBR frame dependent on the number of spectral envelopes".
+    // This deliberately departs from it: they are estimated once, over the
+    // frame, and sent for each noise floor the grid has, the second in
+    // time, as no difference. A prediction over half a frame tells tones from
+    // noise less surely, and the second's values took about 20 bits a frame
+    // from the core.
+    let q = vec![noise::noise_floor(analysis, modes, bands); grid.noise_floors()];
     let harmonics = if flat {
         Vec::new()
     } else {

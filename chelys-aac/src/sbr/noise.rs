@@ -297,8 +297,8 @@ impl<'a> ChannelAnalysis<'a> {
         analysis.frame = (0..bands.m())
             .map(|k| {
                 (
-                    analysis.original(k, 0, FRAME),
-                    std::array::from_fn(|level| analysis.generated(k, level as u8, 0, FRAME)),
+                    analysis.original(k),
+                    std::array::from_fn(|level| analysis.generated(k, level)),
                 )
             })
             .collect();
@@ -310,53 +310,36 @@ impl<'a> ChannelAnalysis<'a> {
         &self.x[LEAD..]
     }
 
-    /// The energies, from the frame's subband sample `from` to `to`, of the
-    /// original's subband `k` of the SBR range, and of the generated one
-    /// where `level` is sent.
-    fn energies(&self, k: usize, level: u8, from: usize, to: usize) -> (Energies, Energies) {
-        if (from, to) == (0, FRAME) {
-            let (original, generated) = &self.frame[k];
-            (*original, generated[usize::from(level)])
-        } else {
-            (
-                self.original(k, from, to),
-                self.generated(k, level, from, to),
-            )
-        }
-    }
-
     /// The energies of the subband `k` of the SBR range as the decoder's HF
-    /// generator makes it where `level` is sent, from the frame's subband
-    /// sample `from` (or [`LEAD`] earlier, as far as the low band reaches)
-    /// to `to` (4.6.18.6.3).
-    fn generated(&self, k: usize, level: u8, from: usize, to: usize) -> Energies {
+    /// generator makes it where `level` is sent, over the frame (4.6.18.6.3).
+    fn generated(&self, k: usize, level: usize) -> Energies {
         let Some(p) = self.sources[k] else {
             return (0.0, 0.0);
         };
-        let bw = self.chirps[k][usize::from(level)];
+        let bw = self.chirps[k][level];
         let (a0, a1) = self.alphas[p];
         let (a0, a1) = (scale(a0, bw), scale(a1, bw * bw));
         // The low band's sample at the frame's subband sample l is x[l +
         // LEAD], back to l = -LEAD.
         let s = |l: usize| self.x[l][p];
-        let generated: Vec<Complex> = (from.max(LEAD)..to + LEAD)
+        let generated: Vec<Complex> = (LEAD..FRAME + LEAD)
             .map(|i| add(s(i), add(mul(a0, s(i - 1)), mul(a1, s(i - 2)))))
             .collect();
         prediction_energies(&generated)
     }
 
-    /// The energy of the original's subband `k` (from 0) from the frame's
-    /// subband sample `from` to `to`, as [`Self::original`] gives it.
-    fn energy(&self, k: usize, from: usize, to: usize) -> f64 {
-        (self.x[from..to + LEAD].iter().skip(2))
+    /// The energy of the original's subband `k` (from 0) over the frame, as
+    /// [`Self::original`] gives it.
+    fn energy(&self, k: usize) -> f64 {
+        (self.x[..FRAME + LEAD].iter().skip(2))
             .map(|row| row[k].norm_sqr())
             .sum()
     }
 
-    /// The energies of the original's subband `k` of the SBR range from
-    /// the frame's subband sample `from` to `to`.
-    fn original(&self, k: usize, from: usize, to: usize) -> Energies {
-        let s: Vec<Complex> = self.x[from..to + LEAD]
+    /// The energies of the original's subband `k` of the SBR range over the
+    /// frame.
+    fn original(&self, k: usize) -> Energies {
+        let s: Vec<Complex> = self.x[..FRAME + LEAD]
             .iter()
             .map(|row| row[self.kx + k])
             .collect();
@@ -366,19 +349,14 @@ impl<'a> ChannelAnalysis<'a> {
 
 /// The tones of the original and of the generated band, each as strong as
 /// the noise beside it times the value, of the subbands `subbands` (from 0,
-/// not `kx`) of the channels from the frame's subband sample `from` to
-/// `to`, where `level` is sent for their noise band.
-fn tones(
-    channels: &[&ChannelAnalysis],
-    subbands: std::ops::Range<usize>,
-    level: u8,
-    from: usize,
-    to: usize,
-) -> (f64, f64) {
+/// not `kx`) of the channels over the frame, where `level` is sent for
+/// their noise band.
+fn tones(channels: &[&ChannelAnalysis], subbands: std::ops::Range<usize>, level: u8) -> (f64, f64) {
     let (mut original, mut generated) = ((0.0, 0.0), (0.0, 0.0));
     for channel in channels {
         for k in subbands.start - channel.kx..subbands.end - channel.kx {
-            let (o, g) = channel.energies(k, level, from, to);
+            let (o, generated_by) = channel.frame[k];
+            let g = generated_by[usize::from(level)];
             original = (original.0 + o.0, original.1 + o.1);
             generated = (generated.0 + g.0, generated.1 + g.1);
         }
@@ -451,16 +429,14 @@ pub fn missing_tones(
 ) -> Vec<bool> {
     // Every subband, those beside the SBR range too: a tone just below kx
     // or just above k2 leaks into the range's edge bands.
-    let energy: Vec<f64> = (0..bands.analyzed())
-        .map(|k| channel.energy(k, 0, FRAME))
-        .collect();
+    let energy: Vec<f64> = (0..bands.analyzed()).map(|k| channel.energy(k)).collect();
     (0..bands.n_high())
         .map(|i| {
             let (low, high) = (bands.high[i], bands.high[i + 1]);
             let band = (bands.noise.windows(2))
                 .position(|w| w[0] <= low && low < w[1])
                 .expect("a band of high resolution within a noise band");
-            let (original, generated) = tones(&[channel], low..high, modes[band], 0, FRAME);
+            let (original, generated) = tones(&[channel], low..high, modes[band]);
             let envelope_band = (table.windows(2))
                 .find(|w| w[0] <= low && low < w[1])
                 .expect("a band of high resolution within an envelope band");
@@ -519,7 +495,7 @@ pub fn inverse_filtering(channels: &[&ChannelAnalysis], bands: &BandTables) -> V
             let mut best = (f64::INFINITY, 0);
             for mode in 0..LEVELS as u8 {
                 let subbands = bands.noise[band]..bands.noise[band + 1];
-                let (original, generated) = tones(channels, subbands, mode, 0, FRAME);
+                let (original, generated) = tones(channels, subbands, mode);
                 let (o, g) = ((1.0 + original).ln(), (1.0 + generated).ln());
                 let distance = if g >= o { g - o } else { 2.0 * (o - g) };
                 // The weakest of levels about as near.
@@ -532,31 +508,20 @@ pub fn inverse_filtering(channels: &[&ChannelAnalysis], bands: &BandTables) -> V
         .collect()
 }
 
-/// The noise floor scalefactor `Q` of each noise band of a channel in each
-/// noise floor between `borders` (`tQ`, in time slots), its band generated
-/// with the levels `modes` sent (see the module's spec gap).
-pub fn noise_floors(
-    channel: &ChannelAnalysis,
-    modes: &[u8],
-    borders: &[usize],
-    bands: &BandTables,
-) -> Vec<Vec<f64>> {
-    borders
-        .windows(2)
-        .map(|segment| {
-            let (from, to) = (RATE * segment[0], RATE * segment[1]);
-            (0..bands.n_q())
-                .map(|band| {
-                    let subbands = bands.noise[band]..bands.noise[band + 1];
-                    let (original, generated) = tones(&[channel], subbands, modes[band], from, to);
-                    let original = original.max(LEAST_TONE);
-                    if generated <= original {
-                        0.0
-                    } else {
-                        (generated / original - 1.0) / (1.0 + generated)
-                    }
-                })
-                .collect()
+/// The noise floor scalefactor `Q` of each noise band of a channel over the
+/// frame, its band generated with the levels `modes` sent (see the module's
+/// spec gap).
+pub fn noise_floor(channel: &ChannelAnalysis, modes: &[u8], bands: &BandTables) -> Vec<f64> {
+    (0..bands.n_q())
+        .map(|band| {
+            let subbands = bands.noise[band]..bands.noise[band + 1];
+            let (original, generated) = tones(&[channel], subbands, modes[band]);
+            let original = original.max(LEAST_TONE);
+            if generated <= original {
+                0.0
+            } else {
+                (generated / original - 1.0) / (1.0 + generated)
+            }
         })
         .collect()
 }
@@ -648,8 +613,8 @@ mod tests {
         let frame = &x[20..20 + WINDOW];
         let channel = ChannelAnalysis::new(frame, &InverseFiltering::default(), t);
         let modes = inverse_filtering(&[&channel], t);
-        let q = noise_floors(&channel, &modes, &[0, 16], t);
-        (modes, q[0].clone())
+        let q = noise_floor(&channel, &modes, t);
+        (modes, q)
     }
 
     /// Tones at the centre of each subband, and a little noise.

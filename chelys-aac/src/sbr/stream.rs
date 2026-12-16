@@ -715,7 +715,7 @@ mod tests {
     }
 
     /// Tones, steady noise, bursts of noise of differing lengths and a
-    /// rising noise, so that frames have one, two and four envelopes.
+    /// rising noise.
     fn signal(len: usize, seed: u32, shift: usize) -> Vec<f64> {
         let white = noise(len, seed);
         (0..len)
@@ -1252,14 +1252,17 @@ mod tests {
     #[test]
     fn every_frame_carries_a_valid_payload() {
         let len = 44_100 * 2;
-        // A pair whose channels' bursts differ in time, in part of it.
-        let shifted: Vec<f64> = (signal(len, 2, 0)
-            .iter()
-            .zip(signal(len, 2, 7000))
-            .enumerate())
-        .map(|(t, (a, b))| if t < len / 2 { *a } else { b })
-        .collect();
-        for channels in [vec![signal(len, 1, 0)], vec![signal(len, 1, 0), shifted]] {
+        // A pair whose second channel has steady tones far apart in part of
+        // it: a spectrum apart from the first's bursts, dear to couple.
+        let tones = |t: usize| -> f64 {
+            (0..5)
+                .map(|i| (TAU * (6500.0 + 2500.0 * i as f64) / 44_100.0 * t as f64).sin())
+                .sum()
+        };
+        let second: Vec<f64> = (signal(len, 2, 0).iter().enumerate())
+            .map(|(t, x)| if t < len / 2 { *x } else { 0.1 * tones(t) })
+            .collect();
+        for channels in [vec![signal(len, 1, 0)], vec![signal(len, 1, 0), second]] {
             let pair = channels.len() == 2;
             let (frames, bands) = encode(&channels, if pair { 48_000 } else { 24_000 });
             let mut held = vec![Held::default(); channels.len()];
@@ -1348,6 +1351,8 @@ mod tests {
                         held[ch].noise.clone(),
                         |p, _| p.to_vec(),
                     );
+                    // One noise floor a frame, sent for both halves.
+                    assert!(noise.windows(2).all(|q| q[0] == q[1]), "frame {n}");
                     // Only silence, as before and after the input, is one
                     // envelope, at the least level.
                     if grid.envelopes() == 1 {
