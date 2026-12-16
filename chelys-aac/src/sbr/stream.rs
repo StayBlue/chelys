@@ -359,9 +359,9 @@ impl SbrStreamEncoder {
         }
         let bands = BandTables::new(fs_sbr, header.bands).map_err(ConfigError::Bands)?;
         let kinds = core.channel_configuration.elements();
-        // The shares bind at the lowest rates only: at 44.1 kHz, on 16
+        // The shares bind at the lowest rates only: at 44.1 kHz, on 15
         // tracks of the tuning set in stereo at 32 to 64 kbit/s and mono at
-        // 24, the payloads took 85 to 236 bits a frame on average and 439
+        // 24, the payloads took 122 to 221 bits a frame on average and 367
         // at most, against shares of 1024 to 2167 bits, so that drawing on
         // the reservoir for them would change no payload.
         let max_sbr_bits = u64::from(core.max_sbr_bits());
@@ -710,6 +710,19 @@ mod tests {
             .map(|_| {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 f64::from(state) / f64::from(u32::MAX) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// Steady tones far apart in SBR's range at 44.1 kHz: as one channel of
+    /// a pair with [`signal`]'s bursts, dear to couple.
+    fn tones_apart(len: usize) -> Vec<f64> {
+        (0..len)
+            .map(|t| {
+                (0..5)
+                    .map(|i| TAU * (6500.0 + 2500.0 * i as f64) / 44_100.0 * t as f64)
+                    .map(|phase| 0.1 * phase.sin())
+                    .sum()
             })
             .collect()
     }
@@ -1215,7 +1228,7 @@ mod tests {
     #[test]
     fn a_pair_is_coded_with_unambiguous_amp_res() {
         let len = 44_100 * 2;
-        let steady: Vec<f64> = noise(len, 11).iter().map(|x| 0.1 * x).collect();
+        let steady = tones_apart(len);
         let bursts = signal(len, 12, 0);
         let header = Header {
             amp_res: true,
@@ -1252,15 +1265,10 @@ mod tests {
     #[test]
     fn every_frame_carries_a_valid_payload() {
         let len = 44_100 * 2;
-        // A pair whose second channel has steady tones far apart in part of
-        // it: a spectrum apart from the first's bursts, dear to couple.
-        let tones = |t: usize| -> f64 {
-            (0..5)
-                .map(|i| (TAU * (6500.0 + 2500.0 * i as f64) / 44_100.0 * t as f64).sin())
-                .sum()
-        };
-        let second: Vec<f64> = (signal(len, 2, 0).iter().enumerate())
-            .map(|(t, x)| if t < len / 2 { *x } else { 0.1 * tones(t) })
+        // A pair that is dear to couple in part of it.
+        let second: Vec<f64> = (signal(len, 2, 0).into_iter().zip(tones_apart(len)))
+            .enumerate()
+            .map(|(t, (x, tones))| if t < len / 2 { x } else { tones })
             .collect();
         for channels in [vec![signal(len, 1, 0)], vec![signal(len, 1, 0), second]] {
             let pair = channels.len() == 2;

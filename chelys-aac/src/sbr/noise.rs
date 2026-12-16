@@ -59,11 +59,14 @@ const FRAME: usize = RATE * 16;
 const NEARER: f64 = 0.1;
 
 /// The weakest tone, as strong as the noise beside it times the value,
-/// that the noise floors keep: a weaker one in the original, as noise in
-/// the estimates gives noise, is taken as this strong, so that the noise
-/// floor is finite, and one no stronger in the generated band needs no
-/// noise added.
-const LEAST_TONE: f64 = 0.25;
+/// that the noise floors keep: a weaker one in the original is taken as
+/// this strong, and one no stronger in the generated band needs no noise
+/// added. Estimates over a frame find tones this weak in noise too, and
+/// noise added for them covers the patched band's own.
+//
+// Graded with PEAQ (black box) on the tuning set, 1 gained 0.028, 0.010 and
+// 0.003 over 0.25 in stereo at 32, 48 and 64 kbit/s, and 0.018 in mono at 24.
+const LEAST_TONE: f64 = 1.0;
 
 /// `εInv` (4.6.18.6.2).
 const EPS_INV: f64 = 1e-6;
@@ -646,6 +649,23 @@ mod tests {
         let (modes, q) = estimate(&tonal, &tonal, &t);
         assert!(modes.iter().all(|&m| m == 0), "{modes:?}");
         assert!(q.iter().all(|&q| q < 0.1), "{q:?}");
+    }
+
+    /// Tones patched up where the original is noise are given as much noise
+    /// as [`LEAST_TONE`] asks, all that brings them to a tone as strong as
+    /// the noise beside it.
+    #[test]
+    fn noise_is_added_where_the_generated_band_has_none() {
+        let t = tables();
+        let len = 64 * 64;
+        let (low, mut x) = (analyze(&tones_and_noise(len)), analyze(&noise(len, 8)));
+        for (row, low) in x.iter_mut().zip(&low) {
+            row[..t.kx()].copy_from_slice(&low[..t.kx()]);
+        }
+        let frame = &x[20..20 + WINDOW];
+        let channel = ChannelAnalysis::new(frame, &InverseFiltering::default(), &t);
+        let q = noise_floor(&channel, &vec![0; t.n_q()], &t);
+        assert!(q.iter().all(|q| (0.8..=1.0).contains(q)), "{q:?}");
     }
 
     /// The bands of high resolution in which a frame whose subbands below
