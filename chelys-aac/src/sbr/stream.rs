@@ -1619,11 +1619,15 @@ mod tests {
     /// coded within the budgets, and the rate holds: at the constant rate
     /// every frame is one the bit reservoir allows, and at the mean, over
     /// 12 seconds, the stream is within a tenth of the mean and of the
-    /// stream without the option. The steering learns the headers' cost
-    /// as it learns the content's, here bursts that are coded in short
-    /// blocks: the stream ran over the mean by up to 8.3% over 12 seconds,
-    /// against 1.6% without the option, by 3.2 to 5.6% over 40, and by 1.7 to
-    /// 2.8% over 120.
+    /// stream without the option.
+    ///
+    /// At these rates, the shortest frame with the headers is as long as the
+    /// mean, so that what any frame takes beyond it is never given back: of
+    /// these bursts, most frames are the shortest, and the stream ran over
+    /// the mean by 5.6 to 8.3% over 12 seconds, against 1.4 to 1.6% without
+    /// the option, by 3.2 to 5.6% over 40, and by 1.7 to 2.8% over 120, as
+    /// the steering coarsens the frames that take more. Music, whose frames
+    /// are seldom the shortest, stays over, by 15 to 32% at 44.1 kHz.
     #[test]
     fn headers_in_every_frame_keep_the_lowest_rates() {
         let len = 44_100 * 12;

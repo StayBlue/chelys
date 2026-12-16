@@ -92,7 +92,10 @@ which tells a player the input's exact length.
   --abr              steer the stream toward --bitrate as its mean, each
                      frame as long as its content needs: silence leaves it
                      short, and a stream of a few seconds can miss the
-                     mean either way (default: a constant bitrate)
+                     mean either way; with he and he-v2 at the lowest
+                     bitrates, frames cannot be made short enough, and
+                     music can run over by up to a fifth (default: a
+                     constant bitrate)
   --vbr              give each frame the bits at which the noise of every
                      band stays within what the psychoacoustic model
                      allows, at a level of quality

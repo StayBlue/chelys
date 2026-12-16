@@ -121,18 +121,21 @@ pub enum Rate {
     /// In ADTS each header's `adts_buffer_fullness` is 0x7FF, which says
     /// that the stream is of variable rate (clause 8.1.3.2.2).
     Variable { noise_offset_db: f64 },
-    /// A mean rate: a variable rate whose noise offset is steered, frame
-    /// by frame, toward keeping `bits_per_second` on average, ADTS headers
-    /// and their CRC included. A frame's length follows its content, as at
-    /// a variable rate, and the stream's, over some ten seconds, the rate.
+    /// A mean rate: a variable rate whose noise offset is steered, frame by
+    /// frame, toward keeping `bits_per_second` on average, ADTS headers and
+    /// their CRC included. A frame's length follows its content, as at a
+    /// variable rate, and the stream's, over some ten seconds, the rate.
     /// The steering only sets the frames to come: frames of silence, or of
     /// a quiet end, which take few bits at any offset, leave the stream
     /// short by what they do not take, and its first frames, before the
     /// steering has learnt what the content takes, can run over or under,
     /// so that a stream of a few seconds can miss the mean by much more
-    /// than a long one. The tools chosen by the rate are those of the
-    /// variable rate whose nominal rate is `bits_per_second`, which takes
-    /// the range of a constant rate.
+    /// than a long one. Under [`Profile::He`] and [`Profile::HeV2`], at
+    /// rates within about 1.3 times the lowest accepted, frames cannot be
+    /// made short enough, and long streams of music too run over the mean,
+    /// at the lowest by up to about a fifth. The tools chosen by the rate
+    /// are those of the variable rate whose nominal rate is
+    /// `bits_per_second`, which takes the range of a constant rate.
     Mean { bits_per_second: u32 },
     /// A variable rate at `level`: a level of the [`quality`](crate::quality)
     /// scale that chelys's encoders share, from 0 to
@@ -444,9 +447,13 @@ impl Config {
     /// the frames that carry them are no more than 10 apart; the count may
     /// still reach the frame right before a chosen one. The headers, and
     /// the values coded in frequency, take some of the bits of each such
-    /// frame from AAC-LC, and the rate still holds: at a constant rate frame
-    /// by frame, and at a mean rate as its steering learns their cost, as it
-    /// learns the content's.
+    /// frame from AAC-LC, and the rate still holds: at a constant rate
+    /// frame by frame, and at a mean rate as its steering learns their
+    /// cost, as it learns the content's. But a frame can be no shorter than
+    /// these make it: where every frame carries the headers, a mean rate
+    /// within about 1.6 times the lowest accepted is not held, however long
+    /// the stream. At the lowest, music at 44.1 kHz runs over it by up
+    /// to a third.
     ///
     /// A decoder that starts at such a frame still starts with its filter
     /// banks, and the state of its SBR and parametric stereo, empty: the
