@@ -101,7 +101,7 @@ pub enum Rate {
     /// `10^(noise_offset_db / 10)`: above 0 it allows more noise and gives
     /// shorter frames, below 0 less. At 0 each band is allowed what Annex
     /// C's model allows it. At 44.1 kHz in stereo, music takes about 142
-    /// kbit/s at 0 dB, 205 at -6 dB and 73 at 6 dB.
+    /// kbit/s at 0 dB, 206 at -6 dB and 73 at 6 dB.
     ///
     /// The tools chosen by the rate are chosen for the whole stream by the
     /// offset. Perceptual noise substitution, where it is asked for, is
@@ -143,17 +143,20 @@ pub enum Rate {
     ///
     /// It is [`Rate::Variable`] with the noise offset the level maps to,
     /// chosen so that at 44.1 kHz, in one channel and in two, a level gives
-    /// about the quality the scale says. Music in stereo averages about 135
-    /// kbit/s at level 50, 188 at 80 and 226 at 100. Configurations of more
-    /// channels take the offsets of two, and every other sampling frequency
+    /// about the quality the scale says; level 100, the best of the scale,
+    /// lies above it. Music in stereo averages about 115 kbit/s at level
+    /// 50, 161 at 80 and 226 at 100. Configurations of more channels take
+    /// the offsets of two, and the other sampling frequencies from 32 kHz up
     /// those of 44.1 kHz, so that there a level gives the scale's quality
-    /// only roughly: expected to be near it at 32 and 48 kHz, though not
-    /// measured there, and far below it at the lower sampling frequencies,
-    /// where a higher level still allows less noise.
+    /// only roughly: near it at 48 kHz, and expected to be near it at 32
+    /// kHz, though not measured there. The sampling frequencies below 32 kHz
+    /// take lower offsets, which allow less noise; the quality there is
+    /// still far below the scale's, and a higher level still raises it.
     //
     // The offsets are calibrated with PEAQ at 44.1 kHz in one channel and
-    // in two (see `calibration`). At 32 and 48 kHz the grades are expected
-    // to be near the scale's, but have not been measured. At the lower
+    // in two (see `calibration`, with grades at other sampling
+    // frequencies). At 32 kHz the grades are expected to be near the
+    // scale's, but have not been measured. At the lower
     // sampling frequencies PEAQ grades every stream far lower.
     Quality { level: u8 },
 }
@@ -561,7 +564,11 @@ impl Config {
                     return Err(ConfigError::QualityLevel { level });
                 }
                 Rate::Variable {
-                    noise_offset_db: calibration::noise_offset_db(level, self.channels),
+                    noise_offset_db: calibration::noise_offset_db(
+                        level,
+                        self.channels,
+                        sample_rate,
+                    ),
                 }
             }
             rate => rate,

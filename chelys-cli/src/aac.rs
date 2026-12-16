@@ -102,11 +102,11 @@ which tells a player the input's exact length.
   --quality LEVEL    with --vbr, the level of quality, from 0 to 100,
                      higher for better quality and mostly larger files, on
                      a scale shared with chelys mp3 --vbr: for music in
-                     stereo at 44.1 kHz about 135 kbit/s at 50, 188 at 80
+                     stereo at 44.1 kHz about 115 kbit/s at 50, 161 at 80
                      and 226 at 100 (default 80)
   --vbr-noise DB     with --vbr, in place of --quality, allow each band
                      this many dB more noise than the model does, or less
-                     if negative: about 206 kbit/s at -6, 143 at 0 and 73
+                     if negative: about 206 kbit/s at -6, 142 at 0 and 73
                      at 6 in stereo at 44.1 kHz
   --noise-substitution
                      with lc, code noise-like bands as the energy of noise
@@ -329,10 +329,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
 
 /// The level of quality `--vbr` codes at unless `--quality` or `--vbr-noise`
 /// says otherwise: that of `chelys mp3 --vbr`. At 44.1 kHz in stereo, level
-/// 80 allows each band 4.6 dB less noise than the psychoacoustic model
-/// does, and over 51 tracks of nine kinds of music averages 190 kbit/s and
+/// 80 allows each band 1.8 dB less noise than the psychoacoustic model
+/// does, and over 51 tracks of nine kinds of music averages 161 kbit/s and
 /// a grade of -0.12 (PEAQ, GstPEAQ 0.6.1, black box), where `chelys mp3`
-/// averages 210 kbit/s at the same grade.
+/// averages 182 kbit/s at the same grade.
 const DEFAULT_QUALITY: u8 = 80;
 
 /// The bitrate without `--bitrate`, in kbit/s, for each channel but the

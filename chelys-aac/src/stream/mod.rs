@@ -2598,7 +2598,10 @@ mod tests {
             channel_configuration: ChannelConfiguration::FiveOne,
             noise_substitution: true,
             bits_per_second: 172_000,
-            ..variable(Framing::Adts, crate::calibration::noise_offset_db(0, 2))
+            ..variable(
+                Framing::Adts,
+                crate::calibration::noise_offset_db(0, 2, 44_100),
+            )
         };
         let len = 40 * FRAME_SAMPLES;
         // Noise low-passed by four moving averages of 8 samples, to 5.5

@@ -314,8 +314,9 @@ fn snr_rises_with_the_bitrate() {
 /// of a tone beside one 34 dB below it, of a tone and of a constant alone,
 /// of faint tones, and of a tone that sets in after silence, every block
 /// decodes at an SNR above 12 dB, at every sampling frequency in mono or
-/// stereo, from a tenth of the highest bitrate to all of it and at variable
-/// rates; the least is 14.5 dB, of the faint tones at a variable rate.
+/// stereo, from a tenth of the highest bitrate to all of it and noise
+/// offsets of 1.2 and -7.9 dB; the least is 14.5 dB, of the faint tones at
+/// 1.2 dB.
 /// Where the steps the bands ask for lie further apart than two
 /// scalefactors can differ, the encoder has to choose others, or leave out
 /// the faintest band rather than the loudest.
@@ -358,9 +359,9 @@ fn loud_sound_is_kept_with_bits_to_spare() {
             bits_per_second: (share * f64::from(max)) as u32,
         };
         let rates = [0.1, 0.2, 0.35, 0.5, 0.75, 1.0].map(constant);
-        let levels = [50, 100].map(|level| Rate::Quality { level });
+        let variable = [1.2, -7.9].map(|noise_offset_db| Rate::Variable { noise_offset_db });
         for (name, input) in &signals {
-            for rate in rates.into_iter().chain(levels) {
+            for rate in rates.into_iter().chain(variable) {
                 let context = format!("{name} at {sample_rate} Hz, {channels} channels, {rate:?}");
                 let mut encoder = Encoder::new(Config::new(sample_rate, channels, rate)).unwrap();
                 let mut stream = Vec::new();

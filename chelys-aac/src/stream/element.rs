@@ -1678,9 +1678,10 @@ impl ElementEncoder {
     /// with the elements sharing the frame's bits by need too, it sent none
     /// in 10 of 137. At a variable or mean rate, where the channels take
     /// what their noise within its allowance takes, shares by need graded
-    /// alike, -0.117 against -0.117 at level 80 of the quality scale and
-    /// -1.020 against -1.020 at a mean of 128 kbit/s, and frames fitted to
-    /// their least bits lost the panned fade's side channel as above.
+    /// alike, -0.117 against -0.117 at level 80 of the quality scale, as it
+    /// was calibrated then, and -1.020 against -1.020 at a mean of 128
+    /// kbit/s, and frames fitted to their least bits lost the panned fade's
+    /// side channel as above.
     ///
     /// Each channel is quantized in its share and the bits that those
     /// quantized before it left: a channel's loops take the finest step
