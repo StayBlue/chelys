@@ -790,6 +790,37 @@ fn ffmpeg_decodes_lone_tones_near_a_low_crossover_at_their_level() {
     }
 }
 
+/// Noise beside a tone sent as a sinusoid, in the envelope band whose patch
+/// the decoder turns down for it, decodes at about its level.
+#[test]
+fn ffmpeg_and_faad_decode_the_noise_beside_a_missing_tone() {
+    let fs = 44_100;
+    let (config, header, _) = by_default(fs, 2, 48_000, true);
+    let len = 3 * fs as usize;
+    let white = noise(len, 4);
+    let input: Vec<f64> = (0..len)
+        .map(|t| 0.1 * (TAU * 10_500.0 * t as f64 / f64::from(fs)).sin() + 0.05 * white[t])
+        .collect();
+    let mut encoder = SbrStreamEncoder::new(config, header).unwrap();
+    let mut stream = Vec::new();
+    encoder.encode(&[&input[..], &input], &mut stream);
+    encoder.finish(&mut stream);
+    let from = fs as usize / 2;
+    let line = |hz: f64| (hz * 65536.0 / f64::from(fs)).round() as usize;
+    let beside = |s: &[f64]| s[line(11_000.0)..line(12_000.0)].iter().sum::<f64>();
+    let original = beside(&spectrum(&input, from));
+    for (name, decode) in [
+        ("ffmpeg", ffmpeg_decode as fn(&[u8]) -> _),
+        ("faad", faad_decode),
+    ] {
+        let (decoded, _, channels) = decode(&stream);
+        assert_eq!(decoded.diagnostics, "", "{name}");
+        let s = spectrum(&channel(&decoded.samples, channels, 0), DELAY + from);
+        let level = 10.0 * (beside(&s) / original).log10();
+        assert!(level.abs() < 5.0, "{name}: the noise {level:.1} dB off");
+    }
+}
+
 /// Steady tones in the core beside clicks, whose frames are coded with short
 /// windows, grouped, keep their level: the lines the core leaves to SBR are
 /// left out of each window, not of the order the lines are sent in, where

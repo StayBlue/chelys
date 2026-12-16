@@ -448,9 +448,7 @@ pub fn missing_tones(
             let envelope_band = (table.windows(2))
                 .find(|w| w[0] <= low && low < w[1])
                 .expect("a band of high resolution within an envelope band");
-            let peak = (low..high)
-                .max_by(|&a, &b| energy[a].total_cmp(&energy[b]))
-                .expect("a band of a subband at least");
+            let peak = strongest(&energy, low, high);
             let (least, ratio) = if held.get(i) == Some(&true) {
                 HELD_TONE
             } else {
@@ -474,9 +472,66 @@ const MIDDLE_REACH: usize = 1;
 /// subband's over the frame, from 0): always where there is no rest, as in
 /// the narrow bands beside a low `kx`.
 fn stands_out(energy: &[f64], peak: usize, subbands: std::ops::Range<usize>, least: f64) -> bool {
+    let (tone, rest) = tone_and_rest(energy, peak, subbands);
+    tone >= least * rest.iter().sum::<f64>()
+}
+
+/// The energy of a tone in the subband `peak`, which its neighbours share,
+/// and those of the rest of `subbands`, of `energy` (each subband's over the
+/// frame, from 0).
+fn tone_and_rest(energy: &[f64], peak: usize, subbands: std::ops::Range<usize>) -> (f64, Vec<f64>) {
     let (tone, rest): (Vec<usize>, Vec<usize>) = subbands.partition(|k| k.abs_diff(peak) <= 1);
-    let sum = |subbands: Vec<usize>| subbands.into_iter().map(|k| energy[k]).sum::<f64>();
-    sum(tone) >= least * sum(rest)
+    let of = |subbands: Vec<usize>| subbands.into_iter().map(|k| energy[k]);
+    (of(tone).sum(), of(rest).collect())
+}
+
+/// Raises `q`, the noise floor scalefactor of each noise band of a channel,
+/// to what each sinusoid of `harmonics` needs to keep the noise beside it,
+/// `table` the borders of the frame's envelope bands.
+///
+/// Spec gap: 4.B.18.5 has the noise floor compare the original with the HF
+/// generated signal, and does not say that the decoder turns that signal down
+/// to the noise floor's level in an envelope band with a sinusoid (4.6.18.7.5):
+/// the patch's own noise is lost there. With a noise floor `Q`, the sinusoid
+/// gets `1 / (1 + Q)` of the envelope's energy and each other subband `2 * Q
+/// / (1 + Q)`, half of it noise added and half the patch turned down. So `Q`
+/// is at least half the original's energy in a subband beside the tone, over
+/// the tone's: so little, as the tone [stands out](stands_out), that the noise
+/// band's other envelope bands hardly change.
+pub fn keep_noise_beside_sinusoids(
+    channel: &ChannelAnalysis,
+    harmonics: &[bool],
+    bands: &BandTables,
+    table: &[usize],
+    q: &mut [f64],
+) {
+    for i in (0..harmonics.len()).filter(|&i| harmonics[i]) {
+        let (low, high) = (bands.high[i], bands.high[i + 1]);
+        let within = |borders: &[usize]| {
+            (borders.windows(2))
+                .position(|w| w[0] <= low && low < w[1])
+                .expect("a band of high resolution within another")
+        };
+        let envelope_band = within(table);
+        let energy: Vec<f64> = (0..high.max(table[envelope_band + 1]))
+            .map(|k| channel.energy(k))
+            .collect();
+        let peak = strongest(&energy, low, high);
+        let subbands = table[envelope_band]..table[envelope_band + 1];
+        let (tone, rest) = tone_and_rest(&energy, peak, subbands);
+        if !rest.is_empty() {
+            let beside = rest.iter().sum::<f64>() / rest.len() as f64;
+            let q = &mut q[within(&bands.noise)];
+            *q = q.max(beside / (2.0 * tone));
+        }
+    }
+}
+
+/// The strongest of the subbands `low..high` of `energy`.
+fn strongest(energy: &[f64], low: usize, high: usize) -> usize {
+    (low..high)
+        .max_by(|&a, &b| energy[a].total_cmp(&energy[b]))
+        .expect("a band of a subband at least")
 }
 
 /// Whether `peak`, the strongest of the subbands `low..high` of `energy`
@@ -780,6 +835,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A sinusoid's noise band is given the noise that the patch, turned down
+    /// beside it, no longer brings, a larger noise floor kept, and the others
+    /// none; and it is given none where its envelope band holds nothing
+    /// beside the tone.
+    #[test]
+    fn a_sinusoids_band_keeps_the_noise_beside_it() {
+        let t = tables();
+        let len = 64 * 64;
+        let x = analyze(&noise_and_tone(len, 41));
+        let frame = &x[20..20 + WINDOW];
+        let channel = ChannelAnalysis::new(frame, &InverseFiltering::default(), &t);
+        let band = t.high.iter().position(|&k| k == 39).unwrap();
+        let harmonics: Vec<bool> = (0..t.n_high()).map(|i| i == band).collect();
+        let noise_band = t.noise.iter().rposition(|&k| k <= 39).unwrap();
+        let raised = |table: &[usize], q: f64| {
+            let mut q = vec![q; t.n_q()];
+            keep_noise_beside_sinusoids(&channel, &harmonics, &t, table, &mut q);
+            q
+        };
+        let q = raised(&t.low, 0.0);
+        // Of the tone's energy, spread over its 3 subbands, a subband of the
+        // noise.
+        let energy = |k| channel.energy(k);
+        let expected = energy(38) / (energy(40) + energy(41) + energy(42)) / 2.0;
+        assert!(
+            (0.4..2.5).contains(&(q[noise_band] / expected)),
+            "{q:?}, {expected}"
+        );
+        assert!(q[noise_band] < 0.1);
+        assert!(
+            (0..t.n_q()).all(|b| b == noise_band || q[b] == 0.0),
+            "{q:?}"
+        );
+        assert_eq!(raised(&t.low, 0.5), vec![0.5; t.n_q()]);
+        assert_eq!(raised(&[t.kx(), 40, 43, t.k2], 0.0)[noise_band], 0.0);
     }
 
     /// The tables at `fs` with `freq_scale` whose SBR range is `kx..k2`.

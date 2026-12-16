@@ -671,14 +671,16 @@ fn estimate(
     // time, as no difference. A prediction over half a frame tells tones from
     // noise less surely, and the second's values took about 20 bits a frame
     // from the core.
-    let q = vec![noise::noise_floor(analysis, modes, bands); grid.noise_floors()];
+    let mut q = noise::noise_floor(analysis, modes, bands);
+    // A grid of FIXFIX has one resolution.
+    let table = bands.envelope(grid.freq_res(0));
     let harmonics = if flat {
         Vec::new()
     } else {
-        // A grid of FIXFIX has one resolution.
-        let table = bands.envelope(grid.freq_res(0));
         noise::missing_tones(analysis, modes, bands, &channel.harmonics, table)
     };
+    noise::keep_noise_beside_sinusoids(analysis, &harmonics, bands, table, &mut q);
+    let q = vec![q; grid.noise_floors()];
     let e = with_sinusoids(
         energies(analysis.frame_samples(), grid, bands),
         grid,
