@@ -76,20 +76,18 @@ use crate::window::{Grouping, SHORT_WINDOWS, WindowSequence, WindowShape};
 /// to 34 and 24 to 37, and above 70 19 to 35, 25 to 37 and 28 to 37; none
 /// of the three switched a frame of steady noise, or of a tone in noise.
 ///
-/// The constant is set from the noise of the frames that each value codes
-/// short and the next value up does not, in the 8 tracks of pop music: it
-/// is to fall more in the 384 samples before their short windows than it
-/// rises within them, at every bitrate. Above 100, 3.2% of the frames are
-/// coded short that the rise from the one block before, above 200, coded
-/// long, and their noise, at 64, 128 and 192 kbit/s, is 2.3, 3.4 and 3.7
-/// dB less before their short windows, and 0.6 less, 0.9 more and 0.8
-/// less within them. Above 70, another 2.8% are,
-/// whose noise is 1.1, 1.5 and 1.7 dB less before, and 0.1 less, 1.8 more
-/// and alike within, as of a gradual rise of the signal rather than an
-/// attack. Above 100, the noise in the 1024 samples before the onsets of
-/// the frames shaped as above is 0.9, 0.6 and 1.1 dB less; 0.5 to 6.7% of
-/// the frames of the pop music are short, 8.1 to 24.6% at 8 kHz and 2.1 to
-/// 24.5% at 16 kHz.
+/// Steady tones of 20 Hz to 3 kHz stay below the constant at 8 to 48 kHz,
+/// by far, and sweeps of 1 to 10 s, chords from 130 Hz up and a voice with
+/// vibrato but for a frame or two in 3 s. Low chords beat within the short
+/// blocks: of six of three tones from 41 to 165 Hz, their entropy
+/// rises by up to 65, and none to 8 of 129 frames are coded short at
+/// 44.1 kHz, and none to 14 of 140 at 48 kHz. Steady noise rises by at most
+/// 15. Of 11 clips of music at 44.1 kHz and 128 kbit/s, 6.1% of
+/// the frames are coded short, where 100 codes 2.7%, 70 4.3% and 35, which
+/// more of those sounds exceed, 8.7%. Graded with PEAQ against 100, the 51 tracks of
+/// the tuning corpus gained 0.040, 0.020 and 0.015 at 64, 128 and 192
+/// kbit/s, 0.034 in mono at 64 kbit/s, and 0.005 in 0.9% fewer bits at a
+/// variable bitrate.
 ///
 /// The most of the eight blocks before alone misses an attack soon after a
 /// louder one, which still holds that most: a click of 0.3 at a frame's
@@ -117,19 +115,27 @@ use crate::window::{Grouping, SHORT_WINDOWS, WindowSequence, WindowShape};
 /// loud parts into the quiet ones, and over all 0.7 dB less and 0.1 dB
 /// more.
 ///
-/// Graded with PEAQ, the 8 tracks gave means of -3.543, -1.002 and -0.237
-/// at 64, 128 and 192 kbit/s, against -3.584, -1.087 and -0.283 with the
-/// rise from the one block before above 200; 3 tracks of rock music and
-/// their 3 windows of 3 s with the most frames coded short, -3.563, -0.770
-/// and -0.110, against -3.578, -0.801 and -0.134; and 30 s of each pop
-/// track, resampled and graded against the excerpt resampled alike, -3.795
-/// against -3.826 at 8 kHz and 16 kbit/s, -2.552 against -2.644 at 16 kHz
-/// and 32 kbit/s, and -1.019 against -1.063 at 48 kHz and 128 kbit/s. Of
-/// the rise of the pop music's grades, the measures of noise give all at
-/// 192 kbit/s, four fifths at 128 kbit/s, where the bandwidth measures
-/// count the treble kept above 16 kHz, and more than all at 64 kbit/s,
-/// where they count treble lost.
-const SWITCH_PE: f64 = 100.0;
+/// Graded with PEAQ with the constant at 100, the 8 tracks gave means of
+/// -3.543, -1.002 and -0.237 at 64, 128 and 192 kbit/s, against -3.584,
+/// -1.087 and -0.283 with the rise from the one block before above 200; 3
+/// tracks of rock music and their 3 windows of 3 s with the most frames
+/// coded short, -3.563, -0.770 and -0.110, against -3.578, -0.801 and
+/// -0.134; and 30 s of each pop track, resampled and graded against the
+/// excerpt resampled alike, -3.795 against -3.826 at 8 kHz and 16 kbit/s,
+/// -2.552 against -2.644 at 16 kHz and 32 kbit/s, and -1.019 against -1.063
+/// at 48 kHz and 128 kbit/s. Of the rise of the pop music's grades, the
+/// measures of noise give all at 192 kbit/s, four fifths at 128 kbit/s,
+/// where the bandwidth measures count the treble kept above 16 kHz, and more
+/// than all at 64 kbit/s, where they count treble lost.
+const SWITCH_PE: f64 = 50.0;
+
+/// [`SWITCH_PE`] in the AAC core of SBR. SBR copies the core's spectrum to
+/// the treble, and with it what the few lines of short windows lose of a
+/// harmonic sound: with [`SWITCH_PE`] at 50, the 51 tracks of the tuning
+/// corpus graded 0.039 lower in HE-AAC at 48 kbit/s, by PEAQ's measures of
+/// modulation and of harmonics in the error, where AAC-LC alone at the
+/// core's 22.05 kHz and 48 kbit/s graded 0.033 higher on 15 of them.
+const SBR_CORE_SWITCH_PE: f64 = 100.0;
 
 /// A frame has an attack too when the perceptual entropy of one of its
 /// short blocks rises by more than this above the one before it, though
@@ -140,9 +146,10 @@ const SWITCH_PE_STEP: f64 = 200.0;
 /// in its short FFT, is within this factor of every other's in the group.
 const GROUPING_RATIO: f64 = 10.0;
 
-/// Whether the frame analyzed as `analysis` has an attack (step 13).
-pub fn attack(analysis: &Analysis) -> bool {
-    analysis.entropy_rise > SWITCH_PE || analysis.entropy_step > SWITCH_PE_STEP
+/// Whether the frame analyzed as `analysis` has an attack (step 13), with
+/// `switch_pe` as [`SWITCH_PE`].
+fn attack(analysis: &Analysis, switch_pe: f64) -> bool {
+    analysis.entropy_rise > switch_pe || analysis.entropy_step > SWITCH_PE_STEP
 }
 
 /// The model of one channel, with its output delayed by a frame, so that a
@@ -152,6 +159,8 @@ pub fn attack(analysis: &Analysis) -> bool {
 #[derive(Debug)]
 pub struct BlockSwitching {
     model: Model,
+    /// [`SWITCH_PE`] or [`SBR_CORE_SWITCH_PE`].
+    switch_pe: f64,
     /// The analysis of the frame whose windows are chosen next, once
     /// the model has analyzed the frame after it.
     current: Box<Analysis>,
@@ -177,6 +186,7 @@ impl BlockSwitching {
     pub fn new(sampling_frequency: SamplingFrequency, quiet: impl Into<Quiet>) -> Self {
         Self {
             model: Model::new(sampling_frequency, quiet),
+            switch_pe: SWITCH_PE,
             current: Box::new(Analysis::new(sampling_frequency)),
             ahead: Box::new(Analysis::new(sampling_frequency)),
             primed: false,
@@ -200,6 +210,12 @@ impl BlockSwitching {
     pub fn without_noise_measures(mut self) -> Self {
         self.model = self.model.without_noise_measures();
         self
+    }
+
+    /// Takes the channel as one of the AAC core of SBR (see
+    /// [`SBR_CORE_SWITCH_PE`]).
+    pub fn set_sbr_core(&mut self) {
+        self.switch_pe = SBR_CORE_SWITCH_PE;
     }
 
     /// Analyzes the next block of the channel, at full scale 1.0, and gives
@@ -240,8 +256,8 @@ impl BlockSwitching {
         self.model.finish(&mut self.ahead);
         let primed = std::mem::replace(&mut self.primed, true);
         primed.then(|| Attacks {
-            this: attack(&self.current),
-            next: attack(&self.ahead),
+            this: attack(&self.current, self.switch_pe),
+            next: attack(&self.ahead, self.switch_pe),
         })
     }
 
@@ -553,9 +569,9 @@ mod tests {
     /// Neither a loud steady tone of 80 Hz, whose phase moves through each
     /// short block, nor a sweep from 20 Hz to 20 kHz in 3 s, which moves
     /// through the partitions, has an attack after its onset: their short
-    /// blocks' entropy rises by at most 50 above the most of the eight
-    /// before, half of `SWITCH_PE`, though by up to 119 and 161 above the
-    /// block before, which `SWITCH_PE_STEP` is set above.
+    /// blocks' entropy rises by at most 47 above the most of the eight
+    /// before, though by up to 119 and 161 above the block before, which
+    /// `SWITCH_PE_STEP` is set above.
     #[test]
     fn steady_tones_and_sweeps_have_no_attack() {
         use std::f64::consts::TAU;
@@ -577,7 +593,7 @@ mod tests {
                 if let Some(attacks) = switching.look_ahead(&samples) {
                     let analysis = switching.current();
                     assert!(
-                        block < 2 || (analysis.entropy_rise < SWITCH_PE / 2.0 && !attacks.this),
+                        block < 2 || !attacks.this,
                         "{name}, frame {}: {}",
                         block - 1,
                         analysis.entropy_rise

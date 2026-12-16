@@ -697,6 +697,9 @@ impl StreamEncoder {
                 )
             })
             .collect();
+        if config.sbr_core {
+            elements.iter_mut().for_each(ElementEncoder::set_sbr_core);
+        }
         if let ([element], false) = (&mut elements[..], config.control.is_variable()) {
             element.share_by_need();
         }
@@ -2271,6 +2274,54 @@ mod tests {
                 assert_eq!(config.codes_noise(), few, "{control:?}");
             }
         }
+    }
+
+    /// The core of SBR is coded in short blocks for fewer attacks: not for
+    /// the beats of a steady low chord, whose entropy rises by up to 65, as
+    /// AAC-LC alone is in some frames; but for a burst of noise.
+    #[test]
+    fn the_core_of_sbr_is_coded_short_for_steeper_attacks_alone() {
+        use crate::noiseless::decoder::{BitReader, element};
+        use std::f64::consts::TAU;
+        let mut state = 1u64;
+        let burst = 80 * FRAME_SAMPLES + 300;
+        let input: Vec<f64> = (0..100 * FRAME_SAMPLES)
+            .map(|t| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let noise = (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+                let chord = [55.0, 82.4, 110.0].iter();
+                let chord = chord.map(|f| 0.3 * (TAU * f * t as f64 / 48_000.0).sin());
+                let noise = if (burst..burst + 500).contains(&t) {
+                    noise
+                } else {
+                    0.0
+                };
+                chord.sum::<f64>() + noise
+            })
+            .collect();
+        let short = |sbr_core| {
+            let config = StreamConfig {
+                sampling_frequency: SamplingFrequency::Hz48000,
+                channel_configuration: ChannelConfiguration::Mono,
+                sbr_core,
+                ..config(Framing::Raw, 64_000)
+            };
+            let mut sequences = Vec::new();
+            StreamEncoder::new(config).encode(&[&input], &mut |frame: &[u8]| {
+                let element = element(&mut BitReader::new(frame), config.sampling_frequency);
+                sequences.push(element.channels[0].info.window_sequence);
+            });
+            let short = |frames: std::ops::Range<usize>| {
+                sequences[frames].iter().filter(|&&s| s == 2).count()
+            };
+            (short(3..79), short(79..83))
+        };
+        let (beats, attack) = short(false);
+        assert!(beats > 0 && attack > 0, "{beats}, {attack}");
+        let (beats, attack) = short(true);
+        assert!(beats == 0 && attack > 0, "{beats}, {attack}");
     }
 
     /// The tools that pay only where bits are few are chosen by the

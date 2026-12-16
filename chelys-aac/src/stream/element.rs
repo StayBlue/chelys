@@ -505,6 +505,14 @@ impl ElementEncoder {
         self.noise_factor = factor;
     }
 
+    /// Takes the element as one of the AAC core of SBR (see
+    /// [`BlockSwitching::set_sbr_core`]).
+    pub fn set_sbr_core(&mut self) {
+        for channel in &mut self.channels {
+            channel.switching.set_sbr_core();
+        }
+    }
+
     /// Has a pair's channels share its bits by what their lines take within
     /// their allowance, as where it is its frame's only element at a
     /// constant rate (see
