@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 //! The encoding process of Annex C: psychoacoustic model 2 with block
-//! switching, the iteration loops and the bit reservoir, with joint stereo
-//! as Annex G describes.
+//! switching, the iteration loops and the bit reservoir, with the joint stereo
+//! of Annex G, whose choice of MS stereo is chelys's own (see
+//! [`stereo::middle_side`]).
 
 use std::cell::OnceCell;
 
@@ -19,8 +20,8 @@ use crate::stream::StreamConfig;
 use crate::{loops, scalefactor_bands, side_info, stereo};
 
 /// The encoding process of Annex C: psychoacoustic model 2 with block
-/// switching, the iteration loops and the bit reservoir, with joint stereo as
-/// Annex G describes.
+/// switching, the iteration loops and the bit reservoir, with the joint
+/// stereo of Annex G.
 pub(in crate::stream) struct ModelCoding {
     /// One for each channel.
     models: Vec<BlockSwitching>,

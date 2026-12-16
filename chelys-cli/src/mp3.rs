@@ -55,8 +55,8 @@ MPEG-2.5 Layer III at 8, 11.025 and 12 kHz (experimental).
                      within what the psychoacoustic model allows, raised
                      by this many dB, or lowered if negative
   --no-joint-stereo  code two channels as left and right throughout
-                     (default: code each frame in MS stereo where the
-                     channels are alike)
+                     (default: code each frame in MS stereo where that is
+                     estimated to take about as few bits, or fewer)
   --dual-channel     code two channels as two independent programmes, such
                      as two languages: as left and right throughout, and
                      marked as dual channel (default: off)
@@ -146,9 +146,9 @@ impl Options {
 /// The level of quality `--vbr` codes at unless `--quality` or `--vbr-noise`
 /// says otherwise. At 44.1 kHz, level 80 gives a budget of 2.19 bits per
 /// line in each channel in stereo, and 2.15 in one channel, and over 51
-/// tracks of nine kinds of music averages 192 kbit/s in stereo and
-/// 95 kbit/s in one channel, for the scale's grade of -0.12 (PEAQ, GstPEAQ
-/// 0.6.1, black box).
+/// tracks of nine kinds of music averages 190 kbit/s in stereo and
+/// 95 kbit/s in one channel. In stereo it grades -0.07, above the scale's
+/// -0.12 (PEAQ, GstPEAQ 0.6.1, black box).
 ///
 /// It was chosen when level 80 allowed each band 2.2 dB more noise than the
 /// psychoacoustic model does, and averaged 211 kbit/s in stereo, close to

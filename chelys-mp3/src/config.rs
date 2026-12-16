@@ -42,8 +42,9 @@ pub enum ChannelMode {
     /// Two channels, each frame coded as left and right or with the tools
     /// allowed here, as suits the frame (Annex G.2).
     JointStereo {
-        /// The encoder may code a frame whose channels are alike as their
-        /// sum and difference.
+        /// The encoder may code a frame as the sum and difference of its
+        /// channels, where it estimates that to take about as few bits as
+        /// left and right, or fewer.
         ms_stereo: bool,
         /// The encoder may code the upper bands of a frame short of bits
         /// by the level of each channel alone, giving up their fine

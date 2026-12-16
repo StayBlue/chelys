@@ -18,8 +18,12 @@ use chelys_core::__private::calibration::{self, CALIBRATION_LEVELS};
 /// Bits per line per channel, for each of [`CALIBRATION_LEVELS`].
 type Budgets = [f64; CALIBRATION_LEVELS.len()];
 
-/// Two channels, calibrated at 44.1 kHz in joint stereo: from 79 kbit/s
-/// on average at level 0 to 127 at 50, 192 at 80 and 253 at 100.
+/// Two channels, calibrated at 44.1 kHz in joint stereo: from 77 kbit/s
+/// on average at level 0 to 125 at 50, 190 at 80 and 263 at 100. When they
+/// were calibrated these were 79, 127, 192 and 253, before MS stereo was
+/// chosen by the bits it is estimated to take and the noise of the low bands
+/// was held lower (see `SwitchedMasking::limit_ratio`), which raised the
+/// mean grade at level 80 to -0.07.
 ///
 /// Swept, budgets of 56, 64, 72, 80, 96, 112, 128, 144, 160, 176, 192,
 /// 224, 256, 288 and 320 kbit/s averaged 56, 64, 72, 80, 96, 112, 128,
@@ -103,9 +107,10 @@ pub(crate) fn bits_per_line(level: u8, channels: usize, version: Version) -> f64
 /// for them (see `Demand` in `stream::frame_encoder`), with the mean 0.184
 /// higher. At 99 kbit/s, with every level spending what it does at
 /// 44.1 kHz, tracks fell by up to 0.40 against level 80 by the noise. With
-/// this, level 80 averaged 103.8 kbit/s against its 104.0 and graded 0.111
-/// higher, no track lower by more than 0.27; on 25 other tracks, 102.5
-/// kbit/s against 101.4 graded 0.170 higher, none lower by more than 0.20.
+/// this, level 80 averaged 103.8 kbit/s (102.2 now) against its 104.0 and
+/// graded 0.111 higher, no track lower by more than 0.27; on 25 other
+/// tracks, 102.5 kbit/s against 101.4 graded 0.170 higher, none lower by
+/// more than 0.20.
 const LOWER_BUDGET_SCALE: f64 = 1.05;
 
 /// The typical mean excess of a stream's frames, in dB, for each of

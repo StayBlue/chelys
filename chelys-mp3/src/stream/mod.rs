@@ -144,9 +144,10 @@ pub fn encode_pcm_with_info_tag(config: &StreamConfig, channels: &[&[f64]]) -> V
 /// loops shape the quantisation noise to the allowed distortion within those
 /// bits.
 ///
-/// In joint stereo, frames whose channels are alike are coded in MS stereo
-/// if the mode allows it, and frames short of bits are coded in intensity
-/// stereo if the mode allows that (Annex G.2).
+/// In joint stereo, frames estimated to take about as few bits in MS stereo
+/// as in left/right stereo, or fewer, are coded in it if the mode allows it,
+/// and frames short of bits are coded in intensity stereo if the mode allows
+/// that (Annex G.2).
 ///
 /// At a [`StreamRate::Variable`] whose target is the noise
 /// ([`VariableTarget::Noise`](crate::rate::VariableTarget::Noise)), each
