@@ -101,21 +101,23 @@ pub enum Rate {
     /// The budget is the bits per line of each channel the level maps to in
     /// the stream's channels, within `min_kbps` and `max_kbps`, chosen so
     /// that at 44.1 kHz, in one channel and in two, a level gives about the
-    /// quality the scale says. Every other sampling frequency takes those
-    /// of 44.1 kHz, so that there a level gives the scale's quality only
-    /// roughly: expected to be near it at 32 and 48 kHz, though not
-    /// measured there, and far below it at the lower sampling frequencies,
-    /// where a higher level still spends more bits. MPEG-2.5 keeps
-    /// [`Rate::Variable`], in the stream's channels, at the noise offset
-    /// each level was given at 44.1 kHz, whose quality at MPEG-2.5's
-    /// sampling frequencies has not been measured.
+    /// quality the scale says; level 100, the best of the scale, lies above
+    /// it. The other sampling frequencies from 32 kHz up take the budgets of
+    /// 44.1 kHz, and the lower ones slightly larger ones, so that there a
+    /// level gives the scale's quality only roughly: near it at 48 kHz, as
+    /// measured in two channels at level 80, and expected to be near it at
+    /// 32 kHz, though not measured there, and far below it at the lower
+    /// sampling frequencies, where a higher level still spends more bits. MPEG-2.5 keeps [`Rate::Variable`], in the
+    /// stream's channels, at the noise offset each level was given at
+    /// 44.1 kHz, whose quality at MPEG-2.5's sampling frequencies has not
+    /// been measured.
     //
     // The budgets are calibrated with PEAQ at 44.1 kHz in one channel and
-    // in two (see `calibration`). At 32 and 48 kHz the grades are expected
-    // to be near the scale's, but have not been measured. At the lower
-    // sampling frequencies PEAQ grades every stream far lower. MPEG-2.5,
-    // which PEAQ cannot grade, keeps the noise offset each level was
-    // calibrated at before its budget.
+    // in two (see `calibration`). At 48 kHz in two channels level 80 grades
+    // -0.07, for the scale's -0.12; 32 kHz has not been measured. At the
+    // lower sampling frequencies PEAQ grades every stream far lower.
+    // MPEG-2.5, which PEAQ cannot grade, keeps the noise offset each level
+    // was calibrated at before its budget.
     Quality {
         level: u8,
         /// One of the [`bitrates`]; `None` for the lowest.

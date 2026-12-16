@@ -18,38 +18,32 @@ use chelys_core::__private::calibration::{self, CALIBRATION_LEVELS};
 /// Bits per line per channel, for each of [`CALIBRATION_LEVELS`].
 type Budgets = [f64; CALIBRATION_LEVELS.len()];
 
-/// Two channels, calibrated at 44.1 kHz in joint stereo: from 77 kbit/s
-/// on average at level 0 to 125 at 50, 190 at 80 and 263 at 100. When they
-/// were calibrated these were 79, 127, 192 and 253, before MS stereo was
-/// chosen by the bits it is estimated to take and the noise of the low bands
-/// was held lower (see `SwitchedMasking::limit_ratio`), which raised the
-/// mean grade at level 80 to -0.07.
+/// Two channels, calibrated at 44.1 kHz in joint stereo: from 79 kbit/s
+/// on average at level 0 to 125 at 50, 182 at 80, 200 at 90 and 263 at 100.
 ///
-/// Swept, budgets of 56, 64, 72, 80, 96, 112, 128, 144, 160, 176, 192,
-/// 224, 256, 288 and 320 kbit/s averaged 56, 64, 72, 80, 96, 112, 128,
-/// 143, 158, 173, 188, 214, 231, 238 and 253 kbit/s, and mean grades of
-/// -3.604, -3.523, -3.334, -2.974, -1.949, -1.172, -0.748, -0.496,
-/// -0.341, -0.226, -0.133, -0.042, -0.017, -0.011 and -0.008. No budget
-/// reaches level 100's grade of 0: the more a budget holds, the more of
-/// its frames meet their allowance and leave bits unspent. Level 100 is
-/// the highest bitrate, whose grade is nearest 0.
+/// Swept, each with the typical excess measured at it (see [`Excesses`]),
+/// budgets of 76, 84, 92, 100, 110, 120, 132, 146, 160, 172, 184, 196, 208
+/// and 220 kbit/s averaged 78, 86, 94, 102, 112, 122, 133, 147, 159, 171,
+/// 182, 193, 204 and 213 kbit/s, and mean grades of -3.059, -2.617, -2.084,
+/// -1.599, -1.134, -0.829, -0.591, -0.405, -0.283, -0.196, -0.120, -0.055,
+/// -0.014 and 0.008. The levels below 100 graded within 0.02 of their
+/// targets.
+///
+/// Level 100 is not at its grade of 0, which 2.445 bits per line, about
+/// 210 kbit/s, would meet: it is the highest bitrate, whose mean grade is
+/// 0.058, so that the scale ends at the best the encoder gives.
 ///
 /// The variable bitrate by the noise ([`VariableTarget::Noise`]) that the
-/// levels were calibrated on before spent more bits on most levels, its
+/// levels were first calibrated on spent more bits on most levels, its
 /// noise held at the model's allowance in each frame: 143 kbit/s at level
 /// 50, 211 at 80 and 260 at 100; but fewer at the lowest, 72 kbit/s at
-/// level 0. At its 215 kbit/s at level 80, level 87, of the same total
-/// size, graded 0.072 higher (48 of 51 tracks higher), PEAQ's measure of
+/// level 0. At its 215 kbit/s at level 80, a budget of the same total
+/// size graded 0.072 higher (48 of 51 tracks higher), PEAQ's measure of
 /// level difference (ADBB) falling from 0.30 to -0.06.
-///
-/// The budgets the sweep gave each level are scaled, by 0.95 at levels 0 to
-/// 30 to 0.998 at 100, so that each level keeps the mean size it had once the
-/// budget grows for the tracks whose frames need more bits (see `Demand`
-/// in `stream::frame_encoder`).
 ///
 /// [`VariableTarget::Noise`]: crate::rate::VariableTarget::Noise
 const STEREO: Budgets = [
-    0.854, 0.950, 1.047, 1.137, 1.252, 1.390, 1.602, 1.889, 2.190, 2.686, 3.621,
+    0.874, 0.984, 1.074, 1.165, 1.267, 1.406, 1.591, 1.834, 2.086, 2.305, 3.621,
 ];
 
 /// One channel, calibrated at 44.1 kHz on the tracks mixed down to the
@@ -62,8 +56,11 @@ const STEREO: Budgets = [
 /// -0.418, -0.115, 0.020, 0.086 and 0.114. The variable bitrate by the
 /// noise spent 42 kbit/s at level 0, 85 at 50, 112 at 80 and 128 at 100;
 /// at its 114 kbit/s at level 80, a budget of 115 kbit/s, of the same
-/// total size, graded 0.132 higher, every track higher. The budgets are
-/// scaled as in two channels, by 0.983 at level 0 to 0.992 at 100.
+/// total size, graded 0.132 higher, every track higher. The budgets the
+/// sweep gave each level are scaled, by 0.983 at level 0 to 0.992 at 100,
+/// so that each level keeps the mean size it had once the budget grows for
+/// the tracks whose frames need more bits (see `Demand` in
+/// `stream::frame_encoder`).
 const MONO: Budgets = [
     1.003, 1.140, 1.228, 1.338, 1.433, 1.575, 1.753, 1.973, 2.149, 2.386, 2.469,
 ];
@@ -76,7 +73,7 @@ const MONO: Budgets = [
 /// lower ones of ISO/IEC 13818-3 take the budgets calibrated at 44.1 kHz,
 /// in bits per line, as PEAQ grades every stream at 22.05 kHz far below the
 /// same stream's grade at 44.1 kHz would be (see [`noise_offset_db`]); the
-/// lower ones [`LOWER_BUDGET_SCALE`] times them.
+/// lower ones [`lower_budget_scale`] times them.
 ///
 /// # Panics
 ///
@@ -88,16 +85,16 @@ pub(crate) fn bits_per_line(level: u8, channels: usize, version: Version) -> f64
     };
     let scale = match version {
         Version::Mpeg1 => 1.0,
-        Version::Mpeg2 => LOWER_BUDGET_SCALE,
+        Version::Mpeg2 => lower_budget_scale(channels),
     };
     scale * calibration::interpolate(level, budgets)
 }
 
 /// What the budgets of the lower sampling frequencies of ISO/IEC 13818-3
-/// are multiplied by, so that level 80 spends at 22.05 kHz in two channels
-/// what the variable bitrate by the noise did at its level 80, about
-/// 104 kbit/s on average over 51 tracks of nine kinds of music, rather
-/// than 99.
+/// are multiplied by, chosen so that level 80, at the budget it had then,
+/// spent at 22.05 kHz in two channels what the variable bitrate by the
+/// noise did at its level 80, about 104 kbit/s on average over 51 tracks of
+/// nine kinds of music, rather than 99.
 ///
 /// Spec gap: at 104 kbit/s, level 83 without this, of the same total size
 /// as the variable bitrate by the noise at level 80, graded 0.144 higher
@@ -107,26 +104,39 @@ pub(crate) fn bits_per_line(level: u8, channels: usize, version: Version) -> f64
 /// for them (see `Demand` in `stream::frame_encoder`), with the mean 0.184
 /// higher. At 99 kbit/s, with every level spending what it does at
 /// 44.1 kHz, tracks fell by up to 0.40 against level 80 by the noise. With
-/// this, level 80 averaged 103.8 kbit/s (102.2 now) against its 104.0 and
-/// graded 0.111 higher, no track lower by more than 0.27; on 25 other
-/// tracks, 102.5 kbit/s against 101.4 graded 0.170 higher, none lower by
-/// more than 0.20.
-const LOWER_BUDGET_SCALE: f64 = 1.05;
+/// this, level 80 averaged 103.8 kbit/s against its 104.0 and graded 0.111
+/// higher, no track lower by more than 0.27; on 25 other tracks, 102.5
+/// kbit/s against 101.4 graded 0.170 higher, none lower by more than 0.20.
+///
+/// It was 1.05 in two channels too until their budgets were calibrated again
+/// at 44.1 kHz, which left level 80 at 96.5 kbit/s at 22.05 kHz, graded
+/// 0.22 lower there, though far below its target already. At 1.11 it
+/// averages 101.8 kbit/s and grades as before.
+const fn lower_budget_scale(channels: usize) -> f64 {
+    match channels {
+        1 => 1.05,
+        _ => 1.11,
+    }
+}
 
 /// The typical mean excess of a stream's frames, in dB, for each of
 /// [`CALIBRATION_LEVELS`] (see
 /// [`VariableTarget::Budget`](crate::rate::VariableTarget::Budget)): over
 /// the 51 tracks the budgets were calibrated on, the median of each
 /// track's mean, over its frames, of how far the noise of its noisiest
-/// band ran above its allowance, coded from the budget the sweep gave the
-/// level without the demand, and 0.25 dB above it, rounded to 0.1 dB.
+/// band ran above its allowance, coded from the level's budget without the
+/// demand, and 0.25 dB above it, rounded to 0.1 dB.
 /// 0.25 dB above the median is where the tracks that need the most bits
-/// gained most for the least loss elsewhere, at 22.05 kHz at level 83.
+/// gained most for the least loss elsewhere, at 22.05 kHz at level 83. In
+/// one channel the budget is the one the sweep gave, before it was scaled
+/// (see [`MONO`]). In two channels level 100, whose budget was not
+/// calibrated again, keeps its first measurement; at 44.1 kHz it would now
+/// be 2.6 dB.
 type Excesses = [f64; CALIBRATION_LEVELS.len()];
 
 /// Two channels at the sampling frequencies of ISO/IEC 11172-3, measured
 /// at 44.1 kHz.
-const STEREO_EXCESS: Excesses = [12.7, 11.9, 11.0, 9.8, 8.7, 7.0, 5.7, 4.8, 4.5, 4.0, 3.8];
+const STEREO_EXCESS: Excesses = [12.6, 11.7, 10.8, 9.8, 8.5, 7.1, 5.7, 4.9, 4.5, 4.3, 3.8];
 
 /// One channel at the sampling frequencies of ISO/IEC 11172-3, measured at
 /// 44.1 kHz.
@@ -134,10 +144,10 @@ const MONO_EXCESS: Excesses = [8.7, 7.5, 6.5, 5.7, 5.1, 4.6, 4.1, 4.0, 3.8, 3.4,
 
 /// Two channels at the lower sampling frequencies of ISO/IEC 13818-3,
 /// measured at 22.05 kHz, at the budgets of 44.1 kHz (without
-/// [`LOWER_BUDGET_SCALE`]). MPEG-2.5 codes by the noise (see
+/// [`lower_budget_scale`]). MPEG-2.5 codes by the noise (see
 /// [`noise_offset_db`]).
 const LOWER_STEREO_EXCESS: Excesses =
-    [14.5, 14.1, 13.7, 13.4, 12.9, 12.0, 10.0, 7.0, 4.9, 3.8, 3.5];
+    [14.4, 13.9, 13.6, 13.2, 12.6, 11.8, 10.3, 7.8, 5.8, 4.9, 3.5];
 
 /// One channel at the lower sampling frequencies of ISO/IEC 13818-3,
 /// measured at 22.05 kHz, as in two channels.
@@ -147,8 +157,8 @@ const LOWER_MONO_EXCESS: Excesses = [11.2, 10.8, 10.4, 9.9, 9.4, 7.8, 5.5, 4.5, 
 /// the sampling frequencies of `version` (see [`Excesses`]).
 ///
 /// Spec gap: the medians differ by sampling frequency as the budgets, in
-/// bits per line, do not: at level 40 in two channels, 12.6 dB at
-/// 22.05 kHz against 8.4 at 44.1. They were measured at 44.1 and
+/// bits per line, do not: at level 40 in two channels, 12.4 dB at
+/// 22.05 kHz against 8.3 at 44.1. They were measured at 44.1 and
 /// 22.05 kHz, and are taken for the other sampling frequencies of each
 /// standard.
 ///
@@ -284,14 +294,15 @@ mod tests {
                     _ => VariableTarget::Budget {
                         bits_per_second: (setting(budgets)
                             * if sample_rate < 32_000 {
-                                LOWER_BUDGET_SCALE
+                                lower_budget_scale(channels)
                             } else {
                                 1.0
                             }
                             * f64::from(sample_rate)
-                            * f64::from(channels))
-                        .round()
-                        .clamp(32_000.0, 64_000.0) as u32,
+                            * channels as f64)
+                            .round()
+                            .clamp(32_000.0, 64_000.0)
+                            as u32,
                         typical_excess_db: setting(excesses),
                     },
                 };

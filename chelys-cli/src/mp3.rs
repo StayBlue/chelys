@@ -144,11 +144,11 @@ impl Options {
 }
 
 /// The level of quality `--vbr` codes at unless `--quality` or `--vbr-noise`
-/// says otherwise. At 44.1 kHz, level 80 gives a budget of 2.19 bits per
+/// says otherwise. At 44.1 kHz, level 80 gives a budget of 2.09 bits per
 /// line in each channel in stereo, and 2.15 in one channel, and over 51
-/// tracks of nine kinds of music averages 190 kbit/s in stereo and
-/// 95 kbit/s in one channel. In stereo it grades -0.07, above the scale's
-/// -0.12 (PEAQ, GstPEAQ 0.6.1, black box).
+/// tracks of nine kinds of music averages 182 kbit/s in stereo and
+/// 95 kbit/s in one channel, at the scale's grade of -0.12 in both (PEAQ,
+/// GstPEAQ 0.6.1, black box).
 ///
 /// It was chosen when level 80 allowed each band 2.2 dB more noise than the
 /// psychoacoustic model does, and averaged 211 kbit/s in stereo, close to
