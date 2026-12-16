@@ -410,14 +410,7 @@ impl Encoder {
         );
         sample::check_interleaved(samples, channels)?;
         self.take(samples.len() / channels, out, |pcm, start, end| {
-            for (c, pcm) in pcm.iter_mut().enumerate() {
-                pcm.extend(
-                    samples[start * channels + c..end * channels]
-                        .iter()
-                        .step_by(channels)
-                        .map(|&s| sample::convert(s)),
-                );
-            }
+            sample::append_interleaved(&samples[start * channels..end * channels], pcm);
         });
         Ok(())
     }

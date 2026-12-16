@@ -342,15 +342,8 @@ impl Encoder {
         // given to `out` cannot be taken back.
         sample::check_interleaved(samples, channels)?;
         for part in samples.chunks(FRAME_SAMPLES * channels) {
-            for (c, pcm) in self.pcm.iter_mut().enumerate() {
-                pcm.clear();
-                pcm.extend(
-                    part.iter()
-                        .skip(c)
-                        .step_by(channels)
-                        .map(|&s| sample::convert(s)),
-                );
-            }
+            self.pcm.iter_mut().for_each(Vec::clear);
+            sample::append_interleaved(part, &mut self.pcm);
             self.encode_converted(out);
         }
         Ok(())

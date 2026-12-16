@@ -148,16 +148,8 @@ impl Encoder {
             samples.len(),
         );
         sample::check_interleaved(samples, channels)?;
-        for (c, pcm) in self.pcm.iter_mut().enumerate() {
-            pcm.clear();
-            pcm.extend(
-                samples
-                    .iter()
-                    .skip(c)
-                    .step_by(channels)
-                    .map(|&s| sample::convert(s)),
-            );
-        }
+        self.pcm.iter_mut().for_each(Vec::clear);
+        sample::append_interleaved(samples, &mut self.pcm);
         self.encode_converted(out);
         Ok(())
     }
