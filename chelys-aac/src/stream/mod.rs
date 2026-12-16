@@ -149,6 +149,19 @@ pub const SBR_NOISE_BITS_PER_SAMPLE: f64 = 1.75;
 pub const SBR_NOISE_BORDER_HZ_PER_BIT: f64 = 3000.0;
 pub const SBR_NOISE_LEAST_BORDER_HZ: f64 = 2000.0;
 
+/// The bits a sample, as [`SBR_NOISE_BITS_PER_SAMPLE`] counts them, below
+/// which the border is [`noise_substitution::BORDER_HZ`] again: 9.9 kbit/s
+/// in stereo at 44.1 kHz, and 6.6 in mono.
+///
+/// Spec gap: as for [`SBR_NOISE_BORDER_HZ_PER_BIT`]. The energies of the bands
+/// of noise cost their bits however coarse the steps are, which are all that
+/// a mean rate is steered by: at a mean of 6 kbit/s, 120 s of music in stereo
+/// at 44.1 kHz ran 14% over with the bands from 2 kHz, and not at all with
+/// those from 4 kHz. The limit lies just above the rates that need it: graded
+/// as for that border, 4 kHz lost 0.05 in stereo at 12 and 16 kbit/s, and 0.04
+/// and 0.08 in mono at 8 and 11.
+const SBR_NOISE_LOWERED_BITS_PER_SAMPLE: f64 = 0.3;
+
 /// The channels a channel pair element counts as in the rate by which the
 /// AAC core of SBR and SBR's frequency range are chosen: fewer than two, as
 /// its channels are coded jointly.
@@ -439,7 +452,11 @@ impl StreamConfig {
         let (bits, limit, border) = if self.sbr_core {
             let samples = self.rate_channels() * f64::from(self.sampling_frequency.hz());
             let bits = f64::from(self.bits_per_second) / samples;
-            let border = (bits * SBR_NOISE_BORDER_HZ_PER_BIT).max(SBR_NOISE_LEAST_BORDER_HZ);
+            let border = if bits < SBR_NOISE_LOWERED_BITS_PER_SAMPLE {
+                noise_substitution::BORDER_HZ
+            } else {
+                (bits * SBR_NOISE_BORDER_HZ_PER_BIT).max(SBR_NOISE_LEAST_BORDER_HZ)
+            };
             (bits, SBR_NOISE_BITS_PER_SAMPLE, border)
         } else {
             (
@@ -2323,8 +2340,8 @@ mod tests {
     }
 
     /// The core of SBR substitutes noise from a border that rises with its
-    /// bits a sample, a pair counted as one and a half channels, and from
-    /// none where they are many.
+    /// bits a sample, a pair counted as one and a half channels, from 4 kHz
+    /// where they are fewest, and from none where they are many.
     #[test]
     fn the_core_of_sbr_substitutes_noise_further_up_the_more_bits_it_has() {
         use ChannelConfiguration::{FiveOne, Mono, Stereo};
@@ -2338,6 +2355,8 @@ mod tests {
             };
             config.noise_border()
         };
+        assert_eq!(border(Stereo, 10_700), Some(4000.0));
+        assert_eq!(border(Stereo, 10_800), Some(2000.0));
         assert_eq!(border(Stereo, 18_000), Some(2000.0));
         assert_eq!(border(Stereo, 36_000), Some(3000.0));
         assert_eq!(border(Stereo, 48_000), Some(4000.0));
