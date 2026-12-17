@@ -110,12 +110,17 @@ pub struct ElementEncoder {
     coupled: Option<bool>,
     /// The band parameters of the last frame's header.
     bands: Option<BandParameters>,
+    /// The most of its budget that a payload of four envelopes takes.
+    grid_share: f64,
 }
 
 impl ElementEncoder {
-    pub fn new(kind: ElementKind) -> Self {
+    /// The encoder of an element of `kind`, whose payloads of four envelopes
+    /// take at most `grid_share` of their budgets, as [`GRID_SHARE`].
+    pub fn new(kind: ElementKind, grid_share: f64) -> Self {
         Self {
             kind,
+            grid_share,
             channels: (0..kind.channels()).map(|_| Channel::new()).collect(),
             analyzed: 0,
             coupled: None,
@@ -209,17 +214,17 @@ impl ElementEncoder {
     /// [`SbrFill::bits`]), carrying `ps` where given, and the `ps_data()`
     /// it carries: none for a low frequency enhancement channel.
     ///
-    /// A payload of four envelopes that takes more than [`GRID_SHARE`] of
-    /// `budget` is estimated again with one envelope, as that of a
+    /// A payload of four envelopes that takes more than its share of `budget`
+    /// (see [`Self::new`]) is estimated again with one envelope, as that of a
     /// [silent](Self::is_silent) frame is at first, and, if that takes more
     /// than `budget`, or more than one fill element holds, made
-    /// [flat](Self::flat_bits), its values not depending on the signal,
-    /// with `ps`; then, or where `ps` takes more than [`MAX_PS_BITS`], with
-    /// a [flat header](PsData::flat_header) in place of a `ps` that has a
+    /// [flat](Self::flat_bits), its values not depending on the signal, with
+    /// `ps`; then, or where `ps` takes more than [`MAX_PS_BITS`], with a
+    /// [flat header](PsData::flat_header) in place of a `ps` that has a
     /// header and one that [holds](PsData::hold) the parameters before in
-    /// place of one that has none, of bits that do not depend on the
-    /// signal. The caller keeps `budget` at or above the bits of a flat
-    /// payload with a header.
+    /// place of one that has none, of bits that do not depend on the signal.
+    /// The caller keeps `budget` at or above the bits of a flat payload with
+    /// a header.
     ///
     /// # Panics
     ///
@@ -258,7 +263,7 @@ impl ElementEncoder {
         let mut plan = None;
         if ps.is_none_or(|ps| ps.bits() <= MAX_PS_BITS) {
             let plans = [
-                (GRID, false, (f64::from(budget) * GRID_SHARE) as u32),
+                (GRID, false, (f64::from(budget) * self.grid_share) as u32),
                 (ONE_ENVELOPE, false, budget),
                 (ONE_ENVELOPE, true, budget),
             ];
@@ -431,7 +436,7 @@ impl ElementEncoder {
         if kind == ElementKind::Lfe {
             return 0;
         }
-        let encoder = Self::new(kind);
+        let encoder = Self::new(kind, GRID_SHARE);
         let silence = vec![vec![[Complex::default(); 64]; WINDOW]; kind.channels()];
         let analyses = encoder.analyses(&silence, bands);
         let ps = ps.map(PsData::flat_header);
@@ -499,8 +504,9 @@ const GRID: Grid = Grid::FixFix {
 };
 
 /// The most of its budget, the bits that its element's lines and SBR share,
-/// that a payload of [`GRID`] takes: one that would take more is of
-/// [`ONE_ENVELOPE`].
+/// that a payload of four envelopes takes, but at the lowest rates (see
+/// `has_few_bits` of the module `stream`): one that would take more is of one
+/// envelope.
 //
 // Spec gap: 4.B.18 leaves the split of the bits between the AAC core and SBR
 // to the encoder. A payload takes about as many bits at every rate, and the
@@ -515,7 +521,7 @@ const GRID: Grid = Grid::FixFix {
 // to 16 otherwise by less than 0.01. A limit of 0.4 gained up to 0.05 more at
 // 8 to 12, but lost 0.03 with parametric stereo at 16, and reached frames
 // at 24 kbit/s, which this one leaves as they are; a third lost 0.08 at 16.
-const GRID_SHARE: f64 = 0.45;
+pub const GRID_SHARE: f64 = 0.45;
 
 /// The grid of a frame that is silent, or whose payload of [`GRID`] would
 /// take too much of its bits: of one envelope of low resolution.
@@ -1015,7 +1021,7 @@ mod tests {
     /// sample, and that frame's number: `x(c, i)` the subbands of channel `c`
     /// at subband sample `i`.
     fn ready(kind: ElementKind, x: impl Fn(usize, i64) -> [Complex; 64]) -> (ElementEncoder, u64) {
-        let mut encoder = ElementEncoder::new(kind);
+        let mut encoder = ElementEncoder::new(kind, GRID_SHARE);
         while !encoder.ready(2) {
             let i = encoder.analyzed;
             let x: Vec<_> = (0..kind.channels()).map(|c| x(c, i)).collect();
@@ -1124,7 +1130,7 @@ mod tests {
     /// again, as each header repeats them, keep both.
     #[test]
     fn a_change_of_bands_forgets_the_sinusoids_before() {
-        let mut encoder = ElementEncoder::new(ElementKind::Single);
+        let mut encoder = ElementEncoder::new(ElementKind::Single, GRID_SHARE);
         let bands = BandParameters {
             start_freq: 5,
             stop_freq: 9,
@@ -1175,7 +1181,7 @@ mod tests {
                 icc: vec![Envelope::of(&icc, None, false); 4],
             };
             assert!(big.is_valid() && big.bits() > MAX_PS_BITS);
-            let mut encoder = ElementEncoder::new(ElementKind::Single);
+            let mut encoder = ElementEncoder::new(ElementKind::Single, GRID_SHARE);
             while !encoder.ready(0) {
                 encoder.push_silence();
             }
@@ -1208,7 +1214,7 @@ mod tests {
             false,
         );
         let bands = BandTables::new(32_000, header.bands).unwrap();
-        let mut encoder = ElementEncoder::new(ElementKind::Pair);
+        let mut encoder = ElementEncoder::new(ElementKind::Pair, GRID_SHARE);
         // A frame that starts past the first subband sample.
         let n = 2;
         while !encoder.ready(n) {

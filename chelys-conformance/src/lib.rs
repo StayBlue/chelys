@@ -34,7 +34,10 @@
 //! Quality is graded with PEAQ (ITU-R BS.1387) as GstPEAQ computes it, also
 //! as a black box (see [`peaq`]). Its grades were recorded with GstPEAQ
 //! 0.6.1, which states that it does not meet the recommendation's
-//! conformance requirements.
+//! conformance requirements. A second opinion is ViSQOL's (google/visqol)
+//! in its audio mode, a black box as well: its scores were recorded with
+//! visqol-jax 0.0.1, the port of ViSQOL 3.3.3 in that repository, at commit
+//! a1598b1.
 //!
 //! LAME's encoder is run as a black box too, as a benchmark: only the PEAQ
 //! grades of its decoded output are compared with chelys's. The benchmark

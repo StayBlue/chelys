@@ -15,7 +15,7 @@ use std::num::NonZeroU32;
 use chelys_core::__private::independent;
 
 use super::bitstream::Header;
-use super::encoder::{ElementEncoder, HEADER_INTERVAL, SUBBAND_SAMPLES};
+use super::encoder::{ElementEncoder, GRID_SHARE, HEADER_INTERVAL, SUBBAND_SAMPLES};
 use super::frequency::{BandError, BandParameters, BandTables};
 use super::qmf::DOWNSAMPLER_DELAY;
 use crate::audio_specific_config;
@@ -114,10 +114,46 @@ pub fn default_header(core: &StreamConfig) -> Option<Header> {
         .rev()
         .find(|span| rate >= span.least_rate)
         .unwrap_or(&spans[0]);
+    let freq_scale = match has_few_bits(&core) {
+        true => FEW_BITS_FREQ_SCALE,
+        false => BandParameters::DEFAULT_FREQ_SCALE,
+    };
     Some(Header {
         limiter_gains: 3,
-        ..Header::new(bands_near(fs_sbr, span)?, false)
+        ..Header::new(bands_near(fs_sbr, span, freq_scale)?, false)
     })
+}
+
+/// The rate, in bits per second, below which a stream of one element is
+/// [coded for few bits](has_few_bits).
+const FEW_BITS_PER_SECOND: u32 = 16_000;
+
+/// `bs_freq_scale` where bits are few: 8 bands an octave, not 10.
+const FEW_BITS_FREQ_SCALE: u8 = 3;
+
+/// The most of its budget that a payload of four envelopes takes where bits
+/// are few (see [`GRID_SHARE`]).
+const FEW_BITS_GRID_SHARE: f64 = 0.6;
+
+/// Whether SBR with the AAC core `core` is coded for few bits: in wider
+/// bands, [`FEW_BITS_FREQ_SCALE`], so that more frames hold four envelopes,
+/// and with more of the bits for those, [`FEW_BITS_GRID_SHARE`]. Streams of
+/// more than one element are not, as none was graded.
+//
+// Spec gap: 4.B.18 leaves the frequency scale and the split of the bits to
+// the encoder. In the bands of the default scale, four envelopes passed
+// [`GRID_SHARE`] in many frames, which were left with one. Scored with ViSQOL
+// (black box) on the tuning set of 51 tracks at 44.1 kHz, against that, this
+// gained 0.08, 0.16, 0.21 and 0.11 in stereo at 8, 10, 12 and 14 kbit/s, 0.25
+// and 0.06 in mono at 8 and 12, and 0.07, 0.17 and 0.08 with parametric stereo
+// at 8, 12 and 14. PEAQ, most of whose grades lie near the end of its scale
+// there, disagrees: it gave this 0.24 more in stereo at 8, but 0.03 to 0.13
+// less at the others, and 0.17 less in stereo at 12 at 48 kHz, where ViSQOL
+// gave it 0.16 more. ViSQOL is followed here, as PEAQ had also graded frames
+// without lines above those with them at these rates (see [`GRID_SHARE`]).
+// With no limit on four envelopes, means of 6 and 7 kbit/s ran 6 and 7% over.
+fn has_few_bits(core: &StreamConfig) -> bool {
+    core.channel_configuration.elements().len() == 1 && core.bits_per_second < FEW_BITS_PER_SECOND
 }
 
 /// A frequency range for SBR, from a rate up.
@@ -202,21 +238,23 @@ impl Span {
     }
 }
 
-/// The band parameters, of the defaults of `bs_header_extra_1`, whose tables
-/// at `fs_sbr` have the crossover and upper end nearest `span`'s, by the sum
-/// of their distances; or none, where no tables can be made.
+/// The band parameters, of `freq_scale` and otherwise the defaults of
+/// `bs_header_extra_1`, whose tables at `fs_sbr` have the crossover and upper
+/// end nearest `span`'s, by the sum of their distances; or none, where no
+/// tables can be made.
 //
 // Spec gap: 4.B.18 leaves the frequency scale, `bs_freq_scale`, to the
 // encoder. With four envelopes a frame, the default 2 graded 0.01 to 0.02
 // higher than 3 in stereo at 48 kbit/s, at 44.1 and 48 kHz, and in mono at
 // 32 (PEAQ, black box, 15 tracks of the tuning set); 3 lost 0.08 to 0.12 at
-// stereo 32 and mono 24, and 1 graded within 0.02 of 2.
-fn bands_near(fs_sbr: u32, span: &Span) -> Option<BandParameters> {
+// stereo 32 and mono 24, and 1 graded within 0.02 of 2. At the lowest rates,
+// 3 is taken (see [`has_few_bits`]).
+fn bands_near(fs_sbr: u32, span: &Span, freq_scale: u8) -> Option<BandParameters> {
     let subband = f64::from(fs_sbr) / 128.0;
     let params = |start_freq, stop_freq| BandParameters {
         start_freq,
         stop_freq,
-        freq_scale: BandParameters::DEFAULT_FREQ_SCALE,
+        freq_scale,
         alter_scale: BandParameters::DEFAULT_ALTER_SCALE,
         xover_band: 0,
         noise_bands: BandParameters::DEFAULT_NOISE_BANDS,
@@ -288,10 +326,11 @@ impl SbrStreamEncoder {
     /// whatever its reservoir holds; shared by the elements in proportion
     /// to their channels, each share at most what one fill element holds
     /// ([`SbrFill::MAX_BITS`]). A payload of four envelopes that takes more
-    /// than 0.45 of its element's share is estimated again with one, and,
-    /// over the share still, made flat, of bits that do not depend on the
-    /// signal (see [`ElementEncoder::frame`]); a rate whose shares cannot
-    /// carry the flat payloads with a header is refused.
+    /// than 0.45 of its element's share, or 0.6 where bits are few (see
+    /// `has_few_bits`), is estimated again with one, and, over the share
+    /// still, made flat, of bits that do not depend on the signal (see
+    /// [`ElementEncoder::frame`]); a rate whose shares cannot carry the flat
+    /// payloads with a header is refused.
     pub fn new(core: StreamConfig, header: Header) -> Result<Self, ConfigError> {
         Self::with_ps(core, header, None)
     }
@@ -352,7 +391,7 @@ impl SbrStreamEncoder {
         }
         let bands = BandTables::new(fs_sbr, header.bands).map_err(ConfigError::Bands)?;
         let kinds = core.channel_configuration.elements();
-        // The shares, and the 0.45 of them that four envelopes may take,
+        // The shares, and the part of them that four envelopes may take,
         // bind at the lowest rates only: at 44.1 kHz, on 15 tracks of the
         // tuning set in stereo at 32 to 64 kbit/s and mono at 24, the
         // payloads took 122 to 221 bits a frame on average and 367 at most,
@@ -387,6 +426,10 @@ impl SbrStreamEncoder {
         let kinds = core.channel_configuration.elements();
         let channels = core.channel_configuration.channels();
         let ps = ps.map(|(config, envelopes)| PsEncoder::new(config, envelopes));
+        let grid_share = match has_few_bits(&core) {
+            true => FEW_BITS_GRID_SHARE,
+            false => GRID_SHARE,
+        };
         // The core codes no line above kx's: the decoder replaces the
         // subbands from kx up, each of 32 lines of 1024 (4.6.18.5).
         let core = StreamEncoder::new(core).with_line_limit(32 * bands.kx());
@@ -396,7 +439,7 @@ impl SbrStreamEncoder {
             bands,
             elements: kinds
                 .iter()
-                .map(|&kind| ElementEncoder::new(kind))
+                .map(|&kind| ElementEncoder::new(kind, grid_share))
                 .collect(),
             budgets,
             pending: vec![
@@ -927,9 +970,17 @@ mod tests {
 
     /// At 44.1 and 48 kHz, the default header gives the spans graded best
     /// at the rates graded, with perceptual noise substitution and without,
-    /// and turns the limiter off.
+    /// and turns the limiter off; and wider bands below 16 kbit/s.
     #[test]
     fn the_default_header_gives_the_spans_graded() {
+        let scale = |channels, bits_per_second| {
+            let config = config(channels, bits_per_second, Control::Constant);
+            default_header(&config).unwrap().bands.freq_scale
+        };
+        for channels in [1, 2] {
+            assert_eq!(scale(channels, 15_999), 3);
+            assert_eq!(scale(channels, 16_000), 2);
+        }
         let span = |core_fs, channels, bits_per_second, noise_substitution| {
             let config = StreamConfig {
                 sampling_frequency: core_fs,
