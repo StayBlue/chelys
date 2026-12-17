@@ -196,6 +196,37 @@ installed: the wording was proposed by the agent and approved by the user.*
 grades were to be attributed to its measures; the wording was proposed by the
 agent and approved by the user.*
 
+## ViSQOL as a second measure of quality
+
+The quality of chelys's output may also be judged with ViSQOL (google/visqol)
+in its audio mode, run as a black box: only its scores (MOS-LQO) are used. It
+is a second opinion beside PEAQ, for example to check that a gain in PEAQ's
+grades is not peculiar to PEAQ, and where PEAQ is least reliable, as at low
+bitrates. Defaults are still tuned with PEAQ. Where the two disagree, the
+disagreement is looked into and reported, not settled by either alone.
+ViSQOL's scores do not settle gaps in the standards.
+
+Both signals are given to it at 48 kHz as 16-bit PCM, whole or cut into the
+same excerpts, for which its documentation advises about 8 to 10 seconds. As
+it mixes channels down to mono, each channel may also be scored by itself. Its
+documentation may be read. Its source code is not read, and its model is not
+implemented in chelys.
+
+The encoders that the benchmark entries allow (LAME, FFmpeg's AAC and Vorbis
+encoders, FDK AAC and aoTuV) may be scored with it too, as an addition to the
+PEAQ grades those entries allow, from the same input, at the same settings and
+through the same decoding and scoring as chelys's output. Only the scores of
+excerpts, channels and tracks, and their averages, are used. Nothing else in
+those entries changes: no other signal derived from their output is scored,
+their bitstreams are not inspected, and their choices are not copied.
+
+Record the ViSQOL version the scores were recorded with in the
+`chelys-conformance` crate's documentation, next to GstPEAQ's, and update it
+when they are recorded again with another version.
+
+*User, 2026-12-16, when chelys's gains had been measured with PEAQ alone: the
+wording was proposed by the agent and approved by the user.*
+
 ## LAME's encoder as a benchmark
 
 LAME's encoder may be run as a black box to benchmark the quality of chelys's
