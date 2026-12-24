@@ -89,7 +89,7 @@ const STREAMS: [(u32, u32, ChannelMode, bool, usize, u64); 8] = [
         12288,
         0x0144_CF60_9AA8_F48B,
     ),
-    (22_050, 32, MS_IS, false, 6269, 0x1CAA_50BE_ADE2_338A),
+    (22_050, 32, MS_IS, false, 6269, 0x6582_F802_DD44_593F),
     (
         16_000,
         8,

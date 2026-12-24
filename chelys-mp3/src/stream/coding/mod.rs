@@ -48,6 +48,11 @@ pub(super) trait Coding {
     /// What the analysis of a granule gives besides its block type.
     type Analysis;
 
+    /// Given every channel's next granule of PCM, by channel, before
+    /// [`Self::look_ahead`] is given each, so that the channels can switch
+    /// blocks together.
+    fn share_attacks<'a>(&mut self, _pcm: &dyn Fn(usize) -> &'a [f64; GRANULE_LINES]) {}
+
     /// Given each channel's PCM granule by granule, starting with the first,
     /// returns the block type and analysis of the granule before the one it
     /// is given: `None` only for the first. It is given each granule two

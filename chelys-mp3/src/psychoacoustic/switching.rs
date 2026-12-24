@@ -143,6 +143,12 @@ pub struct BlockSwitching {
     /// spectra of its threshold for short blocks, until its block type is
     /// known.
     pending: Option<(Masking, ShortSpectra)>,
+    /// Whether the pending granule has an attack, in this channel or one
+    /// that shared its attack with it.
+    attack: bool,
+    /// The granule after the pending one, if [`Self::look`] has analysed it
+    /// already, and whether it has an attack.
+    looked: Option<((Masking, ShortSpectra), bool)>,
     /// The block type of the granule before the pending one.
     last: BlockType,
     /// Whether granules with short windows are mixed blocks.
@@ -158,6 +164,8 @@ impl BlockSwitching {
         Self {
             model: PsychoacousticModel::new(sampling_frequency),
             pending: None,
+            attack: false,
+            looked: None,
             last: BlockType::Normal,
             mixed: false,
         }
@@ -181,6 +189,23 @@ impl BlockSwitching {
         self
     }
 
+    /// Analyses the next granule of PCM before [`Self::granule`] is given
+    /// it, and returns whether it has an attack.
+    pub fn look(&mut self, pcm: &[f64; GRANULE_LINES]) -> bool {
+        let next = self.model.analyse(pcm);
+        let attack = next.0.perceptual_entropy > SWITCH_PE;
+        self.looked = Some((next, attack));
+        attack
+    }
+
+    /// Has the granule [`Self::look`] analysed last switch blocks as one
+    /// with an attack, as another channel has one there.
+    pub fn share_attack(&mut self) {
+        if let Some((_, attack)) = &mut self.looked {
+            *attack = true;
+        }
+    }
+
     /// Analyses the next granule of PCM, as
     /// [`PsychoacousticModel::granule`] does, and gives the threshold and
     /// block type of the granule before it, or `None` for the first granule.
@@ -192,10 +217,12 @@ impl BlockSwitching {
     /// needs: a granule without an attack is coded with short blocks as well
     /// when it falls between two that are.
     pub fn granule(&mut self, pcm: &[f64; GRANULE_LINES]) -> Option<SwitchedMasking> {
-        let next = self.model.analyse(pcm);
-        let attack_next = next.0.perceptual_entropy > SWITCH_PE;
+        if self.looked.is_none() {
+            self.look(pcm);
+        }
+        let (next, attack_next) = self.looked.take().expect("the granule has been analysed");
+        let attack = std::mem::replace(&mut self.attack, attack_next);
         let (long, short) = self.pending.replace(next)?;
-        let attack = long.perceptual_entropy > SWITCH_PE;
         self.last = block_type(self.last, attack, attack_next);
         Some(match self.last {
             BlockType::Normal => SwitchedMasking::Normal(long),

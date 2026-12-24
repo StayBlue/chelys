@@ -421,18 +421,18 @@ impl<C: Coding> FrameEncoder<C> {
                 .expect("a granule of PCM")
         };
         if self.frame_lens.is_empty() {
-            for (channel, ahead) in ahead.iter_mut().enumerate() {
-                assert!(
-                    coding
-                        .look_ahead(channel, granule_pcm(channel, 0))
-                        .is_none()
-                );
-                *ahead = coding.look_ahead(channel, granule_pcm(channel, 1));
+            for granule in [0, 1] {
+                coding.share_attacks(&|channel| granule_pcm(channel, granule));
+                for (channel, ahead) in ahead.iter_mut().enumerate() {
+                    *ahead = coding.look_ahead(channel, granule_pcm(channel, granule));
+                    assert_eq!(ahead.is_none(), granule == 0);
+                }
             }
         }
         let granules = fs.version().granules();
         let mut filtered: Vec<Vec<Filtered<C::Analysis>>> = (0..granules)
             .map(|gr| {
+                coding.share_attacks(&|channel| granule_pcm(channel, gr + 2));
                 (filterbanks.iter_mut().enumerate())
                     .map(|(channel, filterbank)| {
                         let next = coding.look_ahead(channel, granule_pcm(channel, gr + 2));

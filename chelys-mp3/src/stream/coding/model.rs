@@ -187,6 +187,28 @@ impl PreparedGranule {
 impl Coding for ModelCoding {
     type Analysis = Analysis;
 
+    /// Spec gap: Annex D chooses each channel's block type from its own
+    /// entropy, and the standard asks for the same block type in both
+    /// channels only for MS stereo (clause 2.4.3.4.9), without saying how an
+    /// encoder comes by it. In joint stereo an attack in either channel
+    /// switches both, so that a frame with an attack can be coded in it, and
+    /// no frame of a joint stereo stream has channels of different block
+    /// types, which some decoders do not decode.
+    fn share_attacks<'a>(&mut self, pcm: &dyn Fn(usize) -> &'a [f64; GRANULE_LINES]) {
+        if !(self.ms_allowed || self.intensity_allowed) {
+            return;
+        }
+        let mut attack = false;
+        for (channel, model) in self.models.iter_mut().enumerate() {
+            attack |= model.look(pcm(channel));
+        }
+        if attack {
+            self.models
+                .iter_mut()
+                .for_each(BlockSwitching::share_attack);
+        }
+    }
+
     fn look_ahead(
         &mut self,
         channel: usize,
@@ -864,6 +886,59 @@ fn raised_allowance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::header::{Bitrate, Flags, Mode};
+
+    /// A burst of noise in one channel only, with a faint tone in the
+    /// other, switches both channels to short blocks in joint stereo, with
+    /// the same block type in every granule, and only its own otherwise.
+    #[test]
+    fn an_attack_in_one_channel_switches_both_in_joint_stereo() {
+        const ATTACK: usize = 8;
+        let joint = |ms_stereo, intensity_stereo| Mode::JointStereo {
+            intensity_stereo,
+            ms_stereo,
+        };
+        for (mode, together) in [
+            (joint(true, false), true),
+            (joint(false, true), true),
+            (joint(true, true), true),
+            (joint(false, false), false),
+            (Mode::Stereo, false),
+            (Mode::DualChannel, false),
+        ] {
+            let mut coding = ModelCoding::new(&StreamConfig {
+                rate: StreamRate::Constant(Bitrate::from_kbps(Version::Mpeg1, 128).unwrap()),
+                sampling_frequency: SamplingFrequency::Hz44100,
+                mode,
+                crc_protected: false,
+                flags: Flags::default(),
+            });
+            let mut seed = 11u64;
+            let mut types = [Vec::new(), Vec::new()];
+            for g in 0..24 {
+                let burst: [f64; GRANULE_LINES] = std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let noise = (seed >> 11) as f64 / (1u64 << 52) as f64 - 1.0;
+                    if g >= ATTACK { 0.5 * noise } else { 0.0 }
+                });
+                let tone: [f64; GRANULE_LINES] = std::array::from_fn(|t| {
+                    0.001 * (0.0627 * (g * GRANULE_LINES + t) as f64).sin()
+                });
+                let pcm = [burst, tone];
+                coding.share_attacks(&|channel| &pcm[channel]);
+                for (channel, types) in types.iter_mut().enumerate() {
+                    let ahead = coding.look_ahead(channel, &pcm[channel]);
+                    types.extend(ahead.map(|(block_type, _)| block_type));
+                }
+            }
+            let [burst, tone] = types;
+            assert!(burst.contains(&BlockType::Short), "{mode:?}: {burst:?}");
+            assert_eq!(burst == tone, together, "{mode:?}: {burst:?} {tone:?}");
+            // The first granules aside, where the model has no history.
+            let switched = tone[4..].contains(&BlockType::Short);
+            assert_eq!(switched, together, "{mode:?}: {tone:?}");
+        }
+    }
 
     /// The offset raises each band's allowance, but not past half its
     /// energy per line, and never lowers it.
